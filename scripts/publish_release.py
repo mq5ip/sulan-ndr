@@ -342,10 +342,30 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
     elif status != 404:
         raise _api_error("gitee", "检查 Release", status, body, token)
 
-    status, body = _gitee_call("POST", f"{base}/tags", token, payload={"tag_name": tag, "ref": "main", "message": f"Release {tag}"})
+    # Gitee API v5 create-tag fields: refs (required), tag_name, tag_message.
+    status, body = _gitee_call(
+        "POST",
+        f"{base}/tags",
+        token,
+        payload={"refs": "main", "tag_name": tag, "tag_message": f"Release {tag}"},
+    )
     if status not in (200, 201):
         text = _scrub(body[:500].decode("utf-8", "replace").lower(), token)
-        existing_markers = ("already exist", "already_exists", "已存在", "重复", "tag_exist")
+        # A duplicate tag can surface as 400/409/422 with varied wording; only
+        # tolerate responses that clearly describe an already-existing tag.
+        existing_markers = (
+            "already exist",
+            "already_exists",
+            "already been taken",
+            "tag_exist",
+            "已存在",
+            "已经存在",
+            "同名标签",
+            "标签同名",
+            "标签名称重复",
+            "标签名重复",
+            "标签重复",
+        )
         if not (status in (400, 409, 422) and any(marker in text for marker in existing_markers)):
             raise _api_error("gitee", "创建标签", status, body, token)
 

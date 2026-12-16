@@ -372,7 +372,7 @@ def _gitee_ctx() -> dict:
     return {"tag": "v1.0.0", "version": VERSION, "files": []}
 
 
-def _fake_gitee_check(check_status: int, check_body: bytes):
+def _fake_gitee_check(check_status: int, check_body: bytes, tag_status: int = 201, tag_body: bytes = b"{}"):
     calls = []
 
     def fake(method, path, token, **kwargs):
@@ -380,7 +380,7 @@ def _fake_gitee_check(check_status: int, check_body: bytes):
         if "/releases/tags/" in path:
             return check_status, check_body
         if path.endswith("/tags"):
-            return 201, b"{}"
+            return tag_status, tag_body
         if path.endswith("/releases"):
             return 201, b'{"id": 101}'
         raise AssertionError(f"unexpected gitee call {method} {path}")
@@ -427,6 +427,70 @@ def test_publish_gitee_404_continues_and_other_status_fails(monkeypatch):
         assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
 
 
+def test_publish_gitee_tag_and_release_payloads(monkeypatch):
+    calls = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path, kwargs))
+        if "/releases/tags/" in path:
+            return 404, b"{}"
+        if path.endswith("/tags"):
+            return 201, b"{}"
+        if path.endswith("/releases"):
+            return 201, b'{"id": 101}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    assert pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes").endswith("/releases/tag/v1.0.0")
+    assert [c[0] for c in calls] == ["GET", "POST", "POST"]
+    tag_kwargs = calls[1][2]
+    assert calls[1][1].endswith("/tags")
+    assert tag_kwargs["payload"] == {"refs": "main", "tag_name": "v1.0.0", "tag_message": "Release v1.0.0"}
+    assert "ref" not in tag_kwargs["payload"]
+    assert "message" not in tag_kwargs["payload"]
+    release_kwargs = calls[2][2]
+    assert calls[2][1].endswith("/releases")
+    assert release_kwargs["payload"] == {
+        "tag_name": "v1.0.0",
+        "name": f"Sulan NDR {VERSION}",
+        "body": "notes",
+        "prerelease": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("tag_status", "tag_body"),
+    [
+        (400, '{"messages":["同名标签已存在"]}'.encode("utf-8")),
+        (400, b'{"messages":["tag_name has already been taken"]}'),
+        (409, b'{"message":"Tag already exists"}'),
+        (422, b'{"messages":["already_exists"]}'),
+        (400, b'{"error":"tag_exist"}'),
+    ],
+)
+def test_publish_gitee_existing_tag_is_tolerated(monkeypatch, tag_status, tag_body):
+    fake, calls = _fake_gitee_check(404, b"{}", tag_status=tag_status, tag_body=tag_body)
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    assert pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes").endswith("/releases/tag/v1.0.0")
+    assert [c[0] for c in calls] == ["GET", "POST", "POST"]
+
+
+@pytest.mark.parametrize(
+    "tag_body",
+    [
+        b'{"messages":["refs is missing"]}',
+        b'{"message":"tag_name is invalid"}',
+        b'{"messages":["Insufficient permissions"]}',
+    ],
+)
+def test_publish_gitee_tag_failure_not_treated_as_existing(monkeypatch, tag_body):
+    fake, calls = _fake_gitee_check(404, b"{}", tag_status=400, tag_body=tag_body)
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError, match="创建标签"):
+        pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
+    assert [c[0] for c in calls] == ["GET", "POST"]
+
+
 def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_path, monkeypatch, capsys):
     dirp = make_release_dir(tmp_path)
     _, pub_path = _sign_release(dirp)
@@ -434,6 +498,8 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     monkeypatch.setenv("GITEE_TOKEN", "unit-test-token-gitee")
     uploaded = []
     sequence = []
+    tag_payloads = []
+    release_payloads = []
 
     def fake_http(method, url, *, headers=None, body=None, timeout=60.0):
         path = url.split("?", 1)[0]
@@ -441,15 +507,18 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
         if "/releases/tags/" in path:
             return 200, b"null", {}
         if path.endswith("/tags"):
+            tag_payloads.append(json.loads(body.decode("utf-8")))
             return 201, b"{}", {}
         if path.endswith("/releases"):
+            release_payloads.append(json.loads(body.decode("utf-8")))
             return 201, b'{"id": 303}', {}
         if "/attach_files" in path:
             import re as _re
 
-            match = _re.search(rb'filename="([^"]+)"', body or b"")
-            assert match, "multipart body missing filename"
-            uploaded.append(match.group(1).decode())
+            part = _re.search(rb'Content-Disposition: form-data; name="file"; filename="([^"]+)"', body or b"")
+            assert part, "multipart body missing file field/filename"
+            assert b"Content-Type: application/octet-stream" in (body or b"")
+            uploaded.append(part.group(1).decode())
             return 201, json.dumps({"browser_download_url": "https://gitee.com/files/x"}).encode(), {}
         raise AssertionError(f"unexpected request: {method} {url}")
 
@@ -460,6 +529,11 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     assert sequence[0] == ("GET", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/tags/v1.0.0")
     assert sequence[1][0] == "POST" and sequence[1][1].endswith("/tags")
     assert sequence[2] == ("POST", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases")
+    assert tag_payloads == [{"refs": "main", "tag_name": "v1.0.0", "tag_message": "Release v1.0.0"}]
+    assert release_payloads[0]["tag_name"] == "v1.0.0"
+    assert release_payloads[0]["name"] == f"Sulan NDR {VERSION}"
+    assert isinstance(release_payloads[0]["body"], str) and release_payloads[0]["body"].strip()
+    assert release_payloads[0]["prerelease"] is False
     assert len(uploaded) == 8
     assert "update-manifest.json.sig" in uploaded
     assert "发布完成" in captured.out
