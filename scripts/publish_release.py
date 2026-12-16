@@ -357,6 +357,7 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
             "already exist",
             "already_exists",
             "already been taken",
+            "has been taken",
             "tag_exist",
             "已存在",
             "已经存在",
@@ -369,11 +370,20 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
         if not (status in (400, 409, 422) and any(marker in text for marker in existing_markers)):
             raise _api_error("gitee", "创建标签", status, body, token)
 
+    # Gitee API v5 create-release requires target_commitish; the live API
+    # rejects the request with "target_commitish is missing" even though
+    # older docs described it as optional. Keep the branch name explicit.
     status, body = _gitee_call(
         "POST",
         f"{base}/releases",
         token,
-        payload={"tag_name": tag, "name": f"Sulan NDR {ctx['version']}", "body": notes, "prerelease": False},
+        payload={
+            "tag_name": tag,
+            "target_commitish": "main",
+            "name": f"Sulan NDR {ctx['version']}",
+            "body": notes,
+            "prerelease": False,
+        },
     )
     if status not in (200, 201):
         raise _api_error("gitee", "创建 Release", status, body, token)
@@ -387,6 +397,8 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
             content = item["path"].read_bytes()
         except OSError:
             raise PublishError(f"无法读取发布文件: {item['name']}") from None
+        # Gitee attach_files expects multipart/form-data with the part named
+        # "file" and returns AttachFile carrying browser_download_url.
         boundary, multipart = _multipart_body(item["name"], content)
         status, body = _gitee_call(
             "POST",

@@ -452,6 +452,7 @@ def test_publish_gitee_tag_and_release_payloads(monkeypatch):
     assert calls[2][1].endswith("/releases")
     assert release_kwargs["payload"] == {
         "tag_name": "v1.0.0",
+        "target_commitish": "main",
         "name": f"Sulan NDR {VERSION}",
         "body": "notes",
         "prerelease": False,
@@ -463,6 +464,8 @@ def test_publish_gitee_tag_and_release_payloads(monkeypatch):
     [
         (400, '{"messages":["同名标签已存在"]}'.encode("utf-8")),
         (400, b'{"messages":["tag_name has already been taken"]}'),
+        (400, '{"messages":["标签已存在"]}'.encode("utf-8")),
+        (400, b'{"message":"tag_name has been taken"}'),
         (409, b'{"message":"Tag already exists"}'),
         (422, b'{"messages":["already_exists"]}'),
         (400, b'{"error":"tag_exist"}'),
@@ -531,6 +534,7 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     assert sequence[2] == ("POST", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases")
     assert tag_payloads == [{"refs": "main", "tag_name": "v1.0.0", "tag_message": "Release v1.0.0"}]
     assert release_payloads[0]["tag_name"] == "v1.0.0"
+    assert release_payloads[0]["target_commitish"] == "main"
     assert release_payloads[0]["name"] == f"Sulan NDR {VERSION}"
     assert isinstance(release_payloads[0]["body"], str) and release_payloads[0]["body"].strip()
     assert release_payloads[0]["prerelease"] is False
@@ -538,6 +542,51 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     assert "update-manifest.json.sig" in uploaded
     assert "发布完成" in captured.out
     assert "已存在" not in captured.err
+
+
+def test_publish_gitee_existing_release_retry_does_not_reupload_assets(tmp_path, monkeypatch):
+    asset = tmp_path / "sulan-ndr-1.0.0-linux-x86_64.zip"
+    asset.write_bytes(b"zip")
+    ctx = {
+        "tag": "v1.0.0",
+        "version": VERSION,
+        "files": [{"name": asset.name, "path": asset, "size": 3, "content_type": "application/zip"}],
+    }
+    fake, calls = _fake_gitee_check(200, b'{"id": 101}')
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError, match="拒绝覆盖"):
+        pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
+    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+
+
+def test_publish_gitee_release_create_failure_stops_before_upload(tmp_path, monkeypatch):
+    asset = tmp_path / "sulan-ndr-1.0.0-linux-x86_64.zip"
+    asset.write_bytes(b"zip")
+    ctx = {
+        "tag": "v1.0.0",
+        "version": VERSION,
+        "files": [{"name": asset.name, "path": asset, "size": 3, "content_type": "application/zip"}],
+    }
+    calls = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 404, b"{}"
+        if path.endswith("/tags"):
+            return 201, b"{}"
+        if path.endswith("/releases"):
+            return 400, b'{"messages":["target_commitish is missing"]}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError, match="创建 Release"):
+        pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("POST", "/repos/owner/repo/tags"),
+        ("POST", "/repos/owner/repo/releases"),
+    ]
 
 
 def _github_ctx() -> dict:

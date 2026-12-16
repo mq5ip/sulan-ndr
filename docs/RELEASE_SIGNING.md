@@ -121,7 +121,7 @@ python3 src/scripts/publish_release.py --provider github --dir releases \
 - 上传顺序固定：5 个 ZIP → `SHA256SUMS` → `update-manifest.json` → `update-manifest.json.sig`；
   因此升级源在任一资产上传完成前都不会看到缺失签名的完整清单，后端还会对缺失签名/资产 fail-closed。
 - 已存在同名 Release 时脚本拒绝覆盖（Gitee/GitHub 均为先查 tag 再创建）；若上传中途失败，需由发布方人工核对并清理半成品 Release 后再重跑，避免出现资产不完整。
-- Gitee API v5 协议细节：创建标签 `POST /repos/{owner}/{repo}/tags` 发送 `{"refs":"main","tag_name":"<tag>","tag_message":"Release <tag>"}`（`refs` 必填）；若响应 400/409/422 且文案明确表明标签已存在（如 `already exists` / `已存在` / `同名标签`），脚本视为已存在并继续创建 Release，其他错误（例如 `refs is missing`）立即失败且不上传资产。创建 Release 发送 `tag_name/name/body/prerelease=false`；上传资产为 `POST /releases/{release_id}/attach_files` 的 multipart 字段 `file`。
+- Gitee API v5 协议细节：创建标签 `POST /repos/{owner}/{repo}/tags` 发送 `{"refs":"main","tag_name":"<tag>","tag_message":"Release <tag>"}`（`refs` 必填）；若响应 400/409/422 且文案明确表明标签已存在（如 `already exists` / `has been taken` / `已存在` / `同名标签`），脚本视为已存在并继续创建 Release，其他错误（例如 `refs is missing`）立即失败且不上传资产。创建 Release 发送 `tag_name/target_commitish="main"/name/body/prerelease=false`（Gitee API v5 实际要求 `target_commitish`，缺失时返回 400 `target_commitish is missing`）；上传资产为 `POST /releases/{release_id}/attach_files` 的 multipart 字段 `file`（返回 AttachFile 的 `browser_download_url` 作为校验字段）。
 - 脚本输出的错误消息会隐藏 token/URL 中的 `access_token`；不会输出 token 或私钥内容。
 - 旧版 `releases/` 中若同时存在旧的 `.sig`，更换清单后必须重新 `--sign`；旧签名无法通过新清单验签，发布脚本会拒绝上传。
 
@@ -150,15 +150,15 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest src/scripts/tests/test_release_scr
 
 已执行结果（本机 Windows，Python 3.14.3，cryptography 50.0.2）：
 
-- 脚本单测：**43 passed**（1 条 anyio pytest 弃用 warning）。覆盖清单与后端 `_validate_manifest` 一致性、清单确定性、ZIP/SHA256SUMS 缺失/多余/篡改/重复与元数据不一致拒绝、Ed25519 签验/篡改/错钥/多格式、CLI 未签名提示/缺私钥 env 不写 `.sig`/`--verify`/`--fingerprint`、dry-run 不发起网络且不伪称上传、缺 token 不联网、假 HTTP 下两站各按顺序上传 8 资产且 token 不出现在输出、错误信息脱敏。
-- 真实发布包清单验证：`python3 src/scripts/release_manifest.py --dir releases` 对 `releases/` 当前 5 个终建 ZIP + `SHA256SUMS` 生成清单（product=Sulan NDR，version=1.0.0，build=1.0.0.20261216060251.81dbabf，3 个 NDR 资产），经后端 `online_upgrade._validate_manifest` 校验通过；脚本单测 43 passed（含 Gitee 标签/Release payload、已存在标签容错与 multipart `file` 字段断言）。仓库内受信公钥加载成功（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；在伪 Linux 安装布局下调用 `online_upgrade.get_status()` 返回 `available=true`、`signature.key_configured=true`、`signature.status=unchecked`；将 `TRUSTED_KEY_PATH` 临时指向缺失文件时返回 `available=false`、`reason=public_key_unavailable`。当前工作区保留该**未签名** `update-manifest.json`（文件 SHA-256 `194bf3dfd56eddaaf0934e16283ccdb8c714680ac06b69273f52896b4a5fdc48`），**没有** `update-manifest.json.sig`；发布前必须由发布方本机 `--sign` 重新生成并验证签名。未改动任何发布 ZIP。
+- 脚本单测：**47 passed**（1 条 anyio pytest 弃用 warning，t12 补齐 Gitee release `target_commitish` 与已存在 Release 重试不重复上传断言）。覆盖清单与后端 `_validate_manifest` 一致性、清单确定性、ZIP/SHA256SUMS 缺失/多余/篡改/重复与元数据不一致拒绝、Ed25519 签验/篡改/错钥/多格式、CLI 未签名提示/缺私钥 env 不写 `.sig`/`--verify`/`--fingerprint`、dry-run 不发起网络且不伪称上传、缺 token 不联网、假 HTTP 下两站各按顺序上传 8 资产且 token 不出现在输出、错误信息脱敏。
+- 真实发布包清单验证：`python3 src/scripts/release_manifest.py --dir releases` 对 `releases/` 当前 5 个终建 ZIP + `SHA256SUMS` 生成清单（product=Sulan NDR，version=1.0.0，build=1.0.0.20261216060251.81dbabf，3 个 NDR 资产），经后端 `online_upgrade._validate_manifest` 校验通过；脚本单测 47 passed（含 Gitee 标签/Release payload、`target_commitish=main`、已存在标签容错、已存在 Release 重试不重复上传与 multipart `file` 字段断言）。仓库内受信公钥加载成功（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；在伪 Linux 安装布局下调用 `online_upgrade.get_status()` 返回 `available=true`、`signature.key_configured=true`、`signature.status=unchecked`；将 `TRUSTED_KEY_PATH` 临时指向缺失文件时返回 `available=false`、`reason=public_key_unavailable`。当前工作区保留该**未签名** `update-manifest.json`（文件 SHA-256 `194bf3dfd56eddaaf0934e16283ccdb8c714680ac06b69273f52896b4a5fdc48`），**没有** `update-manifest.json.sig`；发布前必须由发布方本机 `--sign` 重新生成并验证签名。未改动任何发布 ZIP。
 - YAML 语法：`ci.yml` 与 `release.yml` 可被 PyYAML 解析（`on` 按字符串校验）。
 - 敏感扫描：`python scripts/open_source_scan.py --root .`（见 `docs/OPEN_SOURCE_SCAN_REPORT.md`）。
 
 ### 尚未验证（需发布方在有凭据/密钥的环境执行）
 
 - 真实用户私钥文件经 CLI `--sign` 签名的端到端运行（当前没有发布方私钥，也不允许 Agent 生成/读取私钥）；签名/验签算法路径已由内存临时密钥测试覆盖。
-- 真实 Gitee Releases / GitHub Releases API 上传（当前无可用 token 且全程未联网）；两站协议流程由假 HTTP 测试覆盖。Gitee 创建标签曾因旧 payload 使用 `ref`/`message` 而返回 400 `{"messages":["refs is missing"]}`，已按 Gitee API v5 改为 `refs`/`tag_name`/`tag_message` 并由 mock 覆盖；真实 token 下的标签创建、Release 创建与 8 资产上传仍待发布方本机重跑确认（权限、限流等尚未实测）。
+- 真实 Gitee Releases / GitHub Releases API 上传（当前无可用 token 且全程未联网）；两站协议流程由假 HTTP 测试覆盖。Gitee 创建标签曾因旧 payload 使用 `ref`/`message` 而返回 400 `{"messages":["refs is missing"]}`，已按 Gitee API v5 改为 `refs`/`tag_name`/`tag_message` 并由 mock 覆盖；发布方本机实跑已成功创建标签，但创建 Release 仍因缺 `target_commitish` 返回 400 `{"messages":["target_commitish is missing"]}`；已补 `target_commitish="main"` 并由 mock 覆盖，真实 token 下的 Release 创建与 8 资产上传仍待发布方本机重跑确认（权限、限流、attach_files 真实响应等尚未实测）。
 - GitHub Actions `release.yml` 尚未在 GitHub 上实际运行（本地只做静态校验）；首次运行时需确认 `actions/*` 版本、`secrets.GITHUB_TOKEN` 写权限与仓库 Actions 策略。
 - 受信公钥 `src/backend/app/domains/system/trusted_release_key.pub` 已提交（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；其与发布方私钥的配对关系及真实签名结果须由发布方本机 `--sign` 后经 `--verify`/`publish_release.py --dry-run` 确认。在签名清单发布前在线升级按设计 fail-closed，不会信任任何清单。
 - `secrets.NDR_RELEASE_SIGNING_KEY` / `secrets.GITEE_TOKEN` 尚未配置；配置前工作流按第 6 节行为构建后失败或跳过 Gitee。
