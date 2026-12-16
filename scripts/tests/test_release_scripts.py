@@ -254,6 +254,8 @@ def test_publish_dry_run_does_not_call_network_or_fabricate_upload(tmp_path, mon
     assert "未上传任何文件" in out
     assert "已上传" not in out
     assert "发布完成" not in out
+    assert "资产对账计划" in out
+    assert "冲突" in out and "缺失" in out and "已有" in out
     assert "- gitee: 未设置" in out
     assert "- github: 未设置" in out
 
@@ -405,12 +407,24 @@ def test_publish_gitee_200_without_valid_id_treated_as_not_found(monkeypatch, ch
 
 
 @pytest.mark.parametrize("check_body", [b'{"id": 101}', b'{"id": 0}', b'{"id": "rel-1"}'])
-def test_publish_gitee_200_with_valid_id_refuses_existing_release(monkeypatch, check_body):
-    fake, calls = _fake_gitee_check(200, check_body)
+def test_publish_gitee_200_with_valid_id_reconciles_existing_release(monkeypatch, check_body):
+    calls = []
+    release_id = json.loads(check_body)["id"]
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 200, check_body
+        if path == f"/repos/owner/repo/releases/{release_id}":
+            return 200, b'{"assets": []}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
     monkeypatch.setattr(pub, "_gitee_call", fake)
-    with pytest.raises(pub.PublishError, match="已存在"):
-        pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
-    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+    assert pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes") == "https://gitee.com/owner/repo/releases/tag/v1.0.0"
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("GET", f"/repos/owner/repo/releases/{release_id}"),
+    ]
 
 
 def test_publish_gitee_404_continues_and_other_status_fails(monkeypatch):
@@ -425,6 +439,187 @@ def test_publish_gitee_404_continues_and_other_status_fails(monkeypatch):
         with pytest.raises(pub.PublishError):
             pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
         assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+
+
+def _ctx_with_files(tmp_path, specs):
+    files = []
+    for name, size in specs:
+        path = tmp_path / name
+        path.write_bytes(b"x" * size)
+        files.append({"name": name, "path": path, "size": size, "content_type": "application/zip"})
+    return {"tag": "v1.0.0", "version": VERSION, "files": files}
+
+
+def test_plan_reconcile_classifies_matched_missing_conflict_and_extras(tmp_path):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3), ("b.zip", 4)])
+    plan = pub.plan_reconcile("gitee", ctx["files"], [{"name": "a.zip", "size": 3}, {"name": "extra.bin", "size": 9}])
+    assert [item["name"] for item in plan["matched"]] == ["a.zip"]
+    assert [item["name"] for item in plan["missing"]] == ["b.zip"]
+    assert plan["extras"] == ["extra.bin"]
+    with pytest.raises(pub.PublishError, match="大小不一致"):
+        pub.plan_reconcile("gitee", ctx["files"], [{"name": "a.zip", "size": 5}])
+    for bad_assets in (None, {}, [{"name": "a.zip"}], [{"name": "a.zip", "size": True}], [{"name": "", "size": 1}], [{"name": "a.zip", "size": 3}, {"name": "a.zip", "size": 3}]):
+        with pytest.raises(pub.PublishError):
+            pub.plan_reconcile("github", ctx["files"], bad_assets)
+
+
+def test_publish_gitee_partial_reconciles_and_uploads_only_missing(tmp_path, monkeypatch, capsys):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3), ("b.zip", 4)])
+    calls = []
+    uploaded = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 200, b'{"id": 101, "html_url": "https://gitee.com/owner/repo/releases/tag/v1.0.0"}'
+        if path == "/repos/owner/repo/releases/101":
+            return 200, json.dumps({"assets": [{"name": "a.zip", "size": 3}, {"name": "extra.bin", "size": 9}]}).encode()
+        if path == "/repos/owner/repo/releases/101/attach_files":
+            uploaded.append(kwargs["body"])
+            return 201, b'{"browser_download_url": "https://gitee.com/files/b.zip"}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    url = pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
+    out = capsys.readouterr().out
+    assert url == "https://gitee.com/owner/repo/releases/tag/v1.0.0"
+    assert len(uploaded) == 1 and b'filename="b.zip"' in uploaded[0]
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("GET", "/repos/owner/repo/releases/101"),
+        ("POST", "/repos/owner/repo/releases/101/attach_files"),
+    ]
+    assert "跳过 a.zip" in out and "额外资产" in out and "已上传 b.zip" in out
+
+
+def test_publish_gitee_conflict_fails_closed_without_upload(tmp_path, monkeypatch):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 4)])
+    calls = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 200, b'{"id": 101}'
+        if path == "/repos/owner/repo/releases/101":
+            return 200, b'{"assets": [{"name": "a.zip", "size": 5}]}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError, match="大小不一致"):
+        pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("GET", "/repos/owner/repo/releases/101"),
+    ]
+
+
+@pytest.mark.parametrize("detail", [b"null", b"{}", b'{"assets": null}', b'{"assets": "x"}', b"not-json"])
+def test_publish_gitee_existing_release_bad_assets_fails_closed(tmp_path, monkeypatch, detail):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 4)])
+
+    def fake(method, path, token, **kwargs):
+        if "/releases/tags/" in path:
+            return 200, b'{"id": 101}'
+        if path == "/repos/owner/repo/releases/101":
+            return 200, detail
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError):
+        pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
+
+
+def test_publish_gitee_tag_without_release_creates_and_uploads_all(tmp_path, monkeypatch):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3)])
+    calls = []
+    uploaded = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 404, b"{}"
+        if path.endswith("/tags"):
+            return 400, '{"messages":["同名标签已存在"]}'.encode("utf-8")
+        if path.endswith("/releases"):
+            assert kwargs["payload"]["target_commitish"] == "main"
+            return 201, b'{"id": 303}'
+        if path == "/repos/owner/repo/releases/303/attach_files":
+            uploaded.append(kwargs["body"])
+            return 201, b'{"browser_download_url": "https://gitee.com/files/a.zip"}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    assert pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes").endswith("/releases/tag/v1.0.0")
+    assert len(uploaded) == 1 and b'filename="a.zip"' in uploaded[0]
+    assert [c[1] for c in calls] == [
+        "/repos/owner/repo/releases/tags/v1.0.0",
+        "/repos/owner/repo/tags",
+        "/repos/owner/repo/releases",
+        "/repos/owner/repo/releases/303/attach_files",
+    ]
+
+
+def _fake_github_reconcile(tmp_path, remote_assets, uploads):
+    calls = []
+
+    def fake(method, url, token, **kwargs):
+        calls.append((method, url))
+        if "/releases/tags/" in url:
+            return 200, b'{"id": 7, "html_url": "https://github.com/owner/repo/releases/tag/v1.0.0"}'
+        if url == "/repos/owner/repo/releases/7/assets?per_page=100":
+            return 200, json.dumps(remote_assets).encode()
+        if url.startswith("https://uploads.github.com/repos/owner/repo/releases/7/assets?"):
+            from urllib.parse import parse_qs, urlparse
+
+            name = parse_qs(urlparse(url).query)["name"][0]
+            uploads.append(name)
+            return 201, json.dumps({"browser_download_url": f"https://github.com/files/{name}"}).encode()
+        raise AssertionError(f"unexpected github call {method} {url}")
+
+    return fake, calls
+
+
+def test_publish_github_partial_complete_and_conflict(tmp_path, monkeypatch):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3), ("b.zip", 4)])
+    uploads = []
+    fake, calls = _fake_github_reconcile(tmp_path, [{"name": "a.zip", "size": 3}], uploads)
+    monkeypatch.setattr(pub, "_github_call", fake)
+    url = pub.publish_github(ctx, "unit-test-token-github", "owner/repo", "notes")
+    assert url == "https://github.com/owner/repo/releases/tag/v1.0.0"
+    assert uploads == ["b.zip"]
+    assert [c[1] for c in calls] == [
+        "/repos/owner/repo/releases/tags/v1.0.0",
+        "/repos/owner/repo/releases/7/assets?per_page=100",
+        "https://uploads.github.com/repos/owner/repo/releases/7/assets?name=b.zip",
+    ]
+
+    uploads.clear()
+    fake, calls = _fake_github_reconcile(tmp_path, [{"name": "a.zip", "size": 3}, {"name": "b.zip", "size": 4}], uploads)
+    monkeypatch.setattr(pub, "_github_call", fake)
+    assert pub.publish_github(ctx, "unit-test-token-github", "owner/repo", "notes") == "https://github.com/owner/repo/releases/tag/v1.0.0"
+    assert uploads == []
+    assert len(calls) == 2
+
+    uploads.clear()
+    fake, calls = _fake_github_reconcile(tmp_path, [{"name": "a.zip", "size": 99}], uploads)
+    monkeypatch.setattr(pub, "_github_call", fake)
+    with pytest.raises(pub.PublishError, match="大小不一致"):
+        pub.publish_github(ctx, "unit-test-token-github", "owner/repo", "notes")
+    assert uploads == []
+
+
+def test_publish_github_existing_assets_query_failure_and_malformed_fail_closed(tmp_path, monkeypatch):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3)])
+    for response in ((500, b'{"message": "err"}'), (200, b'{"assets": []}'), (200, b"null")):
+        def fake(method, url, token, _resp=response, **kwargs):
+            if "/releases/tags/" in url:
+                return 200, b'{"id": 7}'
+            return _resp
+
+        monkeypatch.setattr(pub, "_github_call", fake)
+        with pytest.raises(pub.PublishError):
+            pub.publish_github(ctx, "unit-test-token-github", "owner/repo", "notes")
+
 
 
 def test_publish_gitee_tag_and_release_payloads(monkeypatch):
@@ -552,11 +747,22 @@ def test_publish_gitee_existing_release_retry_does_not_reupload_assets(tmp_path,
         "version": VERSION,
         "files": [{"name": asset.name, "path": asset, "size": 3, "content_type": "application/zip"}],
     }
-    fake, calls = _fake_gitee_check(200, b'{"id": 101}')
+    calls = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return 200, b'{"id": 101}'
+        if path == "/repos/owner/repo/releases/101":
+            return 200, json.dumps({"assets": [{"name": asset.name, "size": 3}]}).encode()
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
     monkeypatch.setattr(pub, "_gitee_call", fake)
-    with pytest.raises(pub.PublishError, match="拒绝覆盖"):
-        pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes")
-    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+    assert pub.publish_gitee(ctx, "unit-test-token-gitee", "owner/repo", "notes") == "https://gitee.com/owner/repo/releases/tag/v1.0.0"
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("GET", "/repos/owner/repo/releases/101"),
+    ]
 
 
 def test_publish_gitee_release_create_failure_stops_before_upload(tmp_path, monkeypatch):
@@ -593,17 +799,23 @@ def _github_ctx() -> dict:
     return {"tag": "v1.0.0", "version": VERSION, "files": []}
 
 
-def test_publish_github_200_with_id_refuses_existing_and_body_without_id_fails_closed(monkeypatch):
+def test_publish_github_existing_release_reconciles_and_body_without_id_fails_closed(monkeypatch):
     calls = []
 
     def fake_existing(method, url, token, **kwargs):
         calls.append((method, url))
-        return 200, b'{"id": 7}'
+        if "/releases/tags/" in url:
+            return 200, b'{"id": 7}'
+        if url == "/repos/owner/repo/releases/7/assets?per_page=100":
+            return 200, b"[]"
+        raise AssertionError(f"unexpected github call {method} {url}")
 
     monkeypatch.setattr(pub, "_github_call", fake_existing)
-    with pytest.raises(pub.PublishError, match="已存在"):
-        pub.publish_github(_github_ctx(), "unit-test-token-github", "owner/repo", "notes")
-    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+    assert pub.publish_github(_github_ctx(), "unit-test-token-github", "owner/repo", "notes") == "https://github.com/owner/repo/releases/tag/v1.0.0"
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("GET", "/repos/owner/repo/releases/7/assets?per_page=100"),
+    ]
 
     for body in (b"null", b"{}", b"", b"not-json"):
         calls.clear()

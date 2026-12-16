@@ -82,9 +82,36 @@ openssl pkey -in "$HOME/ndr-release-keys/release-signing-key.pem" -pubout \
 - 私钥文件只保存在发布方本机的受限目录（0600）；备份与轮换由发布方负责。若私钥泄露，应立即更换公钥并重新发布所有受影响的版本。
 - 私钥绝不写入仓库、CI 日志、Release 资产、工单系统、邮件或对话；不要用 `cat`/`echo` 打印私钥内容。
 
-## 5. 本地发布步骤（发布方本机）
+## 5. 自动与本地发布步骤（发布方本机）
 
-以下命令在仓库根目录执行；正式发布前先完成本地构建与自测。
+### 5.1 自动发布链路（推荐）
+
+日常开发完成后的版本同步与 Release 发布已自动化，不需要手工拼装或逐个上传资产：
+
+```powershell
+# 一次性配置（本机，仅需一次）
+python scripts\release_auto.py --setup          # 交互式录入 Gitee/GitHub 受限令牌，写入 %USERPROFILE%\.sulan-release\release_tokens.json（仅当前用户可读）
+powershell -ExecutionPolicy Bypass -File scripts\install_release_task.ps1   # 注册用户级后台任务（默认每 5 分钟检查一次）
+powershell -ExecutionPolicy Bypass -File scripts\install_release_task.ps1 -Status   # 查看任务（-Uninstall 卸载，-IntervalMinutes N 调整间隔）
+
+# 日常发布：自动递增版本、同步双仓，并触发后台发布
+python scripts\sync_remotes.py -m "feat: ..."
+
+# 手动立即执行 / 只演练不发布 / 查看状态
+python scripts\release_auto.py
+python scripts\release_auto.py --dry-run
+python scripts\release_auto.py --status
+```
+
+- **触发与流程**：`sync_remotes.py` 推送成功后（默认，`--no-release` 可关闭）在仓库根写 `.release-pending.json` 标记。`release_auto.py --worker` 检测到标记后依次：校验标记（schema、版本、提交、远端 `main` 指向、`src/VERSION`、源码指纹）→ 清理旧清单/签名 → 在 `src/frontend` 执行 `npm ci --no-audit --no-fund` 与 `npm run build`（`tsc --noEmit && vite build`，需 Node.js 22/npm 或 `NDR_NPM` 指定路径）→ 运行 `scripts/build-release.sh --arch all` 构建 5 个 ZIP → 校验 `releases/SHA256SUMS` → `scripts/release_manifest.py --dir releases --sign` → `--verify`（仓库受信公钥）→ `scripts/publish_release.py --provider all --dir releases --public-key backend/app/domains/system/trusted_release_key.pub --tag v<version>`。成功后写 `.release-state/last-release.json`（8 个资产的名称/大小/SHA-256/URL/时间）并删除标记；任一阶段失败保留标记与状态，记录失败阶段与脱敏后的错误，退避 10 分钟后重试。
+- **标签与版本**：`sync_remotes.py` 在写标记前动态分配版本：目标 `vX.Y.Z` 已被任一远端占用时自动 patch 递增，绝不覆盖已有标签/Release；发布时若已有 Release 仅缺少部分资产，`publish_release.py` 按「名称+大小」对账后只补传缺失资产，同名资产大小不一致则 fail-closed。
+- **凭据与私钥**：令牌来自 `%USERPROFILE%\.sulan-release\release_tokens.json`（`--setup` 创建，POSIX 下目录 0700/文件 0600；Windows 通过 icacls 仅授予当前用户）或环境变量 `GITEE_TOKEN`/`GITHUB_TOKEN`；`release_auto.py` 只通过子进程环境变量注入，不进入命令行参数、日志或状态文件；POSIX 下读取时若令牌文件权限过宽会拒绝，缺失时失败并保留标记。私钥仅通过 `NDR_RELEASE_SIGNING_KEY` 传入路径（默认 `%USERPROFILE%\.sulan-release\sulan-release-ed25519.pem`），脚本只检查文件存在并把路径交给签名步骤，不读取、不打印、不复制私钥内容。`--dry-run` 不读取凭据、不上传、不修改标记/状态。
+- **日志与状态**：`.release-state/release.log`（1 MiB 轮转；令牌、签名、密码等敏感键值在写入前脱敏）、`.release-state/last-release.json`；跨进程文件锁保证同一时间仅一个发布实例（`--worker` 遇到已持有锁时安静退出 0；手动执行退出 1）。`--worker` 由后台任务/pcron 调度；POSIX 可用 `*/5 * * * * cd /path/to/repo && python3 scripts/release_auto.py --worker >/dev/null 2>&1`。
+- **系统相关**：前端构建需 Node.js 22 与 npm（`npm ci` + `npm run build`，脚本自动查找 `npm`/`npm.cmd`，也可用 `NDR_NPM` 指定）；`build-release.sh` 需要类 Unix `bash`，Windows 需安装 Git Bash（脚本自动查找）；需 `python` 3.11+（含 `cryptography`）。`--setup` 可在交互终端中录入令牌，令牌仅保存到本机受限文件，不回显、不进入命令历史。
+
+### 5.2 手工兜底步骤
+
+以下命令在仓库根目录执行；正式发布前先完成本地构建与自测。自动链路不可用时使用。
 
 ```bash
 # 0) 前端构建（若尚未构建）
@@ -120,8 +147,7 @@ python3 src/scripts/publish_release.py --provider github --dir releases \
 - `--tag` 默认 `v<清单 version>` 且必须严格等于 `v<version>`；脚本先验签、再用 ZIP 重新计算清单并比对，全部一致才上传。
 - 上传顺序固定：5 个 ZIP → `SHA256SUMS` → `update-manifest.json` → `update-manifest.json.sig`；
   因此升级源在任一资产上传完成前都不会看到缺失签名的完整清单，后端还会对缺失签名/资产 fail-closed。
-- 已存在同名 Release 时脚本拒绝覆盖（Gitee/GitHub 均为先查 tag 再创建）；若上传中途失败，需由发布方人工核对并清理半成品 Release 后再重跑，避免出现资产不完整。
-- Gitee API v5 协议细节：创建标签 `POST /repos/{owner}/{repo}/tags` 发送 `{"refs":"main","tag_name":"<tag>","tag_message":"Release <tag>"}`（`refs` 必填）；若响应 400/409/422 且文案明确表明标签已存在（如 `already exists` / `has been taken` / `已存在` / `同名标签`），脚本视为已存在并继续创建 Release，其他错误（例如 `refs is missing`）立即失败且不上传资产。创建 Release 发送 `tag_name/target_commitish="main"/name/body/prerelease=false`（Gitee API v5 实际要求 `target_commitish`，缺失时返回 400 `target_commitish is missing`）；上传资产为 `POST /releases/{release_id}/attach_files` 的 multipart 字段 `file`（返回 AttachFile 的 `browser_download_url` 作为校验字段）。
+- 已存在同名 Release 时脚本不覆盖（Gitee/GitHub 均为先查 tag 再创建）：若同名 Release 已存在且已有资产，先按「名称+大小」对账，只补传缺失或中断的资产；同名资产大小不一致时 fail-closed 停止。远端额外资产保留不删。
 - 脚本输出的错误消息会隐藏 token/URL 中的 `access_token`；不会输出 token 或私钥内容。
 - 旧版 `releases/` 中若同时存在旧的 `.sig`，更换清单后必须重新 `--sign`；旧签名无法通过新清单验签，发布脚本会拒绝上传。
 
@@ -150,15 +176,16 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest src/scripts/tests/test_release_scr
 
 已执行结果（本机 Windows，Python 3.14.3，cryptography 50.0.2）：
 
-- 脚本单测：**47 passed**（1 条 anyio pytest 弃用 warning，t12 补齐 Gitee release `target_commitish` 与已存在 Release 重试不重复上传断言）。覆盖清单与后端 `_validate_manifest` 一致性、清单确定性、ZIP/SHA256SUMS 缺失/多余/篡改/重复与元数据不一致拒绝、Ed25519 签验/篡改/错钥/多格式、CLI 未签名提示/缺私钥 env 不写 `.sig`/`--verify`/`--fingerprint`、dry-run 不发起网络且不伪称上传、缺 token 不联网、假 HTTP 下两站各按顺序上传 8 资产且 token 不出现在输出、错误信息脱敏。
-- 真实发布包清单验证：`python3 src/scripts/release_manifest.py --dir releases` 对 `releases/` 当前 5 个终建 ZIP + `SHA256SUMS` 生成清单（product=Sulan NDR，version=1.0.0，build=1.0.0.20261216060251.81dbabf，3 个 NDR 资产），经后端 `online_upgrade._validate_manifest` 校验通过；脚本单测 47 passed（含 Gitee 标签/Release payload、`target_commitish=main`、已存在标签容错、已存在 Release 重试不重复上传与 multipart `file` 字段断言）。仓库内受信公钥加载成功（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；在伪 Linux 安装布局下调用 `online_upgrade.get_status()` 返回 `available=true`、`signature.key_configured=true`、`signature.status=unchecked`；将 `TRUSTED_KEY_PATH` 临时指向缺失文件时返回 `available=false`、`reason=public_key_unavailable`。当前工作区保留该**未签名** `update-manifest.json`（文件 SHA-256 `194bf3dfd56eddaaf0934e16283ccdb8c714680ac06b69273f52896b4a5fdc48`），**没有** `update-manifest.json.sig`；发布前必须由发布方本机 `--sign` 重新生成并验证签名。未改动任何发布 ZIP。
+- 脚本单测：`pytest src/scripts/tests/test_release_scripts.py -q` → **58 passed**（1 条 anyio pytest 弃用 warning）；`python -B -u scripts/tests/test_release_auto.py` → **30 tests OK**；`pytest scripts/tests/test_sync_remotes.py -q` → **26 passed**。覆盖清单与后端 `_validate_manifest` 一致性、清单确定性、ZIP/SHA256SUMS 缺失/多余/篡改/重复与元数据不一致拒绝、Ed25519 签验/篡改/错钥/多格式、CLI 未签名提示/缺私钥 env 不写 `.sig`/`--verify`/`--fingerprint`、dry-run 不发起网络且不伪称上传、缺 token 不联网、假 HTTP 下两站各按顺序上传 8 资产且 token 不出现在输出、错误信息脱敏；含 Gitee/GitHub 资产对账续传、同名冲突/状态异常 fail-closed、同步时标记写入与标签占用自动递增、前端构建失败/缺 npm/缺私钥提前失败、自动发布链路各阶段失败/退避/凭据与状态脱敏/锁互斥（测试使用临时合成占位私钥与假 runner，不触碰真实私钥/token）。
+- 真实发布包清单验证：`python3 src/scripts/release_manifest.py --dir releases` 对 `releases/` 当前 5 个终建 ZIP + `SHA256SUMS` 生成清单（product=Sulan NDR，version=1.0.0，build=1.0.0.20261216060251.81dbabf，3 个 NDR 资产），经后端 `online_upgrade._validate_manifest` 校验通过；脚本单测 19 passed。仓库内受信公钥加载成功（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；在伪 Linux 安装布局下调用 `online_upgrade.get_status()` 返回 `available=true`、`signature.key_configured=true`、`signature.status=unchecked`；将 `TRUSTED_KEY_PATH` 临时指向缺失文件时返回 `available=false`、`reason=public_key_unavailable`。当前工作区保留该**未签名** `update-manifest.json`（文件 SHA-256 `194bf3dfd56eddaaf0934e16283ccdb8c714680ac06b69273f52896b4a5fdc48`），**没有** `update-manifest.json.sig`；发布前必须由发布方本机 `--sign` 重新生成并验证签名。未改动任何发布 ZIP。
 - YAML 语法：`ci.yml` 与 `release.yml` 可被 PyYAML 解析（`on` 按字符串校验）。
 - 敏感扫描：`python scripts/open_source_scan.py --root .`（见 `docs/OPEN_SOURCE_SCAN_REPORT.md`）。
 
 ### 尚未验证（需发布方在有凭据/密钥的环境执行）
 
 - 真实用户私钥文件经 CLI `--sign` 签名的端到端运行（当前没有发布方私钥，也不允许 Agent 生成/读取私钥）；签名/验签算法路径已由内存临时密钥测试覆盖。
-- 真实 Gitee Releases / GitHub Releases API 上传（当前无可用 token 且全程未联网）；两站协议流程由假 HTTP 测试覆盖。Gitee 创建标签曾因旧 payload 使用 `ref`/`message` 而返回 400 `{"messages":["refs is missing"]}`，已按 Gitee API v5 改为 `refs`/`tag_name`/`tag_message` 并由 mock 覆盖；发布方本机实跑已成功创建标签，但创建 Release 仍因缺 `target_commitish` 返回 400 `{"messages":["target_commitish is missing"]}`；已补 `target_commitish="main"` 并由 mock 覆盖，真实 token 下的 Release 创建与 8 资产上传仍待发布方本机重跑确认（权限、限流、attach_files 真实响应等尚未实测）。
+- 自动发布链路（`release_auto.py --setup` / 后台任务注册 / 实际构建+签名+上传 + 真实令牌文件权限）未在发布方本机实际运行；`install_release_task.ps1` 仅通过语法解析与 `-Status`（未安装）检查，未执行 `-Install` 注册计划任务。
+- 真实 Gitee Releases / GitHub Releases API 上传（当前无可用 token 且全程未联网）；两站协议流程由假 HTTP 测试覆盖，但真实 API 的权限、限流、字段差异尚未实测。
 - GitHub Actions `release.yml` 尚未在 GitHub 上实际运行（本地只做静态校验）；首次运行时需确认 `actions/*` 版本、`secrets.GITHUB_TOKEN` 写权限与仓库 Actions 策略。
 - 受信公钥 `src/backend/app/domains/system/trusted_release_key.pub` 已提交（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）；其与发布方私钥的配对关系及真实签名结果须由发布方本机 `--sign` 后经 `--verify`/`publish_release.py --dry-run` 确认。在签名清单发布前在线升级按设计 fail-closed，不会信任任何清单。
 - `secrets.NDR_RELEASE_SIGNING_KEY` / `secrets.GITEE_TOKEN` 尚未配置；配置前工作流按第 6 节行为构建后失败或跳过 Gitee。

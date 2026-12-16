@@ -329,70 +329,148 @@ def _release_from_body(body: bytes) -> dict[str, Any] | None:
     return None
 
 
+def _remote_asset_map(provider: str, assets: Any) -> dict[str, int]:
+    """Validate remote asset list and return name -> size."""
+    if not isinstance(assets, list):
+        raise PublishError(f"{provider} 远端资产列表格式异常（不是数组），拒绝继续")
+    mapping: dict[str, int] = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise PublishError(f"{provider} 远端资产列表存在非法条目，拒绝继续")
+        name = asset.get("name")
+        size = asset.get("size")
+        if not isinstance(name, str) or not name.strip():
+            raise PublishError(f"{provider} 远端资产缺少有效名称，拒绝继续")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise PublishError(f"{provider} 远端资产 {name} 缺少有效大小，拒绝继续")
+        if name in mapping:
+            raise PublishError(f"{provider} 远端存在重复资产名 {name}，拒绝继续")
+        mapping[name] = size
+    return mapping
+
+
+def plan_reconcile(provider: str, files: list[dict[str, Any]], remote_assets: Any) -> dict[str, Any]:
+    """Compare local release files with remote assets.
+
+    Matching name + size is skipped; missing entries are uploaded; a same-name
+    asset with a different size is a hard conflict (never overwrite/delete).
+    Extra remote assets outside the local manifest are left untouched.
+    """
+    remote = _remote_asset_map(provider, remote_assets)
+    local_names = {item["name"] for item in files}
+    matched: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    conflicts: list[str] = []
+    for item in files:
+        name = item["name"]
+        if name not in remote:
+            missing.append(item)
+            continue
+        if remote[name] == item["size"]:
+            matched.append(item)
+        else:
+            conflicts.append(f"{name}（远端 {remote[name]} 字节，本地 {item['size']} 字节）")
+    extras = [name for name in remote if name not in local_names]
+    if conflicts:
+        raise PublishError(
+            f"{provider} 已有同名资产但大小不一致，拒绝覆盖或删除: " + "；".join(conflicts)
+        )
+    return {"missing": missing, "matched": matched, "extras": extras}
+
+
+def _print_reconcile_plan(provider: str, plan: dict[str, Any]) -> None:
+    print(
+        f"[{provider}] 资产对账：已存在且大小一致 {len(plan['matched'])} 个，"
+        f"缺失 {len(plan['missing'])} 个，远端额外保留 {len(plan['extras'])} 个"
+    )
+    for item in plan["matched"]:
+        print(f"[{provider}] 已存在且大小一致，跳过 {item['name']}（{item['size']} 字节）")
+    for item in plan["missing"]:
+        print(f"[{provider}] 缺失待补传 {item['name']}（{item['size']} 字节）")
+    for name in plan["extras"]:
+        print(f"[{provider}] 远端存在额外资产，保留不删除: {name}")
+
+
 def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str:
     tag = ctx["tag"]
     base = f"/repos/{repo}"
     quoted_tag = urllib.parse.quote(tag, safe="")
     status, body = _gitee_call("GET", f"{base}/releases/tags/{quoted_tag}", token)
+    existing: dict[str, Any] | None = None
     if status == 200:
-        if _release_from_body(body) is not None:
-            raise PublishError(f"Gitee Release 已存在（{tag}），拒绝覆盖")
+        existing = _release_from_body(body)
         # Gitee returns HTTP 200 with body `null` when the release does not exist;
         # only a dict carrying a valid id counts as an existing release.
     elif status != 404:
         raise _api_error("gitee", "检查 Release", status, body, token)
 
-    # Gitee API v5 create-tag fields: refs (required), tag_name, tag_message.
-    status, body = _gitee_call(
-        "POST",
-        f"{base}/tags",
-        token,
-        payload={"refs": "main", "tag_name": tag, "tag_message": f"Release {tag}"},
-    )
-    if status not in (200, 201):
-        text = _scrub(body[:500].decode("utf-8", "replace").lower(), token)
-        # A duplicate tag can surface as 400/409/422 with varied wording; only
-        # tolerate responses that clearly describe an already-existing tag.
-        existing_markers = (
-            "already exist",
-            "already_exists",
-            "already been taken",
-            "has been taken",
-            "tag_exist",
-            "已存在",
-            "已经存在",
-            "同名标签",
-            "标签同名",
-            "标签名称重复",
-            "标签名重复",
-            "标签重复",
+    if existing is not None:
+        release = existing
+        release_id = release["id"]
+        print(f"[gitee] Release {tag} 已存在（id={release_id}），不覆盖、不删除，按资产清单对账续传")
+        status, detail_body = _gitee_call("GET", f"{base}/releases/{release_id}", token)
+        if status != 200:
+            raise _api_error("gitee", "查询已有 Release 资产", status, detail_body, token)
+        detail = _parse_json(detail_body)
+        if not isinstance(detail, dict) or not isinstance(detail.get("assets"), list):
+            raise PublishError("Gitee 已有 Release 详情缺少 assets 列表，无法对账，拒绝继续")
+        plan = plan_reconcile("gitee", ctx["files"], detail["assets"])
+        _print_reconcile_plan("gitee", plan)
+        items_to_upload = plan["missing"]
+    else:
+        # Gitee API v5 create-tag fields: refs (required), tag_name, tag_message.
+        status, body = _gitee_call(
+            "POST",
+            f"{base}/tags",
+            token,
+            payload={"refs": "main", "tag_name": tag, "tag_message": f"Release {tag}"},
         )
-        if not (status in (400, 409, 422) and any(marker in text for marker in existing_markers)):
-            raise _api_error("gitee", "创建标签", status, body, token)
+        if status not in (200, 201):
+            text = _scrub(body[:500].decode("utf-8", "replace").lower(), token)
+            # A duplicate tag can surface as 400/409/422 with varied wording; only
+            # tolerate responses that clearly describe an already-existing tag.
+            existing_markers = (
+                "already exist",
+                "already_exists",
+                "already been taken",
+                "has been taken",
+                "tag_exist",
+                "已存在",
+                "已经存在",
+                "同名标签",
+                "标签同名",
+                "标签名称重复",
+                "标签名重复",
+                "标签重复",
+            )
+            if not (status in (400, 409, 422) and any(marker in text for marker in existing_markers)):
+                raise _api_error("gitee", "创建标签", status, body, token)
 
-    # Gitee API v5 create-release requires target_commitish; the live API
-    # rejects the request with "target_commitish is missing" even though
-    # older docs described it as optional. Keep the branch name explicit.
-    status, body = _gitee_call(
-        "POST",
-        f"{base}/releases",
-        token,
-        payload={
-            "tag_name": tag,
-            "target_commitish": "main",
-            "name": f"Sulan NDR {ctx['version']}",
-            "body": notes,
-            "prerelease": False,
-        },
-    )
-    if status not in (200, 201):
-        raise _api_error("gitee", "创建 Release", status, body, token)
-    release = _parse_json(body)
-    if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
-        raise PublishError("gitee 创建 Release 响应缺少 id")
-    release_id = release["id"]
+        # Gitee API v5 create-release requires target_commitish; the live API
+        # rejects the request with "target_commitish is missing" even though
+        # older docs described it as optional. Keep the branch name explicit.
+        status, body = _gitee_call(
+            "POST",
+            f"{base}/releases",
+            token,
+            payload={
+                "tag_name": tag,
+                "target_commitish": "main",
+                "name": f"Sulan NDR {ctx['version']}",
+                "body": notes,
+                "prerelease": False,
+            },
+        )
+        if status not in (200, 201):
+            raise _api_error("gitee", "创建 Release", status, body, token)
+        release = _parse_json(body)
+        if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
+            raise PublishError("gitee 创建 Release 响应缺少 id")
+        release_id = release["id"]
+        plan = plan_reconcile("gitee", ctx["files"], [])
+        items_to_upload = plan["missing"]
 
-    for item in ctx["files"]:
+    for item in items_to_upload:
         try:
             content = item["path"].read_bytes()
         except OSError:
@@ -414,42 +492,63 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
         if not isinstance(result, dict) or not result.get("browser_download_url"):
             raise PublishError(f"gitee 上传 {item['name']} 响应异常：缺少下载地址")
         print(f"[gitee] 已上传 {item['name']}（{item['size']} 字节）")
-    return f"https://gitee.com/{repo}/releases/tag/{tag}"
+    html_url = release.get("html_url")
+    return html_url if isinstance(html_url, str) and html_url else f"https://gitee.com/{repo}/releases/tag/{tag}"
 
 
 def publish_github(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str:
     tag = ctx["tag"]
     quoted_tag = urllib.parse.quote(tag, safe="")
     status, body = _github_call("GET", f"/repos/{repo}/releases/tags/{quoted_tag}", token)
+    existing: dict[str, Any] | None = None
     if status == 200:
-        if _release_from_body(body) is not None:
-            raise PublishError(f"GitHub Release 已存在（{tag}），拒绝覆盖")
-        raise PublishError(f"GitHub 检查 Release 返回 200 但响应缺少有效 id，拒绝继续以免覆盖已有 Release（{tag}）")
+        existing = _release_from_body(body)
+        if existing is None:
+            raise PublishError(f"GitHub 检查 Release 返回 200 但响应缺少有效 id，拒绝继续以免覆盖已有 Release（{tag}）")
     elif status != 404:
         raise _api_error("github", "检查 Release", status, body, token)
 
-    status, body = _github_call(
-        "POST",
-        f"/repos/{repo}/releases",
-        token,
-        payload={
-            "tag_name": tag,
-            "target_commitish": "main",
-            "name": f"Sulan NDR {ctx['version']}",
-            "body": notes,
-            "draft": False,
-            "prerelease": False,
-        },
-    )
-    if status not in (200, 201):
-        raise _api_error("github", "创建 Release", status, body, token)
-    release = _parse_json(body)
-    if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
-        raise PublishError("github 创建 Release 响应缺少 id")
-    release_id = release["id"]
-    html_url = release.get("html_url") if isinstance(release.get("html_url"), str) else f"https://github.com/{repo}/releases/tag/{tag}"
+    if existing is not None:
+        release = existing
+        release_id = release["id"]
+        html_url = release.get("html_url") if isinstance(release.get("html_url"), str) and release.get("html_url") else f"https://github.com/{repo}/releases/tag/{tag}"
+        print(f"[github] Release {tag} 已存在（id={release_id}），不覆盖、不删除，按资产清单对账续传")
+        status, assets_body = _github_call(
+            "GET", f"/repos/{repo}/releases/{release_id}/assets?per_page=100", token
+        )
+        if status != 200:
+            raise _api_error("github", "查询已有 Release 资产", status, assets_body, token)
+        assets = _parse_json(assets_body)
+        if not isinstance(assets, list):
+            raise PublishError("GitHub 已有 Release 资产列表响应异常，无法对账，拒绝继续")
+        plan = plan_reconcile("github", ctx["files"], assets)
+        _print_reconcile_plan("github", plan)
+        items_to_upload = plan["missing"]
+    else:
+        status, body = _github_call(
+            "POST",
+            f"/repos/{repo}/releases",
+            token,
+            payload={
+                "tag_name": tag,
+                "target_commitish": "main",
+                "name": f"Sulan NDR {ctx['version']}",
+                "body": notes,
+                "draft": False,
+                "prerelease": False,
+            },
+        )
+        if status not in (200, 201):
+            raise _api_error("github", "创建 Release", status, body, token)
+        release = _parse_json(body)
+        if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
+            raise PublishError("github 创建 Release 响应缺少 id")
+        release_id = release["id"]
+        html_url = release.get("html_url") if isinstance(release.get("html_url"), str) and release.get("html_url") else f"https://github.com/{repo}/releases/tag/{tag}"
+        plan = plan_reconcile("github", ctx["files"], [])
+        items_to_upload = plan["missing"]
 
-    for item in ctx["files"]:
+    for item in items_to_upload:
         try:
             content = item["path"].read_bytes()
         except OSError:
@@ -507,6 +606,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"GitHub 发布目标: https://github.com/{repos[provider]}/releases/tag/{ctx['tag']}")
         if args.dry_run:
+            print("[DRY-RUN] 资产对账计划（不联网、不查询远端已有资产）：")
+            print("  - 已有：正式发布时按名称+大小核对，一致则跳过已有资产")
+            print("  - 缺失：仅补传远端缺失的资产")
+            print("  - 冲突：远端同名资产大小不一致时 fail-closed 失败，不覆盖、不删除")
             print("[DRY-RUN] 凭据状态（不读取、不显示内容）:")
             for provider in providers:
                 print(f"  - {provider}: {token_status(provider)}")
