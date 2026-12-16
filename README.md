@@ -13,6 +13,7 @@
 ## 目录
 
 - [核心能力](#核心能力)
+- [界面预览](#界面预览)
 - [系统架构](#系统架构)
 - [快速开始](#快速开始)
 - [文档](#文档)
@@ -38,6 +39,21 @@
 | 分布式探针 | 注册令牌、心跳与配置下发、批次幂等入库、离线队列断网续传、PCAP 上传、独立探针包与一键安装器 |
 | 系统管理 | 用户与角色（RBAC）、API 令牌（Scope）、审计日志、系统设置、GeoIP 库、主机监控、网络配置、系统内离线升级 |
 | 认证与安全 | 首登强制改密、图形验证码、TOTP 两步验证、JWT 刷新轮换与重放吊销、写操作审计 |
+
+## 界面预览
+
+> 截图取自验证环境，部分页面为演示/合成数据，仅用于功能展示。
+
+| 登录界面 | 总览控制台（实时状态） |
+|---|---|
+| ![登录界面](docs/assets/screenshots/login.png) | ![总览控制台](docs/assets/screenshots/dashboard.png) |
+| 登录界面：首登改密、图形验证码与 TOTP 两步验证 | 总览控制台：KPI、采集与实时通道状态、告警与事件趋势 |
+| **态势总览大屏（实时）** | **AI 研判助手** |
+| ![态势总览大屏](docs/assets/screenshots/screen-overview.png) | ![AI 研判助手](docs/assets/screenshots/ai-assistant.png) |
+| 态势总览大屏：1920×1080 实时态势，流量、告警与事件一屏总览 | AI 研判助手：OpenAI 兼容服务商与本地降级引擎 |
+| **IOC 情报源订阅** | **系统内离线升级** |
+| ![IOC 情报源订阅](docs/assets/screenshots/ioc-feeds.png) | ![系统内离线升级](docs/assets/screenshots/system-upgrade.png) |
+| IOC 情报源订阅：内置源与自定义源、定时同步与入库 IOC | 系统内离线升级：ZIP 上传、SHA-256 校验、二次确认与失败回滚 |
 
 ## 系统架构
 
