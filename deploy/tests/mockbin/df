@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 部署验证用 mock df。
+printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n'
+printf '/dev/mockroot      104857600   1048576 103809024       1%% /\n'
+exit 0

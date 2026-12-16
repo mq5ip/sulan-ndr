@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 部署验证用 mock chmod：记录调用，并在 POSIX 上继续执行真实 chmod（Windows Git bash 文件系统为 noacl，chmod 无效果）。
+echo "[mock chmod] $*" >> "${MOCK_LOG:-/dev/null}"
+if [ -x /usr/bin/chmod ]; then exec /usr/bin/chmod "$@"; fi
+exit 0

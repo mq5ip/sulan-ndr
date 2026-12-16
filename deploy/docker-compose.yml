@@ -1,0 +1,56 @@
+# 溯澜 NDR Docker Compose（bridge 模式，默认；HTTPS 9443 + Syslog 5514 端口映射）
+# 用法（在仓库根或发布目录）：
+#   docker compose -p sulan-ndr --env-file /opt/sulan-ndr/ndr.env up -d
+#   或由 install.sh --mode docker / ndrctl 管理（自动传入 --env-file 与 -f）
+# 需要直接采集宿主机网卡流量时改用 deploy/docker-compose.host.yml（host 网络 + NET_RAW/NET_ADMIN），
+# 或在 ndr.env 中设置 NDR_DOCKER_NETWORK=host 后执行 ndrctl restart。
+name: sulan-ndr
+
+services:
+  ndr-center:
+    image: ${NDR_IMAGE:-sulan-ndr}:${NDR_IMAGE_TAG:-latest}
+    build:
+      context: ${NDR_BUILD_CONTEXT:-..}
+      dockerfile: deploy/Dockerfile
+      args:
+        NDR_ARCH: ${NDR_ARCH:-}
+        NDR_OFFLINE: ${NDR_OFFLINE:-0}
+    container_name: sulan-ndr-center
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${NDR_HTTPS_PORT:-9443}:9443"
+      - "${NDR_SYSLOG_PORT:-5514}:5514/udp"
+      - "${NDR_SYSLOG_PORT:-5514}:5514/tcp"
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      NDR_ENV: production
+      NDR_DEMO_MODE: "${NDR_DEMO_MODE:-false}"
+      NDR_SEED_DEMO: "${NDR_SEED_DEMO:-false}"
+      NDR_DATA_DIR: /app/data
+      NDR_TLS_CERT: /app/certs/server.crt
+      NDR_TLS_KEY: /app/certs/server.key
+      NDR_HTTPS_PORT: "9443"
+      NDR_HTTP_HOST: 0.0.0.0
+      NDR_LOG_LEVEL: "${NDR_LOG_LEVEL:-INFO}"
+      NDR_BUILD: "${NDR_BUILD:-dev}"
+      NDR_GIT_COMMIT: "${NDR_GIT_COMMIT:-nogit}"
+      NDR_INITIAL_ADMIN_PASSWORD: "${NDR_INITIAL_ADMIN_PASSWORD:-}"
+      NDR_RESPONSE_LIVE_ENABLED: "${NDR_RESPONSE_LIVE_ENABLED:-false}"
+      NDR_HOST_OPS_ENABLED: "${NDR_HOST_OPS_ENABLED:-false}"
+      NDR_CAPTURE_INTERFACE: "${NDR_CAPTURE_INTERFACE:-}"
+    volumes:
+      - ${NDR_DATA_DIR:-../data}:/app/data
+      - ${NDR_CERTS_DIR:-./certs}:/app/certs
+    healthcheck:
+      test: ["CMD", "python", "/app/deploy/healthcheck.py", "--port", "9443", "--insecure", "--timeout", "4"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

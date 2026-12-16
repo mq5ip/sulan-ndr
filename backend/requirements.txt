@@ -1,0 +1,16 @@
+# Sulan NDR backend runtime + test dependencies (Python 3.11+)
+# 使用带上下界的版本范围：允许安全补丁/次版本升级，同时防止跨主版本破坏性变更。
+# 发布锁定版本见 backend/requirements.lock（与 deploy/wheelhouse/<arch> 离线清单一致）。
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+websockets>=15.0,<16.0
+sqlalchemy>=2.0,<3.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+python-multipart>=0.0.9,<1.0
+PyJWT>=2.8,<3.0
+httpx>=0.27,<1.0
+requests>=2.31,<3.0
+psutil>=5.9,<8.0
+cryptography>=42,<52
+pytest>=8.0,<10.0

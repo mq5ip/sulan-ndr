@@ -1,0 +1,29 @@
+[Unit]
+Description=Sulan NDR (溯澜 NDR) - 流量分析追踪威胁检测系统
+Documentation=file://@INSTALL_DIR@/current/docs/DEPLOYMENT.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@INSTALL_DIR@/current
+EnvironmentFile=@ENV_FILE@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=@INSTALL_DIR@/current/.venv/bin/uvicorn app.main:app --app-dir @INSTALL_DIR@/current/backend --host 0.0.0.0 --port @PORT@ --ssl-certfile @CERTS_DIR@/server.crt --ssl-keyfile @CERTS_DIR@/server.key --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+LimitNOFILE=65535
+# 旁路镜像采集/原始套接字需要 CAP_NET_RAW；本单元不修改主机网卡、路由与防火墙配置
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ndr-api
+
+[Install]
+WantedBy=multi-user.target

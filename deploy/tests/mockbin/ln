@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 部署验证用 mock ln：Windows/MSYS 下不能创建符号链接，这里用目录副本模拟 current 链接切换。
+set -u
+echo "[mock ln] $*" >> "${MOCK_LOG:-/dev/null}"
+nonopt=()
+for a in "$@"; do
+  case "$a" in -*) ;; *) nonopt+=("$a") ;; esac
+done
+n=${#nonopt[@]}
+if [ "$n" -lt 2 ]; then
+  echo "mock ln: 需要源与目标参数" >&2
+  exit 1
+fi
+src="${nonopt[$((n-2))]}"
+dst="${nonopt[$((n-1))]}"
+rm -rf "$dst" 2>/dev/null || true
+if [ -d "$src" ]; then
+  cp -R "$src" "$dst"
+else
+  cp "$src" "$dst" 2>/dev/null || : > "$dst"
+fi
+exit 0

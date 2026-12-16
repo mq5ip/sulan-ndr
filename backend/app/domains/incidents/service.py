@@ -1,0 +1,1927 @@
+"""Alert / incident / attack-chain / correlation-rule service logic."""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core.alerts import (
+    SEVERITY_RANK,
+    alert_event_payload,
+    generate_alert_uid,
+)
+from app.core.audit import write_audit
+from app.core.db import session_scope
+from app.core.errors import (
+    AppError,
+    ConflictError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationAppError,
+)
+from app.core.events import event_bus, publish_after_commit
+from app.core.pagination import PageParams, page_response
+from app.core.scheduler import scheduler
+from app.core.time import ensure_utc, parse_datetime, to_iso, utcnow
+from app.models.alert import Alert
+from app.models.asset import Asset
+from app.models.auth import User
+from app.models.incident import (
+    AttackChain,
+    AttackChainEdge,
+    AttackChainNode,
+    CorrelationRule,
+    Incident,
+    IncidentComment,
+    IncidentTimeline,
+)
+from app.models.intel import Ioc
+from app.models.log import LogEntry
+from app.models.system import SavedSearch
+from app.models.traffic import DnsRecord, Flow, RecoveredFile, TlsSession
+
+from . import rules as rules_mod
+from .chain import build_attack_chain, get_chain_for_incident, KILL_CHAIN_ORDER
+from .schemas import (
+    AlertCreate,
+    AlertUpdate,
+    BulkUpdateRequest,
+    ChainRebuildRequest,
+    CommentCreate,
+    EscalateRequest,
+    IncidentAlertsRequest,
+    IncidentCreate,
+    IncidentUpdate,
+    RuleCreate,
+    RuleRunRequest,
+    RuleUpdate,
+    TimelineNoteRequest,
+    alert_summary,
+    alert_to_dict,
+    chain_to_dict,
+    comment_to_dict,
+    edge_to_dict,
+    incident_summary,
+    incident_to_dict,
+    node_to_dict,
+    rule_to_dict,
+    timeline_to_dict,
+)
+
+logger = logging.getLogger(__name__)
+
+SEVERITIES = ("critical", "high", "medium", "low", "info")
+ALERT_STATUSES = ("new", "acknowledged", "investigating", "resolved", "closed", "false_positive")
+INCIDENT_STATUSES = ("open", "investigating", "contained", "resolved", "closed")
+OPEN_ALERT_STATUSES = ("new", "acknowledged", "investigating")
+ACTIVE_INCIDENT_STATUSES = ("open", "investigating", "contained")
+
+_RISK_BASE = {"critical": 90, "high": 80, "medium": 60, "low": 40, "info": 30}
+_PRIORITY_BY_SEVERITY = {"critical": "critical", "high": "high", "medium": "medium", "low": "low", "info": "low"}
+_PHASE_RANK = {p: i for i, p in enumerate(KILL_CHAIN_ORDER)}
+
+_ALERT_NEXT: dict[str, set[str]] = {
+    "new": {"acknowledged", "investigating", "resolved", "false_positive"},
+    "acknowledged": {"investigating", "resolved", "false_positive"},
+    "investigating": {"resolved", "false_positive"},
+    "resolved": {"closed", "investigating", "false_positive"},
+    "closed": set(),
+    "false_positive": {"new", "acknowledged", "investigating", "resolved", "closed"},
+}
+
+_INCIDENT_NEXT: dict[str, set[str]] = {
+    "open": {"investigating", "contained", "resolved"},
+    "investigating": {"contained", "resolved"},
+    "contained": {"resolved", "closed"},
+    "resolved": {"closed", "investigating"},
+    "closed": set(),
+}
+
+_ALERT_REF_MODELS = (
+    ("asset_id", Asset, "资产"),
+    ("flow_id", Flow, "流"),
+    ("dns_record_id", DnsRecord, "DNS 记录"),
+    ("tls_session_id", TlsSession, "TLS 会话"),
+    ("file_id", RecoveredFile, "文件"),
+    ("ioc_id", Ioc, "IOC"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+def _username(user: Any) -> str:
+    return getattr(user, "username", None) or "system"
+
+
+def _user_id(user: Any) -> int | None:
+    uid = getattr(user, "id", None)
+    return int(uid) if isinstance(uid, int) else None
+
+
+def _iso(value: Any) -> str | None:
+    return to_iso(value) if value is not None else None
+
+
+def _opt_dt(value: Any, field: str) -> datetime | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return ensure_utc(value)
+    return parse_datetime(value, field)
+
+
+def _split_csv(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        raw = [str(v) for v in value]
+    else:
+        raw = str(value).split(",")
+    out: list[str] = []
+    for item in raw:
+        text = item.strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _validate_enum_values(values: list[str], allowed: tuple[str, ...], field: str) -> list[str]:
+    bad = [v for v in values if v.lower() not in allowed]
+    if bad:
+        raise ValidationAppError(
+            "过滤条件取值非法", {"field": field, "invalid": bad, "allowed": list(allowed)}
+        )
+    return [v.lower() for v in values]
+
+
+def _audit(db: Session, *, request: Any, user: Any, action: str, resource_type: str, resource_id: Any, detail: dict[str, Any] | None = None, system: bool = False) -> None:
+    if system or user is None:
+        write_audit(
+            db, request=request, user=None, action=action, resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            actor_type="system", username=_username(user) if user is not None else "system",
+            detail=detail or {},
+        )
+    else:
+        write_audit(
+            db, request=request, user=user, action=action, resource_type=resource_type,
+            resource_id=str(resource_id) if resource_id is not None else None,
+            detail=detail or {},
+        )
+
+
+def _incident_event_payload(inc: Incident) -> dict[str, Any]:
+    return {
+        "id": inc.id,
+        "incident_uid": inc.incident_uid,
+        "title": inc.title,
+        "severity": inc.severity,
+        "status": inc.status,
+        "alert_count": inc.alert_count,
+        "created_at": _iso(inc.created_at),
+    }
+
+
+def _timeline_payload(inc: Incident, entry: IncidentTimeline) -> dict[str, Any]:
+    return {
+        "incident_id": inc.id,
+        "incident_uid": inc.incident_uid,
+        "event_type": entry.event_type,
+        "title": entry.title,
+        "event_time": _iso(entry.event_time),
+    }
+
+
+def _add_timeline(
+    db: Session,
+    incident: Incident,
+    *,
+    event_type: str,
+    title: str,
+    description: str | None = None,
+    actor: str | None = None,
+    ref_type: str | None = None,
+    ref_id: str | None = None,
+    detail: dict[str, Any] | None = None,
+    event_time: datetime | None = None,
+) -> IncidentTimeline:
+    now = utcnow()
+    entry = IncidentTimeline(
+        incident_id=incident.id,
+        event_time=event_time or now,
+        event_type=event_type,
+        title=(title or "")[:255],
+        description=description,
+        actor=actor or "system",
+        ref_type=ref_type,
+        ref_id=str(ref_id) if ref_id is not None else None,
+        detail=detail or {},
+        created_at=now,
+    )
+    db.add(entry)
+    db.flush()
+    return entry
+
+
+def _recompute_risk(severity: str, alert_count: int) -> float:
+    base = _RISK_BASE.get((severity or "medium").lower(), 60)
+    bonus = min(10, max(0, int(alert_count) - 1) * 2)
+    return float(min(100, base + bonus))
+
+
+# ===========================================================================
+# ALERTS
+# ===========================================================================
+def _get_alert_or_404(db: Session, alert_id: int) -> Alert:
+    alert = db.get(Alert, alert_id)
+    if alert is None:
+        raise NotFoundError(f"告警 {alert_id} 不存在")
+    return alert
+
+
+def _alert_conditions(filters: dict[str, Any]) -> list[Any]:
+    conds: list[Any] = []
+    q = (filters.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        conds.append(
+            or_(
+                Alert.title.ilike(like),
+                Alert.description.ilike(like),
+                Alert.src_ip.ilike(like),
+                Alert.dst_ip.ilike(like),
+                Alert.rule_id.ilike(like),
+                Alert.alert_type.ilike(like),
+            )
+        )
+    for field_name in ("severity", "status"):
+        raw = filters.get(field_name)
+        if raw not in (None, ""):
+            values = _validate_enum_values(_split_csv(raw), SEVERITIES if field_name == "severity" else ALERT_STATUSES, field_name)
+            if values:
+                conds.append(Alert.severity.in_(values) if field_name == "severity" else Alert.status.in_(values))
+    for field_name in ("source", "engine", "alert_type", "rule_sid", "mitre_tactic", "kill_chain_phase", "src_ip", "dst_ip"):
+        value = filters.get(field_name)
+        if value not in (None, ""):
+            col = getattr(Alert, field_name)
+            conds.append(col == str(value))
+    for field_name in ("asset_id", "incident_id", "assignee_id"):
+        value = filters.get(field_name)
+        if value is not None and value != "":
+            conds.append(getattr(Alert, field_name) == int(value))
+    if filters.get("probe_id") not in (None, ""):
+        conds.append(Alert.probe_id == str(filters["probe_id"]))
+    fp = filters.get("false_positive")
+    if fp is not None and fp != "":
+        conds.append(Alert.false_positive.is_(bool(fp)))
+    has_incident = filters.get("has_incident")
+    if has_incident is not None and has_incident != "":
+        conds.append(Alert.incident_id.is_not(None) if bool(has_incident) else Alert.incident_id.is_(None))
+    start = _opt_dt(filters.get("start"), "start")
+    end = _opt_dt(filters.get("end"), "end")
+    if start is not None:
+        conds.append(Alert.last_seen >= start)
+    if end is not None:
+        conds.append(Alert.last_seen < end)
+    return conds
+
+
+def _alert_order(sort: str | None) -> list[Any]:
+    sort = (sort or "-last_seen").strip()
+    if sort == "-first_seen":
+        return [Alert.first_seen.desc(), Alert.id.desc()]
+    if sort == "-severity":
+        rank = case(SEVERITY_RANK, value=func.lower(Alert.severity), else_=-1)
+        return [rank.desc(), Alert.last_seen.desc(), Alert.id.desc()]
+    if sort == "-confidence":
+        return [Alert.confidence.desc(), Alert.id.desc()]
+    if sort in ("hit_count", "-hit_count"):
+        return [Alert.hit_count.desc() if sort.startswith("-") else Alert.hit_count.asc(), Alert.id.desc()]
+    return [Alert.last_seen.desc(), Alert.id.desc()]
+
+
+def list_alerts(db: Session, params: PageParams, filters: dict[str, Any]) -> dict[str, Any]:
+    conds = _alert_conditions(filters)
+    total = int(db.scalar(select(func.count()).select_from(Alert).where(*conds)) or 0)
+    rows = (
+        db.execute(
+            select(Alert).where(*conds).order_by(*_alert_order(filters.get("sort")))
+            .offset(params.offset).limit(params.page_size)
+        )
+        .scalars().all()
+    )
+    include_evidence = bool(filters.get("include_evidence"))
+    items = [alert_to_dict(a, include_evidence=include_evidence) for a in rows]
+    return page_response(items, total, params.page, params.page_size)
+
+
+def get_alert(db: Session, alert_id: int) -> dict[str, Any]:
+    alert = _get_alert_or_404(db, alert_id)
+    return alert_to_dict(alert, include_evidence=True)
+
+
+def _check_alert_refs(db: Session, payload: AlertCreate) -> None:
+    for field_name, model, label in _ALERT_REF_MODELS:
+        value = getattr(payload, field_name, None)
+        if value is not None and db.get(model, value) is None:
+            raise ValidationAppError(
+                f"{label}不存在", {"field": field_name, "message": f"{label} {value} 不存在", "value": value}
+            )
+    if payload.assignee_id is not None and db.get(User, payload.assignee_id) is None:
+        raise ValidationAppError(
+            "指派人不存在", {"field": "assignee_id", "message": "用户不存在", "value": payload.assignee_id}
+        )
+
+
+def create_alert(db: Session, payload: AlertCreate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    _check_alert_refs(db, payload)
+    now = utcnow()
+    alert = Alert(
+        alert_uid=generate_alert_uid(),
+        title=payload.title,
+        description=payload.description,
+        severity=payload.severity,
+        confidence=float(payload.confidence),
+        status="new",
+        source="manual",
+        engine="manual",
+        alert_type=payload.alert_type or "manual",
+        src_ip=payload.src_ip,
+        src_port=payload.src_port,
+        dst_ip=payload.dst_ip,
+        dst_port=payload.dst_port,
+        protocol=payload.protocol,
+        app_protocol=payload.app_protocol,
+        asset_id=payload.asset_id,
+        flow_id=payload.flow_id,
+        dns_record_id=payload.dns_record_id,
+        tls_session_id=payload.tls_session_id,
+        file_id=payload.file_id,
+        ioc_id=payload.ioc_id,
+        mitre_tactic=payload.mitre_tactic,
+        mitre_technique=payload.mitre_technique,
+        kill_chain_phase=payload.kill_chain_phase,
+        dedup_key=None,
+        hit_count=1,
+        first_seen=now,
+        last_seen=now,
+        evidence=payload.evidence or {},
+        tags=list(payload.tags or []),
+        false_positive=False,
+        assignee_id=payload.assignee_id,
+        note=payload.note,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(alert)
+    db.flush()
+    _audit(
+        db, request=request, user=user, action="alert.create", resource_type="alert",
+        resource_id=alert.id,
+        detail={"alert_uid": alert.alert_uid, "title": alert.title, "severity": alert.severity, "alert_type": alert.alert_type},
+    )
+    publish_after_commit(db, "alert.created", alert_event_payload(alert))
+    db.commit()
+    db.refresh(alert)
+    return alert_to_dict(alert, include_evidence=True)
+
+
+def _apply_alert_update(
+    db: Session,
+    alert: Alert,
+    payload: AlertUpdate,
+    *,
+    request: Any = None,
+    user: Any = None,
+    audit: bool = True,
+    actor_label: str | None = None,
+) -> dict[str, Any]:
+    now = utcnow()
+    actor = actor_label or _username(user)
+    fields = payload.model_fields_set
+    changes: dict[str, Any] = {}
+    old_status = alert.status
+    target_status = old_status
+    if "status" in fields and payload.status is not None:
+        target_status = payload.status
+    if payload.false_positive is True:
+        target_status = "false_positive"
+    elif payload.false_positive is False and target_status == "false_positive":
+        target_status = "new"
+
+    if target_status != old_status:
+        allowed = _ALERT_NEXT.get(old_status, set())
+        if target_status not in allowed:
+            raise ValidationAppError(
+                "告警状态流转非法",
+                {"field": "status", "from": old_status, "to": target_status, "allowed": sorted(allowed)},
+            )
+        alert.status = target_status
+        changes["status"] = {"from": old_status, "to": target_status}
+        if target_status == "acknowledged":
+            if alert.acknowledged_by is None:
+                alert.acknowledged_by = _user_id(user)
+                alert.acknowledged_at = now
+        elif target_status == "resolved":
+            alert.resolved_by = _user_id(user)
+            alert.resolved_at = now
+        elif target_status in ("new", "acknowledged", "investigating"):
+            alert.resolved_by = None
+            alert.resolved_at = None
+            if target_status == "new":
+                alert.acknowledged_by = None
+                alert.acknowledged_at = None
+
+    # false_positive flag consistency
+    if target_status == "false_positive":
+        new_fp = True
+    elif "false_positive" in fields and payload.false_positive is not None:
+        new_fp = bool(payload.false_positive)
+    elif "status" in fields and payload.status is not None and payload.status != "false_positive":
+        new_fp = False
+    else:
+        new_fp = bool(alert.false_positive)
+    if new_fp != bool(alert.false_positive):
+        alert.false_positive = new_fp
+        changes["false_positive"] = new_fp
+
+    if "assignee_id" in fields and payload.assignee_id is not None:
+        if db.get(User, payload.assignee_id) is None:
+            raise ValidationAppError(
+                "指派人不存在", {"field": "assignee_id", "message": "用户不存在", "value": payload.assignee_id}
+            )
+        if alert.assignee_id != payload.assignee_id:
+            changes["assignee_id"] = {"from": alert.assignee_id, "to": payload.assignee_id}
+            alert.assignee_id = payload.assignee_id
+    if "severity" in fields and payload.severity is not None and payload.severity != alert.severity:
+        changes["severity"] = {"from": alert.severity, "to": payload.severity}
+        alert.severity = payload.severity
+    if "note" in fields and payload.note is not None:
+        alert.note = payload.note
+        changes["note"] = "updated"
+    if "tags" in fields and payload.tags is not None:
+        alert.tags = list(payload.tags)
+        changes["tags"] = list(payload.tags)
+    if changes:
+        alert.updated_at = now
+
+    if alert.incident_id and ("status" in changes or "false_positive" in changes):
+        incident = db.get(Incident, alert.incident_id)
+        if incident is not None:
+            _add_timeline(
+                db, incident,
+                event_type="status_change",
+                title=f"告警状态变更：{old_status} → {alert.status}",
+                description=f"告警 {alert.alert_uid} {alert.title}",
+                actor=actor,
+                ref_type="alert",
+                ref_id=str(alert.id),
+                detail={"alert_id": alert.id, "from": old_status, "to": alert.status, "false_positive": bool(alert.false_positive)},
+                event_time=now,
+            )
+
+    if audit:
+        _audit(
+            db, request=request, user=user, action="alert.update", resource_type="alert",
+            resource_id=alert.id, detail={"alert_uid": alert.alert_uid, "changes": changes},
+        )
+    db.flush()
+    publish_after_commit(db, "alert.updated", alert_event_payload(alert))
+    return changes
+
+
+def update_alert(db: Session, alert_id: int, payload: AlertUpdate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    alert = _get_alert_or_404(db, alert_id)
+    _apply_alert_update(db, alert, payload, request=request, user=user)
+    db.commit()
+    db.refresh(alert)
+    return alert_to_dict(alert, include_evidence=True)
+
+
+def bulk_update_alerts(db: Session, payload: BulkUpdateRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    updated = 0
+    errors: list[dict[str, Any]] = []
+    updated_ids: list[int] = []
+    for alert_id in payload.ids:
+        alert = db.get(Alert, alert_id)
+        if alert is None:
+            errors.append({"id": alert_id, "message": f"告警 {alert_id} 不存在"})
+            continue
+        sub = AlertUpdate(
+            status=payload.status,
+            assignee_id=payload.assignee_id,
+            false_positive=payload.false_positive,
+            note=payload.note,
+        )
+        # only include fields that were explicitly supplied
+        sub = sub.model_copy(update={k: v for k, v in sub.model_dump().items() if k in payload.model_fields_set})
+        try:
+            sp = db.begin_nested()
+            _apply_alert_update(db, alert, sub, request=request, user=user, audit=False)
+            sp.commit()
+            updated += 1
+            updated_ids.append(alert_id)
+        except AppError as exc:
+            sp.rollback()
+            try:
+                db.expire(alert)
+            except Exception:  # pragma: no cover
+                pass
+            errors.append({"id": alert_id, "message": exc.message})
+        except Exception as exc:  # pragma: no cover - defensive
+            sp.rollback()
+            try:
+                db.expire(alert)
+            except Exception:
+                pass
+            logger.exception("bulk alert update failed for %s", alert_id)
+            errors.append({"id": alert_id, "message": str(exc)})
+    _audit(
+        db, request=request, user=user, action="alert.bulk_update", resource_type="alert",
+        resource_id=None, detail={"updated": updated, "errors": len(errors), "ids": updated_ids},
+    )
+    db.commit()
+    return {"updated": updated, "errors": errors}
+
+
+def delete_alert(db: Session, alert_id: int, *, request: Any = None, user: Any = None) -> None:
+    alert = _get_alert_or_404(db, alert_id)
+    incident_id = alert.incident_id
+    title = alert.title
+    uid = alert.alert_uid
+    if incident_id:
+        incident = db.get(Incident, incident_id)
+        alert.incident_id = None
+        db.flush()
+        if incident is not None:
+            _recompute_incident(db, incident)
+            _add_timeline(
+                db, incident, event_type="note", title=f"告警已删除：{title}",
+                description=f"告警 {uid} 已被删除并从事件中解除", actor=_username(user),
+                ref_type="alert", ref_id=str(alert_id), detail={"alert_id": alert_id, "alert_uid": uid},
+            )
+            publish_after_commit(db, "incident.updated", _incident_event_payload(incident))
+    _audit(
+        db, request=request, user=user, action="alert.delete", resource_type="alert",
+        resource_id=alert_id, detail={"alert_uid": uid, "title": title, "incident_id": incident_id},
+    )
+    db.delete(alert)
+    db.flush()
+    publish_after_commit(db, "alert.updated", {"id": alert_id, "alert_uid": uid, "deleted": True})
+    db.commit()
+
+
+def escalate_alert(db: Session, alert_id: int, payload: EscalateRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    alert = _get_alert_or_404(db, alert_id)
+    if alert.incident_id and payload.incident_id is None:
+        raise ConflictError(
+            "告警已升级为事件",
+            {"reason": "already_escalated", "existing_incident_id": alert.incident_id},
+        )
+    now = utcnow()
+    actor = _username(user)
+    created = False
+    old_incident_id: int | None = None
+    if payload.incident_id is not None:
+        incident = db.get(Incident, payload.incident_id)
+        if incident is None:
+            raise NotFoundError(f"事件 {payload.incident_id} 不存在")
+        if alert.incident_id and alert.incident_id != incident.id:
+            old_incident_id = alert.incident_id
+        if incident.status == "closed":
+            raise ValidationAppError("已关闭的事件不能关联告警", {"field": "incident_id", "reason": "incident_closed"})
+    else:
+        severity = payload.severity or alert.severity or "medium"
+        phases = [alert.kill_chain_phase] if alert.kill_chain_phase and alert.kill_chain_phase in _PHASE_RANK else []
+        tactics = [alert.mitre_tactic] if alert.mitre_tactic else []
+        incident = Incident(
+            incident_uid=_next_incident_uid(db, now),
+            title=((payload.title or alert.title or "安全事件")[:255]),
+            summary=(payload.summary if payload.summary is not None else alert.description),
+            severity=severity,
+            status="open",
+            priority=_PRIORITY_BY_SEVERITY.get(severity, "medium"),
+            risk_score=_recompute_risk(severity, 1),
+            confidence=0.5,
+            attack_type=alert.alert_type,
+            attack_stage=alert.kill_chain_phase,
+            kill_chain_phases=phases,
+            mitre_tactics=tactics,
+            src_ip=alert.src_ip,
+            dst_ip=alert.dst_ip,
+            affected_asset_ids=[alert.asset_id] if alert.asset_id else [],
+            alert_count=0,
+            first_seen=ensure_utc(alert.last_seen) or now,
+            last_seen=ensure_utc(alert.last_seen) or now,
+            tags=list(alert.tags or []),
+            extra={},
+            created_by=_user_id(user),
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(incident)
+        db.flush()
+        created = True
+        _add_timeline(
+            db, incident, event_type="note", title="事件创建",
+            description=(payload.note or f"由告警 {alert.alert_uid} 升级创建"),
+            actor=actor, event_time=now,
+        )
+        _audit(
+            db, request=request, user=user, action="incident.create", resource_type="incident",
+            resource_id=incident.id, detail={"incident_uid": incident.incident_uid, "from_alert": alert.id},
+        )
+
+    alert.incident_id = incident.id
+    alert.updated_at = now
+    db.flush()
+    if old_incident_id:
+        old = db.get(Incident, old_incident_id)
+        if old is not None:
+            _recompute_incident(db, old)
+            _add_timeline(
+                db, old, event_type="note", title=f"告警转出：{alert.title}",
+                description=f"告警 {alert.alert_uid} 已关联至事件 {incident.incident_uid}", actor=actor,
+                ref_type="alert", ref_id=str(alert.id), detail={"alert_id": alert.id, "to_incident_id": incident.id},
+            )
+            publish_after_commit(db, "incident.updated", _incident_event_payload(old))
+
+    _recompute_incident(db, incident)
+    _add_timeline(
+        db, incident, event_type="alert", title=f"关联告警：{alert.title}",
+        description=payload.note or alert.description,
+        actor=actor, ref_type="alert", ref_id=str(alert.id),
+        detail={"alert_id": alert.id, "alert_uid": alert.alert_uid, "severity": alert.severity},
+        event_time=now,
+    )
+    if payload.note and created:
+        _add_timeline(db, incident, event_type="note", title="升级备注", description=payload.note, actor=actor, event_time=now)
+    _audit(
+        db, request=request, user=user, action="alert.escalate", resource_type="alert",
+        resource_id=alert.id,
+        detail={"alert_uid": alert.alert_uid, "incident_id": incident.id, "incident_created": created},
+    )
+    publish_after_commit(db, "alert.updated", alert_event_payload(alert))
+    publish_after_commit(
+        db, "incident.created" if created else "incident.updated", _incident_event_payload(incident)
+    )
+    db.commit()
+    db.refresh(alert)
+    db.refresh(incident)
+    alert_ids = _incident_alert_ids(db, incident.id)
+    return {
+        "alert": alert_to_dict(alert, include_evidence=True),
+        "incident": incident_to_dict(incident, alert_ids=alert_ids, comments_count=0),
+        "incident_created": created,
+    }
+
+
+def _bucket_seconds(span_seconds: float) -> int:
+    if span_seconds <= 2 * 3600:
+        return 300
+    if span_seconds <= 48 * 3600:
+        return 3600
+    if span_seconds <= 8 * 86400:
+        return 6 * 3600
+    return 86400
+
+
+def _bucket_start(dt: datetime, seconds: int) -> datetime:
+    aware = ensure_utc(dt)
+    ts = int(aware.timestamp())
+    return ensure_utc(datetime.fromtimestamp(ts - (ts % seconds), tz=aware.tzinfo))
+
+
+def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str, Any]:
+    now = utcnow()
+    start_dt = _opt_dt(start, "start")
+    end_dt = _opt_dt(end, "end")
+    if start_dt is None and end_dt is None:
+        end_dt = now
+        start_dt = now - timedelta(hours=24)
+    else:
+        if end_dt is None:
+            end_dt = now
+        if start_dt is None:
+            start_dt = end_dt - timedelta(hours=24)
+    if start_dt >= end_dt:
+        raise ValidationAppError("时间范围非法", {"field": "start", "reason": "invalid_time_range"})
+
+    rows = list(
+        db.execute(
+            select(Alert).where(Alert.last_seen >= start_dt, Alert.last_seen < end_dt)
+        ).scalars().all()
+    )
+    total = len(rows)
+    by_severity = {s: 0 for s in SEVERITIES}
+    by_status = {s: 0 for s in ALERT_STATUSES}
+    sources: dict[str, int] = {}
+    engines: dict[str, int] = {}
+    open_count = unassigned = escalated = fp_count = new_24h = resolved_24h = 0
+    resolution_seconds: list[float] = []
+    day_ago = now - timedelta(hours=24)
+    for a in rows:
+        by_severity[a.severity] = by_severity.get(a.severity, 0) + 1
+        by_status[a.status] = by_status.get(a.status, 0) + 1
+        sources[a.source or "unknown"] = sources.get(a.source or "unknown", 0) + 1
+        engines[a.engine or "unknown"] = engines.get(a.engine or "unknown", 0) + 1
+        if a.status in OPEN_ALERT_STATUSES:
+            open_count += 1
+        if a.assignee_id is None:
+            unassigned += 1
+        if a.incident_id is not None:
+            escalated += 1
+        if a.status == "false_positive" or a.false_positive:
+            fp_count += 1
+        first_seen = ensure_utc(a.first_seen) or ensure_utc(a.created_at)
+        if first_seen is not None and first_seen >= day_ago:
+            new_24h += 1
+        resolved_at = ensure_utc(a.resolved_at)
+        if a.status == "resolved" and resolved_at is not None:
+            if resolved_at >= day_ago:
+                resolved_24h += 1
+            if first_seen is not None and resolved_at >= first_seen:
+                resolution_seconds.append((resolved_at - first_seen).total_seconds())
+
+    span = (end_dt - start_dt).total_seconds()
+    step = _bucket_seconds(span)
+    buckets: dict[datetime, dict[str, Any]] = {}
+    cursor = _bucket_start(start_dt, step)
+    guard = 0
+    while cursor < end_dt and guard < 600:
+        buckets[cursor] = {"bucket": to_iso(cursor), "count": 0, "by_severity": {}}
+        cursor = cursor + timedelta(seconds=step)
+        guard += 1
+    for a in rows:
+        ts = ensure_utc(a.last_seen)
+        if ts is None:
+            continue
+        key = _bucket_start(ts, step)
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {"bucket": to_iso(key), "count": 0, "by_severity": {}}
+            buckets[key] = bucket
+        bucket["count"] += 1
+        bucket["by_severity"][a.severity] = bucket["by_severity"].get(a.severity, 0) + 1
+    timeline = [buckets[k] for k in sorted(buckets.keys())]
+
+    return {
+        "total": total,
+        "by_severity": by_severity,
+        "by_status": by_status,
+        "by_source": [{"source": k, "count": v} for k, v in sorted(sources.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "by_engine": [{"engine": k, "count": v} for k, v in sorted(engines.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "open": open_count,
+        "unassigned": unassigned,
+        "escalated": escalated,
+        "false_positive": fp_count,
+        "new_24h": new_24h,
+        "resolved_24h": resolved_24h,
+        "mttr_seconds": round(sum(resolution_seconds) / len(resolution_seconds), 1) if resolution_seconds else None,
+        "timeline": timeline,
+        "start": to_iso(start_dt),
+        "end": to_iso(end_dt),
+    }
+
+
+# ===========================================================================
+# INCIDENTS
+# ===========================================================================
+def _incident_alert_ids(db: Session, incident_id: int) -> list[int]:
+    return [int(x) for x in db.execute(select(Alert.id).where(Alert.incident_id == incident_id).order_by(Alert.id.asc())).scalars().all()]
+
+
+def _get_incident_or_404(db: Session, incident_id: int) -> Incident:
+    inc = db.get(Incident, incident_id)
+    if inc is None:
+        raise NotFoundError(f"事件 {incident_id} 不存在")
+    return inc
+
+
+def _next_incident_uid(db: Session, now: datetime) -> str:
+    now = ensure_utc(now) or utcnow()
+    prefix = "INC-" + now.strftime("%Y%m%d") + "-"
+    rows = db.execute(
+        select(Incident.incident_uid).where(Incident.incident_uid.like(prefix + "%"))
+    ).scalars().all()
+    max_n = 0
+    for uid in rows:
+        tail = str(uid)[len(prefix):]
+        if tail.isdigit():
+            max_n = max(max_n, int(tail))
+    return f"{prefix}{max_n + 1:04d}"
+
+
+def _recompute_incident(
+    db: Session,
+    incident: Incident,
+    *,
+    keep_risk: bool = False,
+    keep_assets: bool = True,
+) -> None:
+    db.flush()
+    alerts = list(db.execute(select(Alert).where(Alert.incident_id == incident.id)).scalars().all())
+    now = utcnow()
+    incident.alert_count = len(alerts)
+    if alerts:
+        firsts = [ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
+        lasts = [ensure_utc(a.last_seen) or ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
+        incident.first_seen = min(firsts)
+        incident.last_seen = max(lasts)
+        if not incident.src_ip:
+            incident.src_ip = next((a.src_ip for a in alerts if a.src_ip), None)
+        if not incident.dst_ip:
+            incident.dst_ip = next((a.dst_ip for a in alerts if a.dst_ip), None)
+        asset_ids: list[int] = [int(x) for x in (incident.affected_asset_ids or [])] if keep_assets else []
+        for a in alerts:
+            if a.asset_id and int(a.asset_id) not in asset_ids:
+                asset_ids.append(int(a.asset_id))
+        incident.affected_asset_ids = asset_ids
+        phases: list[str] = []
+        for a in alerts:
+            phase = (a.kill_chain_phase or "").strip().lower()
+            if phase in _PHASE_RANK and phase not in phases:
+                phases.append(phase)
+        phases.sort(key=lambda p: _PHASE_RANK[p])
+        if phases:
+            incident.kill_chain_phases = phases
+        tactics: list[str] = []
+        for a in alerts:
+            if a.mitre_tactic and a.mitre_tactic not in tactics:
+                tactics.append(a.mitre_tactic)
+        if tactics:
+            incident.mitre_tactics = tactics
+        if not keep_risk:
+            incident.risk_score = _recompute_risk(incident.severity, len(alerts))
+    incident.updated_at = now
+    db.flush()
+
+
+def _incident_conditions(filters: dict[str, Any]) -> list[Any]:
+    conds: list[Any] = []
+    q = (filters.get("q") or "").strip()
+    if q:
+        like = f"%{q}%"
+        conds.append(
+            or_(
+                Incident.title.ilike(like),
+                Incident.summary.ilike(like),
+                Incident.incident_uid.ilike(like),
+                Incident.src_ip.ilike(like),
+                Incident.dst_ip.ilike(like),
+                Incident.attack_type.ilike(like),
+            )
+        )
+    for field_name, allowed in (("severity", SEVERITIES), ("status", INCIDENT_STATUSES)):
+        raw = filters.get(field_name)
+        if raw not in (None, ""):
+            values = _validate_enum_values(_split_csv(raw), allowed, field_name)
+            if values:
+                conds.append(getattr(Incident, field_name).in_(values))
+    for field_name in ("priority", "attack_type", "attack_stage", "src_ip", "dst_ip"):
+        value = filters.get(field_name)
+        if value not in (None, ""):
+            conds.append(getattr(Incident, field_name) == str(value))
+    if filters.get("assignee_id") not in (None, ""):
+        conds.append(Incident.assignee_id == int(filters["assignee_id"]))
+    start = _opt_dt(filters.get("start"), "start")
+    end = _opt_dt(filters.get("end"), "end")
+    if start is not None:
+        conds.append(Incident.last_seen >= start)
+    if end is not None:
+        conds.append(Incident.last_seen < end)
+    return conds
+
+
+def _incident_sort_key(sort: str | None):
+    sort = (sort or "-last_seen").strip()
+    if sort == "-risk_score":
+        return lambda i: (-(i.risk_score or 0), -_ts(i.last_seen), -i.id)
+    if sort == "-severity":
+        return lambda i: (-SEVERITY_RANK.get((i.severity or "").lower(), -1), -_ts(i.last_seen), -i.id)
+    if sort == "-first_seen":
+        return lambda i: (-_ts(i.first_seen), -i.id)
+    return lambda i: (-_ts(i.last_seen), -i.id)
+
+
+def _ts(dt: Any) -> float:
+    d = ensure_utc(dt)
+    return d.timestamp() if d is not None else 0.0
+
+
+def list_incidents(db: Session, params: PageParams, filters: dict[str, Any]) -> dict[str, Any]:
+    conds = _incident_conditions(filters)
+    rows = list(db.execute(select(Incident).where(*conds)).scalars().all())
+    asset_id = filters.get("asset_id")
+    if asset_id not in (None, ""):
+        target = int(asset_id)
+        rows = [r for r in rows if target in [int(x) for x in (r.affected_asset_ids or []) if str(x).isdigit()]]
+    tag = filters.get("tag")
+    if tag not in (None, ""):
+        rows = [r for r in rows if str(tag) in [str(t) for t in (r.tags or [])]]
+    rows.sort(key=_incident_sort_key(filters.get("sort")))
+    total = len(rows)
+    start_idx = params.offset
+    page_rows = rows[start_idx:start_idx + params.page_size]
+    items = [incident_summary(r) for r in page_rows]
+    return page_response(items, total, params.page, params.page_size)
+
+
+def _latest_chain_summary(db: Session, incident_id: int) -> dict[str, Any] | None:
+    chain = db.execute(
+        select(AttackChain).where(AttackChain.incident_id == incident_id)
+        .order_by(AttackChain.generated_at.desc(), AttackChain.id.desc()).limit(1)
+    ).scalar_one_or_none()
+    if chain is None:
+        return None
+    node_count = int(db.scalar(select(func.count()).select_from(AttackChainNode).where(AttackChainNode.chain_id == chain.id)) or 0)
+    edge_count = int(db.scalar(select(func.count()).select_from(AttackChainEdge).where(AttackChainEdge.chain_id == chain.id)) or 0)
+    return {
+        "id": chain.id,
+        "chain_uid": chain.chain_uid,
+        "algorithm": chain.algorithm,
+        "confidence": chain.confidence,
+        "phases": list(chain.phases or []),
+        "generated_at": _iso(chain.generated_at),
+        "node_count": node_count,
+        "edge_count": edge_count,
+    }
+
+
+def get_incident(db: Session, incident_id: int) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    alert_ids = _incident_alert_ids(db, incident_id)
+    comments_count = int(db.scalar(select(func.count()).select_from(IncidentComment).where(IncidentComment.incident_id == incident_id)) or 0)
+    return incident_to_dict(
+        inc,
+        alert_ids=alert_ids,
+        comments_count=comments_count,
+        latest_attack_chain=_latest_chain_summary(db, incident_id),
+    )
+
+
+def _validate_affected_assets(db: Session, ids: list[int]) -> list[int]:
+    out: list[int] = []
+    for raw in ids:
+        aid = int(raw)
+        if aid not in out:
+            out.append(aid)
+    if out:
+        existing = set(int(x) for x in db.execute(select(Asset.id).where(Asset.id.in_(out))).scalars().all())
+        missing = [aid for aid in out if aid not in existing]
+        if missing:
+            raise ValidationAppError("关联资产不存在", {"field": "affected_asset_ids", "missing": missing})
+    return out
+
+
+def create_incident(db: Session, payload: IncidentCreate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    now = utcnow()
+    actor = _username(user)
+    alerts: list[Alert] = []
+    if payload.alert_ids:
+        alert_rows = {int(a.id): a for a in db.execute(select(Alert).where(Alert.id.in_(payload.alert_ids))).scalars().all()}
+        missing = [aid for aid in payload.alert_ids if aid not in alert_rows]
+        if missing:
+            raise ValidationAppError("关联告警不存在", {"field": "alert_ids", "missing": missing})
+        conflicts = [aid for aid in payload.alert_ids if alert_rows[aid].incident_id is not None]
+        if conflicts:
+            raise ConflictError("告警已被其他事件关联", {"alert_ids": conflicts})
+        alerts = [alert_rows[aid] for aid in payload.alert_ids]
+    if payload.assignee_id is not None and db.get(User, payload.assignee_id) is None:
+        raise ValidationAppError("指派人不存在", {"field": "assignee_id", "value": payload.assignee_id})
+    asset_ids = _validate_affected_assets(db, payload.affected_asset_ids)
+    for a in alerts:
+        if a.asset_id and int(a.asset_id) not in asset_ids:
+            asset_ids.append(int(a.asset_id))
+    severity = payload.severity
+    firsts = [ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
+    lasts = [ensure_utc(a.last_seen) or ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
+    phases: list[str] = []
+    tactics: list[str] = []
+    for a in alerts:
+        p = (a.kill_chain_phase or "").strip().lower()
+        if p in _PHASE_RANK and p not in phases:
+            phases.append(p)
+        if a.mitre_tactic and a.mitre_tactic not in tactics:
+            tactics.append(a.mitre_tactic)
+    phases.sort(key=lambda p: _PHASE_RANK[p])
+    src_ip = payload.src_ip or next((a.src_ip for a in alerts if a.src_ip), None)
+    dst_ip = payload.dst_ip or next((a.dst_ip for a in alerts if a.dst_ip), None)
+    inc = Incident(
+        incident_uid=_next_incident_uid(db, now),
+        title=payload.title,
+        summary=payload.summary,
+        severity=severity,
+        status=payload.status or "open",
+        priority=payload.priority or _PRIORITY_BY_SEVERITY.get(severity, "medium"),
+        risk_score=_recompute_risk(severity, len(alerts)),
+        confidence=0.5,
+        attack_type=payload.attack_type,
+        attack_stage=payload.attack_stage,
+        kill_chain_phases=phases,
+        mitre_tactics=tactics,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        affected_asset_ids=asset_ids,
+        alert_count=len(alerts),
+        first_seen=min(firsts) if alerts else now,
+        last_seen=max(lasts) if alerts else now,
+        assignee_id=payload.assignee_id,
+        created_by=_user_id(user),
+        tags=list(payload.tags or []),
+        extra=dict(payload.extra or {}),
+        created_at=now,
+        updated_at=now,
+    )
+    if inc.status == "resolved":
+        inc.resolved_at = now
+    elif inc.status == "closed":
+        inc.resolved_at = now
+        inc.closed_at = now
+    db.add(inc)
+    db.flush()
+    _add_timeline(
+        db, inc, event_type="note", title="事件创建",
+        description=payload.summary or f"事件由 {actor} 创建", actor=actor, event_time=now,
+    )
+    for a in alerts:
+        a.incident_id = inc.id
+        a.updated_at = now
+        _add_timeline(
+            db, inc, event_type="alert", title=f"关联告警：{a.title}",
+            description=a.description, actor=actor, ref_type="alert", ref_id=str(a.id),
+            detail={"alert_id": a.id, "alert_uid": a.alert_uid, "severity": a.severity},
+            event_time=ensure_utc(a.last_seen) or now,
+        )
+    db.flush()
+    if alerts:
+        _recompute_incident(db, inc, keep_risk=False)
+    _audit(
+        db, request=request, user=user, action="incident.create", resource_type="incident",
+        resource_id=inc.id, detail={"incident_uid": inc.incident_uid, "severity": inc.severity, "alert_ids": payload.alert_ids},
+    )
+    publish_after_commit(db, "incident.created", _incident_event_payload(inc))
+    db.commit()
+    db.refresh(inc)
+    return incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id), comments_count=0)
+
+
+def update_incident(db: Session, incident_id: int, payload: IncidentUpdate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    now = utcnow()
+    actor = _username(user)
+    fields = payload.model_fields_set
+    changes: dict[str, Any] = {}
+    old_status = inc.status
+    old_assignee = inc.assignee_id
+    old_severity = inc.severity
+    if "title" in fields and payload.title is not None:
+        inc.title = payload.title
+        changes["title"] = payload.title
+    if "summary" in fields and payload.summary is not None:
+        inc.summary = payload.summary
+        changes["summary"] = "updated"
+    if "priority" in fields and payload.priority is not None:
+        inc.priority = payload.priority
+        changes["priority"] = payload.priority
+    if "attack_type" in fields and payload.attack_type is not None:
+        inc.attack_type = payload.attack_type
+        changes["attack_type"] = payload.attack_type
+    if "attack_stage" in fields and payload.attack_stage is not None:
+        inc.attack_stage = payload.attack_stage
+        changes["attack_stage"] = payload.attack_stage
+    if "tags" in fields and payload.tags is not None:
+        inc.tags = list(payload.tags)
+        changes["tags"] = list(payload.tags)
+    if "extra" in fields and payload.extra is not None:
+        inc.extra = dict(payload.extra)
+        changes["extra"] = "updated"
+    if "affected_asset_ids" in fields and payload.affected_asset_ids is not None:
+        inc.affected_asset_ids = _validate_affected_assets(db, payload.affected_asset_ids)
+        changes["affected_asset_ids"] = inc.affected_asset_ids
+    if "assignee_id" in fields and payload.assignee_id is not None:
+        if db.get(User, payload.assignee_id) is None:
+            raise ValidationAppError("指派人不存在", {"field": "assignee_id", "value": payload.assignee_id})
+        inc.assignee_id = payload.assignee_id
+    if "severity" in fields and payload.severity is not None:
+        inc.severity = payload.severity
+        changes["severity"] = payload.severity
+    if "risk_score" in fields and payload.risk_score is not None:
+        inc.risk_score = float(payload.risk_score)
+        changes["risk_score"] = inc.risk_score
+
+    status_changed = False
+    if "status" in fields and payload.status is not None and payload.status != old_status:
+        allowed = _INCIDENT_NEXT.get(old_status, set())
+        if payload.status not in allowed:
+            raise ValidationAppError(
+                "事件状态流转非法",
+                {"field": "status", "from": old_status, "to": payload.status, "allowed": sorted(allowed)},
+            )
+        inc.status = payload.status
+        status_changed = True
+        changes["status"] = {"from": old_status, "to": payload.status}
+        if payload.status == "resolved":
+            inc.resolved_at = now
+        elif payload.status == "closed":
+            inc.closed_at = now
+            if inc.resolved_at is None:
+                inc.resolved_at = now
+        elif payload.status == "investigating" and old_status == "resolved":
+            inc.resolved_at = None
+            inc.closed_at = None
+
+    # severity change recomputes risk unless explicitly supplied
+    if inc.severity != old_severity and not ("risk_score" in fields and payload.risk_score is not None):
+        inc.risk_score = _recompute_risk(inc.severity, inc.alert_count or 0)
+    inc.updated_at = now
+    db.flush()
+
+    if status_changed:
+        _add_timeline(
+            db, inc, event_type="status_change", title=f"状态变更：{old_status} → {inc.status}",
+            description=f"{actor} 将事件状态由 {old_status} 变更为 {inc.status}", actor=actor,
+            detail={"from": old_status, "to": inc.status}, event_time=now,
+        )
+    if inc.assignee_id != old_assignee and "assignee_id" in fields:
+        assignee = db.get(User, inc.assignee_id) if inc.assignee_id else None
+        _add_timeline(
+            db, inc, event_type="assignment",
+            title=f"事件改派：{assignee.username if assignee else '未指派'}",
+            description=f"{actor} 将事件指派给 {assignee.username if assignee else '未指派'}", actor=actor,
+            detail={"from": old_assignee, "to": inc.assignee_id}, event_time=now,
+        )
+    _audit(
+        db, request=request, user=user, action="incident.update", resource_type="incident",
+        resource_id=inc.id, detail={"incident_uid": inc.incident_uid, "changes": changes},
+    )
+    publish_after_commit(db, "incident.updated", _incident_event_payload(inc))
+    db.commit()
+    db.refresh(inc)
+    alert_ids = _incident_alert_ids(db, inc.id)
+    comments_count = int(db.scalar(select(func.count()).select_from(IncidentComment).where(IncidentComment.incident_id == inc.id)) or 0)
+    return incident_to_dict(inc, alert_ids=alert_ids, comments_count=comments_count, latest_attack_chain=_latest_chain_summary(db, inc.id))
+
+
+def delete_incident(db: Session, incident_id: int, *, request: Any = None, user: Any = None) -> None:
+    inc = _get_incident_or_404(db, incident_id)
+    uid = inc.incident_uid
+    now = utcnow()
+    alerts = list(db.execute(select(Alert).where(Alert.incident_id == inc.id)).scalars().all())
+    for a in alerts:
+        a.incident_id = None
+        a.updated_at = now
+    db.flush()
+    for chain in list(inc.attack_chains or []):
+        db.delete(chain)
+    db.flush()
+    for comment in list(db.execute(select(IncidentComment).where(IncidentComment.incident_id == inc.id)).scalars().all()):
+        db.delete(comment)
+    for entry in list(db.execute(select(IncidentTimeline).where(IncidentTimeline.incident_id == inc.id)).scalars().all()):
+        db.delete(entry)
+    db.flush()
+    _audit(
+        db, request=request, user=user, action="incident.delete", resource_type="incident",
+        resource_id=incident_id, detail={"incident_uid": uid, "released_alerts": len(alerts)},
+    )
+    db.delete(inc)
+    db.flush()
+    db.commit()
+
+
+def _timeline_entries(db: Session, incident_id: int, event_type: str | None = None) -> tuple[list[IncidentTimeline], int]:
+    conds = [IncidentTimeline.incident_id == incident_id]
+    if event_type:
+        conds.append(IncidentTimeline.event_type == event_type)
+    total = int(db.scalar(select(func.count()).select_from(IncidentTimeline).where(*conds)) or 0)
+    rows = list(
+        db.execute(
+            select(IncidentTimeline).where(*conds)
+            .order_by(IncidentTimeline.event_time.asc(), IncidentTimeline.id.asc())
+            .limit(500)
+        ).scalars().all()
+    )
+    return rows, total
+
+
+def get_timeline(db: Session, incident_id: int, event_type: str | None = None) -> dict[str, Any]:
+    _get_incident_or_404(db, incident_id)
+    rows, total = _timeline_entries(db, incident_id, event_type)
+    return {
+        "items": [timeline_to_dict(r) for r in rows],
+        "total": total,
+        "truncated": total > len(rows),
+    }
+
+
+def add_timeline_note(db: Session, incident_id: int, payload: TimelineNoteRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    entry = _add_timeline(
+        db, inc, event_type="note",
+        title=payload.title or "人工备注",
+        description=payload.description,
+        actor=_username(user),
+        detail=payload.detail or {},
+        event_time=utcnow(),
+    )
+    _audit(
+        db, request=request, user=user, action="incident.timeline.add", resource_type="incident",
+        resource_id=inc.id, detail={"incident_uid": inc.incident_uid, "timeline_id": entry.id},
+    )
+    publish_after_commit(db, "incident.timeline", _timeline_payload(inc, entry))
+    db.commit()
+    db.refresh(entry)
+    return timeline_to_dict(entry)
+
+
+def list_comments(db: Session, incident_id: int) -> dict[str, Any]:
+    _get_incident_or_404(db, incident_id)
+    rows = list(
+        db.execute(
+            select(IncidentComment).where(IncidentComment.incident_id == incident_id)
+            .order_by(IncidentComment.created_at.asc(), IncidentComment.id.asc())
+        ).scalars().all()
+    )
+    return {"items": [comment_to_dict(c) for c in rows], "total": len(rows)}
+
+
+def add_comment(db: Session, incident_id: int, payload: CommentCreate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    now = utcnow()
+    actor = _username(user)
+    comment = IncidentComment(
+        incident_id=inc.id, user_id=_user_id(user), author=actor, content=payload.content, created_at=now,
+    )
+    db.add(comment)
+    db.flush()
+    entry = _add_timeline(
+        db, inc, event_type="comment", title=f"{actor} 评论",
+        description=payload.content[:500], actor=actor, ref_type="comment", ref_id=str(comment.id),
+        detail={"comment_id": comment.id}, event_time=now,
+    )
+    _audit(
+        db, request=request, user=user, action="incident.comment.add", resource_type="incident",
+        resource_id=inc.id, detail={"incident_uid": inc.incident_uid, "comment_id": comment.id},
+    )
+    publish_after_commit(db, "incident.timeline", _timeline_payload(inc, entry))
+    db.commit()
+    db.refresh(comment)
+    return comment_to_dict(comment)
+
+
+def delete_comment(db: Session, incident_id: int, comment_id: int, *, request: Any = None, user: Any = None) -> None:
+    inc = _get_incident_or_404(db, incident_id)
+    comment = db.get(IncidentComment, comment_id)
+    if comment is None or comment.incident_id != inc.id:
+        raise NotFoundError(f"评论 {comment_id} 不存在")
+    role = getattr(user, "role", None)
+    if role != "admin" and comment.user_id != _user_id(user):
+        raise ForbiddenError("只能删除自己的评论")
+    _audit(
+        db, request=request, user=user, action="incident.comment.delete", resource_type="incident",
+        resource_id=inc.id, detail={"incident_uid": inc.incident_uid, "comment_id": comment_id},
+    )
+    db.delete(comment)
+    db.flush()
+    db.commit()
+
+
+def list_incident_alerts(db: Session, incident_id: int) -> dict[str, Any]:
+    _get_incident_or_404(db, incident_id)
+    rows = list(
+        db.execute(
+            select(Alert).where(Alert.incident_id == incident_id).order_by(Alert.last_seen.desc(), Alert.id.desc())
+        ).scalars().all()
+    )
+    return {"items": [alert_to_dict(a) for a in rows], "total": len(rows)}
+
+
+def link_incident_alerts(db: Session, incident_id: int, payload: IncidentAlertsRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    now = utcnow()
+    actor = _username(user)
+    rows = {int(a.id): a for a in db.execute(select(Alert).where(Alert.id.in_(payload.alert_ids))).scalars().all()}
+    missing = [aid for aid in payload.alert_ids if aid not in rows]
+    if missing:
+        raise ValidationAppError("关联告警不存在", {"field": "alert_ids", "missing": missing})
+    conflicts = [aid for aid in payload.alert_ids if rows[aid].incident_id is not None and rows[aid].incident_id != inc.id]
+    if conflicts:
+        raise ConflictError("告警已被其他事件关联", {"alert_ids": conflicts})
+    linked = 0
+    skipped = 0
+    for aid in payload.alert_ids:
+        alert = rows[aid]
+        if alert.incident_id == inc.id:
+            skipped += 1
+            continue
+        alert.incident_id = inc.id
+        alert.updated_at = now
+        linked += 1
+        _add_timeline(
+            db, inc, event_type="alert", title=f"关联告警：{alert.title}", description=alert.description,
+            actor=actor, ref_type="alert", ref_id=str(alert.id),
+            detail={"alert_id": alert.id, "alert_uid": alert.alert_uid, "severity": alert.severity},
+            event_time=ensure_utc(alert.last_seen) or now,
+        )
+    db.flush()
+    if linked:
+        _recompute_incident(db, inc)
+    _audit(
+        db, request=request, user=user, action="incident.alerts.link", resource_type="incident",
+        resource_id=inc.id, detail={"linked": linked, "skipped": skipped, "alert_ids": payload.alert_ids},
+    )
+    if linked:
+        publish_after_commit(db, "incident.updated", _incident_event_payload(inc))
+    db.commit()
+    db.refresh(inc)
+    alerts = list(db.execute(select(Alert).where(Alert.incident_id == inc.id).order_by(Alert.last_seen.desc(), Alert.id.desc())).scalars().all())
+    return {
+        "linked": linked,
+        "skipped": skipped,
+        "alerts": [alert_to_dict(a) for a in alerts],
+        "incident": incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id)),
+    }
+
+
+def unlink_incident_alert(db: Session, incident_id: int, alert_id: int, *, request: Any = None, user: Any = None) -> None:
+    inc = _get_incident_or_404(db, incident_id)
+    alert = _get_alert_or_404(db, alert_id)
+    if alert.incident_id != inc.id:
+        raise NotFoundError(f"告警 {alert_id} 未关联到事件 {incident_id}")
+    now = utcnow()
+    alert.incident_id = None
+    alert.updated_at = now
+    db.flush()
+    _recompute_incident(db, inc)
+    _add_timeline(
+        db, inc, event_type="note", title=f"告警解除关联：{alert.title}",
+        description=f"告警 {alert.alert_uid} 已从事件中移除", actor=_username(user),
+        ref_type="alert", ref_id=str(alert.id), detail={"alert_id": alert.id, "alert_uid": alert.alert_uid},
+        event_time=now,
+    )
+    _audit(
+        db, request=request, user=user, action="incident.alerts.unlink", resource_type="incident",
+        resource_id=inc.id, detail={"alert_id": alert_id, "alert_uid": alert.alert_uid},
+    )
+    publish_after_commit(db, "incident.updated", _incident_event_payload(inc))
+    db.commit()
+
+
+# ===========================================================================
+# ATTACK CHAINS
+# ===========================================================================
+def get_incident_attack_chain(db: Session, incident_id: int) -> dict[str, Any]:
+    _get_incident_or_404(db, incident_id)
+    chain, nodes, edges = get_chain_for_incident(db, incident_id)
+    if chain is None:
+        return {"chain": None, "nodes": [], "edges": []}
+    inc = db.get(Incident, incident_id)
+    return {
+        "chain": chain_to_dict(chain, incident_uid=inc.incident_uid if inc else None, incident_title=inc.title if inc else None,
+                               node_count=len(nodes), edge_count=len(edges)),
+        "nodes": [node_to_dict(n) for n in nodes],
+        "edges": [edge_to_dict(e) for e in edges],
+    }
+
+
+def rebuild_incident_chain(db: Session, incident_id: int, payload: ChainRebuildRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    inc = _get_incident_or_404(db, incident_id)
+    chain, nodes, edges = build_attack_chain(db, inc, algorithm=payload.algorithm or "time_ip_mitre")
+    _audit(
+        db, request=request, user=user, action="attack_chain.rebuild", resource_type="incident",
+        resource_id=inc.id,
+        detail={"incident_uid": inc.incident_uid, "chain_uid": chain.chain_uid, "algorithm": chain.algorithm,
+                "nodes": len(nodes), "edges": len(edges), "phases": list(chain.phases or [])},
+    )
+    publish_after_commit(db, "incident.updated", _incident_event_payload(inc))
+    publish_after_commit(
+        db, "attack_chain.updated",
+        {"incident_id": inc.id, "chain_id": chain.id, "chain_uid": chain.chain_uid, "phases": list(chain.phases or [])},
+    )
+    db.commit()
+    db.refresh(chain)
+    return {
+        "chain": chain_to_dict(chain, incident_uid=inc.incident_uid, incident_title=inc.title,
+                               node_count=len(nodes), edge_count=len(edges)),
+        "nodes": [node_to_dict(n) for n in nodes],
+        "edges": [edge_to_dict(e) for e in edges],
+    }
+
+
+def list_chains(db: Session, params: PageParams, filters: dict[str, Any]) -> dict[str, Any]:
+    conds: list[Any] = []
+    if filters.get("incident_id") not in (None, ""):
+        conds.append(AttackChain.incident_id == int(filters["incident_id"]))
+    if filters.get("algorithm"):
+        conds.append(AttackChain.algorithm == str(filters["algorithm"]))
+    start = _opt_dt(filters.get("start"), "start")
+    end = _opt_dt(filters.get("end"), "end")
+    if start is not None:
+        conds.append(AttackChain.generated_at >= start)
+    if end is not None:
+        conds.append(AttackChain.generated_at < end)
+    total = int(db.scalar(select(func.count()).select_from(AttackChain).where(*conds)) or 0)
+    rows = list(
+        db.execute(
+            select(AttackChain).where(*conds)
+            .order_by(AttackChain.generated_at.desc(), AttackChain.id.desc())
+            .offset(params.offset).limit(params.page_size)
+        ).scalars().all()
+    )
+    inc_ids = [c.incident_id for c in rows if c.incident_id]
+    incs = {i.id: i for i in db.execute(select(Incident).where(Incident.id.in_(inc_ids))).scalars().all()} if inc_ids else {}
+    chain_ids = [c.id for c in rows]
+    node_counts: dict[int, int] = {}
+    edge_counts: dict[int, int] = {}
+    if chain_ids:
+        for cid, n in db.execute(
+            select(AttackChainNode.chain_id, func.count()).where(AttackChainNode.chain_id.in_(chain_ids)).group_by(AttackChainNode.chain_id)
+        ).all():
+            node_counts[int(cid)] = int(n)
+        for cid, n in db.execute(
+            select(AttackChainEdge.chain_id, func.count()).where(AttackChainEdge.chain_id.in_(chain_ids)).group_by(AttackChainEdge.chain_id)
+        ).all():
+            edge_counts[int(cid)] = int(n)
+    items = []
+    for c in rows:
+        inc = incs.get(c.incident_id)
+        data = chain_to_dict(
+            c, incident_uid=inc.incident_uid if inc else None, incident_title=inc.title if inc else None,
+            node_count=node_counts.get(c.id, 0), edge_count=edge_counts.get(c.id, 0),
+        )
+        items.append(data)
+    return page_response(items, total, params.page, params.page_size)
+
+
+def get_chain(db: Session, chain_id: int) -> dict[str, Any]:
+    chain = db.get(AttackChain, chain_id)
+    if chain is None:
+        raise NotFoundError(f"攻击链 {chain_id} 不存在")
+    nodes = list(db.execute(select(AttackChainNode).where(AttackChainNode.chain_id == chain.id).order_by(AttackChainNode.order_index.asc(), AttackChainNode.id.asc())).scalars().all())
+    edges = list(db.execute(select(AttackChainEdge).where(AttackChainEdge.chain_id == chain.id).order_by(AttackChainEdge.id.asc())).scalars().all())
+    inc = db.get(Incident, chain.incident_id) if chain.incident_id else None
+    data = chain_to_dict(chain, incident_uid=inc.incident_uid if inc else None, incident_title=inc.title if inc else None,
+                         node_count=len(nodes), edge_count=len(edges))
+    data["nodes"] = [node_to_dict(n) for n in nodes]
+    data["edges"] = [edge_to_dict(e) for e in edges]
+    return data
+
+
+# ===========================================================================
+# CORRELATION RULES
+# ===========================================================================
+def _get_rule_or_404(db: Session, rule_id: int) -> CorrelationRule:
+    rule = db.get(CorrelationRule, rule_id)
+    if rule is None:
+        raise NotFoundError(f"关联规则 {rule_id} 不存在")
+    return rule
+
+
+def list_rules(db: Session, params: PageParams, *, enabled: bool | None = None, is_builtin: bool | None = None, q: str | None = None) -> dict[str, Any]:
+    conds: list[Any] = []
+    if enabled is not None:
+        conds.append(CorrelationRule.enabled.is_(bool(enabled)))
+    if is_builtin is not None:
+        conds.append(CorrelationRule.is_builtin.is_(bool(is_builtin)))
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        conds.append(or_(CorrelationRule.name.ilike(like), CorrelationRule.description.ilike(like), CorrelationRule.attack_type.ilike(like)))
+    total = int(db.scalar(select(func.count()).select_from(CorrelationRule).where(*conds)) or 0)
+    rows = list(
+        db.execute(
+            select(CorrelationRule).where(*conds)
+            .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
+            .offset(params.offset).limit(params.page_size)
+        ).scalars().all()
+    )
+    return page_response([rule_to_dict(r) for r in rows], total, params.page, params.page_size)
+
+
+def _rule_name_taken(db: Session, name: str, exclude_id: int | None = None) -> CorrelationRule | None:
+    row = db.execute(select(CorrelationRule).where(CorrelationRule.name == name)).scalar_one_or_none()
+    if row is not None and row.id != exclude_id:
+        return row
+    return None
+
+
+def create_rule(db: Session, payload: RuleCreate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    existing = _rule_name_taken(db, payload.name)
+    if existing is not None:
+        raise ConflictError("规则名称已存在", {"field": "name", "existing_id": existing.id})
+    conditions = rules_mod.validate_conditions(payload.conditions)
+    group_by = rules_mod.validate_group_by(payload.group_by)
+    now = utcnow()
+    rule = CorrelationRule(
+        name=payload.name,
+        description=payload.description,
+        enabled=payload.enabled,
+        priority=payload.priority,
+        conditions=conditions,
+        group_by=group_by,
+        window_seconds=payload.window_seconds,
+        min_alerts=payload.min_alerts,
+        severity=payload.severity,
+        attack_type=payload.attack_type or payload.name,
+        mitre_stages=list(payload.mitre_stages or []),
+        is_builtin=False,
+        created_by=_user_id(user),
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(rule)
+    db.flush()
+    _audit(
+        db, request=request, user=user, action="correlation_rule.create", resource_type="correlation_rule",
+        resource_id=rule.id, detail={"name": rule.name, "priority": rule.priority},
+    )
+    db.commit()
+    db.refresh(rule)
+    return rule_to_dict(rule)
+
+
+def get_rule(db: Session, rule_id: int) -> dict[str, Any]:
+    return rule_to_dict(_get_rule_or_404(db, rule_id))
+
+
+_BUILTIN_EDITABLE = {"enabled", "priority"}
+
+
+def update_rule(db: Session, rule_id: int, payload: RuleUpdate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    rule = _get_rule_or_404(db, rule_id)
+    fields = payload.model_fields_set
+    if rule.is_builtin:
+        blocked = sorted(f for f in fields if f not in _BUILTIN_EDITABLE)
+        if blocked:
+            raise ConflictError(
+                "内置规则只允许修改 enabled 与 priority",
+                {"reason": "builtin_immutable", "fields": blocked, "allowed": sorted(_BUILTIN_EDITABLE)},
+            )
+    changes: dict[str, Any] = {}
+    if "name" in fields and payload.name is not None and payload.name != rule.name:
+        existing = _rule_name_taken(db, payload.name, exclude_id=rule.id)
+        if existing is not None:
+            raise ConflictError("规则名称已存在", {"field": "name", "existing_id": existing.id})
+        rule.name = payload.name
+        changes["name"] = payload.name
+    if "description" in fields and payload.description is not None:
+        rule.description = payload.description
+        changes["description"] = "updated"
+    if "enabled" in fields and payload.enabled is not None:
+        rule.enabled = payload.enabled
+        changes["enabled"] = payload.enabled
+    if "priority" in fields and payload.priority is not None:
+        rule.priority = payload.priority
+        changes["priority"] = payload.priority
+    if "conditions" in fields and payload.conditions is not None:
+        rule.conditions = rules_mod.validate_conditions(payload.conditions)
+        changes["conditions"] = "updated"
+    if "group_by" in fields and payload.group_by is not None:
+        rule.group_by = rules_mod.validate_group_by(payload.group_by)
+        changes["group_by"] = rule.group_by
+    if "window_seconds" in fields and payload.window_seconds is not None:
+        rule.window_seconds = payload.window_seconds
+        changes["window_seconds"] = payload.window_seconds
+    if "min_alerts" in fields and payload.min_alerts is not None:
+        rule.min_alerts = payload.min_alerts
+        changes["min_alerts"] = payload.min_alerts
+    if "severity" in fields and payload.severity is not None:
+        rule.severity = payload.severity
+        changes["severity"] = payload.severity
+    if "attack_type" in fields and payload.attack_type is not None:
+        rule.attack_type = payload.attack_type
+        changes["attack_type"] = payload.attack_type
+    if "mitre_stages" in fields and payload.mitre_stages is not None:
+        rule.mitre_stages = list(payload.mitre_stages)
+        changes["mitre_stages"] = rule.mitre_stages
+    rule.updated_at = utcnow()
+    db.flush()
+    _audit(
+        db, request=request, user=user, action="correlation_rule.update", resource_type="correlation_rule",
+        resource_id=rule.id, detail={"name": rule.name, "changes": changes},
+    )
+    db.commit()
+    db.refresh(rule)
+    return rule_to_dict(rule)
+
+
+def delete_rule(db: Session, rule_id: int, *, request: Any = None, user: Any = None) -> None:
+    rule = _get_rule_or_404(db, rule_id)
+    if rule.is_builtin:
+        raise ConflictError("内置规则不可删除", {"reason": "builtin_immutable"})
+    _audit(
+        db, request=request, user=user, action="correlation_rule.delete", resource_type="correlation_rule",
+        resource_id=rule.id, detail={"name": rule.name},
+    )
+    db.delete(rule)
+    db.flush()
+    db.commit()
+
+
+def _alert_ts(alert: Alert, fallback: datetime | None = None) -> datetime:
+    return ensure_utc(alert.last_seen) or ensure_utc(alert.first_seen) or ensure_utc(alert.created_at) or fallback or utcnow()
+
+
+def _union_ordered(values: list[str], order: tuple[str, ...]) -> list[str]:
+    rank = {v: i for i, v in enumerate(order)}
+    distinct: list[str] = []
+    for v in values:
+        if v and v not in distinct:
+            distinct.append(v)
+    return sorted(distinct, key=lambda v: rank.get(v, 999))
+
+
+def _create_correlated_incident(
+    db: Session,
+    rule: CorrelationRule,
+    cluster: list[Alert],
+    group_key: str,
+    label: str,
+    now: datetime,
+) -> Incident:
+    severity = rule.severity or "high"
+    firsts = [ensure_utc(a.first_seen) or _alert_ts(a, now) for a in cluster]
+    lasts = [_alert_ts(a, now) for a in cluster]
+    phases = _union_ordered(
+        [(a.kill_chain_phase or "").strip().lower() for a in cluster if a.kill_chain_phase in _PHASE_RANK],
+        KILL_CHAIN_ORDER,
+    )
+    tactics: list[str] = []
+    for a in cluster:
+        if a.mitre_tactic and a.mitre_tactic not in tactics:
+            tactics.append(a.mitre_tactic)
+    asset_ids: list[int] = []
+    for a in cluster:
+        if a.asset_id and int(a.asset_id) not in asset_ids:
+            asset_ids.append(int(a.asset_id))
+    src_ip = next((a.src_ip for a in cluster if a.src_ip), None)
+    dst_ip = next((a.dst_ip for a in cluster if a.dst_ip), None)
+    title = f"{rule.name}：{label}" if label and label != "all" else rule.name
+    inc = Incident(
+        incident_uid=_next_incident_uid(db, now),
+        title=title[:255],
+        summary=f"关联规则「{rule.name}」在 {rule.window_seconds} 秒窗口内匹配到 {len(cluster)} 条告警（分组 {label or 'all'}）。",
+        severity=severity,
+        status="open",
+        priority=_PRIORITY_BY_SEVERITY.get(severity, "medium"),
+        risk_score=_recompute_risk(severity, len(cluster)),
+        confidence=0.6,
+        attack_type=rule.attack_type or rule.name,
+        attack_stage=phases[0] if phases else "unknown",
+        kill_chain_phases=phases,
+        mitre_tactics=tactics,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        affected_asset_ids=asset_ids,
+        alert_count=len(cluster),
+        first_seen=min(firsts),
+        last_seen=max(lasts),
+        tags=[],
+        extra={
+            "correlation_rule_id": rule.id,
+            "correlation_rule_name": rule.name,
+            "group_key": group_key,
+            "group_by": list(rule.group_by or []),
+            "group_label": label or "all",
+            "auto_created": True,
+            "mitre_stages": list(rule.mitre_stages or []),
+        },
+        created_by=None,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(inc)
+    db.flush()
+    _add_timeline(
+        db, inc, event_type="note", title="事件创建（自动关联）",
+        description=f"关联规则「{rule.name}」命中 {len(cluster)} 条告警，分组 {label or 'all'}",
+        actor="system", detail={"rule_id": rule.id, "rule_name": rule.name, "group_key": group_key},
+        event_time=min(firsts),
+    )
+    for a in cluster:
+        a.incident_id = inc.id
+        a.updated_at = now
+        _add_timeline(
+            db, inc, event_type="alert", title=f"关联告警：{a.title}", description=a.description,
+            actor="system", ref_type="alert", ref_id=str(a.id),
+            detail={"alert_id": a.id, "alert_uid": a.alert_uid, "severity": a.severity},
+            event_time=_alert_ts(a, now),
+        )
+    db.flush()
+    _audit(
+        db, request=None, user=None, action="incident.auto_create", resource_type="incident",
+        resource_id=inc.id,
+        detail={"incident_uid": inc.incident_uid, "rule_id": rule.id, "rule_name": rule.name, "alert_count": len(cluster)},
+        system=True,
+    )
+    publish_after_commit(db, "incident.created", _incident_event_payload(inc))
+    return inc
+
+
+def _find_merge_incident(
+    db: Session,
+    rule: CorrelationRule,
+    group_key: str,
+    cluster_first: datetime,
+    cluster_last: datetime,
+    window: timedelta,
+) -> Incident | None:
+    rows = list(
+        db.execute(
+            select(Incident).where(Incident.status.in_(("open", "investigating"))).order_by(Incident.id.desc())
+        ).scalars().all()
+    )
+    for inc in rows:
+        extra = inc.extra if isinstance(inc.extra, dict) else {}
+        if extra.get("correlation_rule_id") != rule.id or extra.get("group_key") != group_key:
+            continue
+        inc_first = ensure_utc(inc.first_seen)
+        inc_last = ensure_utc(inc.last_seen)
+        if inc_first is None or inc_last is None:
+            continue
+        if cluster_first <= inc_last + window and cluster_last >= inc_first - window:
+            return inc
+    return None
+
+
+def _correlate_rule(
+    db: Session,
+    rule: CorrelationRule,
+    *,
+    now: datetime,
+    lookback_seconds: int | None = None,
+    use_existing: bool = True,
+) -> dict[str, Any]:
+    window_seconds = int(rule.window_seconds or 600)
+    since = now - timedelta(seconds=int(lookback_seconds or window_seconds))
+    alerts = list(
+        db.execute(
+            select(Alert)
+            .where(Alert.incident_id.is_(None), Alert.false_positive.is_(False), Alert.last_seen >= since)
+            .order_by(Alert.last_seen.asc(), Alert.id.asc())
+            .limit(5000)
+        ).scalars().all()
+    )
+    scanned = len(alerts)
+    matched = [a for a in alerts if rules_mod.evaluate_conditions(rule.conditions, a)]
+    groups: dict[str, list[Alert]] = {}
+    for a in matched:
+        groups.setdefault(rules_mod.compute_group_key(rule, a), []).append(a)
+    window = timedelta(seconds=window_seconds)
+    min_alerts = max(1, int(rule.min_alerts or 1))
+    created = 0
+    linked = 0
+    incidents_out: list[Incident] = []
+
+    for group_key, items in groups.items():
+        items.sort(key=lambda a: (_alert_ts(a, now), a.id))
+        n = len(items)
+        idx = 0
+        while idx < n:
+            start_ts = _alert_ts(items[idx], now)
+            cluster: list[Alert] = []
+            j = idx
+            while j < n and (_alert_ts(items[j], now) - start_ts) <= window:
+                cluster.append(items[j])
+                j += 1
+            if not cluster:
+                idx = j
+                continue
+            label = rules_mod.group_label(rule, cluster[0])
+            end_ts = _alert_ts(cluster[-1], now)
+            target = _find_merge_incident(db, rule, group_key, start_ts, end_ts, window) if use_existing else None
+            if len(cluster) < min_alerts:
+                # Below the rule threshold, but a later alert in the same group
+                # can still belong to an existing open incident within its window.
+                if target is None:
+                    idx = j
+                    continue
+                label = rules_mod.group_label(rule, cluster[0])
+            if target is not None:
+                for a in cluster:
+                    a.incident_id = target.id
+                    a.updated_at = now
+                    _add_timeline(
+                        db, target, event_type="alert", title=f"关联告警：{a.title}", description=a.description,
+                        actor="system", ref_type="alert", ref_id=str(a.id),
+                        detail={"alert_id": a.id, "alert_uid": a.alert_uid, "severity": a.severity, "rule_id": rule.id},
+                        event_time=_alert_ts(a, now),
+                    )
+                db.flush()
+                _recompute_incident(db, target)
+                publish_after_commit(db, "incident.updated", _incident_event_payload(target))
+                linked += len(cluster)
+                incidents_out.append(target)
+            else:
+                inc = _create_correlated_incident(db, rule, cluster, group_key, label, now)
+                created += 1
+                linked += len(cluster)
+                incidents_out.append(inc)
+            idx = j
+    return {"scanned": scanned, "matched": len(matched), "created": created, "linked": linked, "incidents": incidents_out}
+
+
+def run_rule(db: Session, rule_id: int, payload: RuleRunRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    import time as _time
+
+    rule = _get_rule_or_404(db, rule_id)
+    started = _time.perf_counter()
+    now = utcnow()
+    result = _correlate_rule(db, rule, now=now, lookback_seconds=payload.lookback_seconds, use_existing=True)
+    duration_ms = int((_time.perf_counter() - started) * 1000)
+    incidents_out = [
+        {"id": i.id, "incident_uid": i.incident_uid, "title": i.title, "severity": i.severity}
+        for i in result["incidents"]
+    ]
+    _audit(
+        db, request=request, user=user, action="correlation_rule.run", resource_type="correlation_rule",
+        resource_id=rule.id,
+        detail={"name": rule.name, "scanned_alerts": result["scanned"], "incidents_created": result["created"],
+                "alerts_linked": result["linked"], "lookback_seconds": payload.lookback_seconds},
+    )
+    db.commit()
+    return {
+        "rule_id": rule.id,
+        "scanned_alerts": result["scanned"],
+        "incidents_created": result["created"],
+        "alerts_linked": result["linked"],
+        "incidents": incidents_out,
+        "duration_ms": duration_ms,
+    }
+
+
+# ===========================================================================
+# Event-driven & scheduled correlation
+# ===========================================================================
+def handle_alert_event(event: dict[str, Any]) -> None:
+    try:
+        if str(event.get("type") or "") != "alert.created":
+            return
+        data = event.get("data") or {}
+        alert_id = data.get("id") or data.get("alert_id")
+        if alert_id is None:
+            return
+        with session_scope() as db:
+            alert = db.get(Alert, int(alert_id))
+            if alert is None or alert.incident_id is not None or alert.false_positive:
+                return
+            rules = list(
+                db.execute(
+                    select(CorrelationRule)
+                    .where(CorrelationRule.enabled.is_(True))
+                    .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
+                ).scalars().all()
+            )
+            now = utcnow()
+            for rule in rules:
+                # refresh alert state: a previous rule may have linked it already
+                db.refresh(alert)
+                if alert.incident_id is not None:
+                    break
+                try:
+                    if not rules_mod.evaluate_conditions(rule.conditions, alert):
+                        continue
+                    lookback = max(int(rule.window_seconds or 600), 60)
+                    _correlate_rule(db, rule, now=now, lookback_seconds=lookback, use_existing=True)
+                except Exception:  # pragma: no cover - one bad rule must not break others
+                    logger.exception("correlation rule %s failed for alert %s", rule.id, alert_id)
+    except Exception:  # pragma: no cover - background safety
+        logger.exception("incident correlation handler failed")
+
+
+def sweep_rules() -> None:
+    try:
+        with session_scope() as db:
+            rules = list(
+                db.execute(
+                    select(CorrelationRule)
+                    .where(CorrelationRule.enabled.is_(True))
+                    .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
+                ).scalars().all()
+            )
+            now = utcnow()
+            for rule in rules:
+                try:
+                    _correlate_rule(db, rule, now=now, lookback_seconds=3600, use_existing=True)
+                except Exception:  # pragma: no cover
+                    logger.exception("scheduled correlation failed for rule %s", rule.id)
+    except Exception:  # pragma: no cover
+        logger.exception("scheduled correlation sweep failed")
+
+
+def on_startup(app: Any) -> None:
+    """Seed builtin rules and install the alert.created subscriber (idempotent)."""
+    with session_scope() as db:
+        rules_mod.ensure_builtin_rules(db)
+    if getattr(app.state, "ndr_incidents_hooks_installed", False):
+        return
+    event_bus.subscribe("alert.created", handle_alert_event)
+    try:
+        if not scheduler.has_job("incidents.correlation"):
+            scheduler.register("incidents.correlation", sweep_rules, 120, initial_delay=120)
+    except Exception:  # pragma: no cover
+        logger.exception("failed to register incidents.correlation job")
+    app.state.ndr_incidents_hooks_installed = True

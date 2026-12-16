@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# 溯澜 NDR 便捷运维命令（scripts/ndrctl；安装时生成 /usr/local/bin/ndrctl）
+# 用法：ndrctl <install|upgrade|uninstall|status|restart|backup|restore|doctor> [选项]
+# 该脚本只是定位安装目录并转调 install.sh，全部选项/退出码/日志与 install.sh 一致（ndrctl --help 查看）。
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_HOME=""
+
+# 1) 系统安装（/usr/local/bin/ndrctl 指向本文件时，回退到默认安装目录或 NDR_INSTALL_DIR）
+if [ -n "${NDR_INSTALL_DIR:-}" ]; then
+  INSTALL_HOME="$NDR_INSTALL_DIR"
+# 2) 安装目录内的 scripts/ndrctl（/opt/sulan-ndr/scripts/ndrctl）或仓库内 scripts/ndrctl
+elif [ -f "$SELF_DIR/../install.sh" ] && [ -f "$SELF_DIR/../VERSION" ]; then
+  INSTALL_HOME="$(cd "$SELF_DIR/.." && pwd)"
+elif [ -f "$SELF_DIR/install.sh" ] && [ -f "$SELF_DIR/VERSION" ]; then
+  INSTALL_HOME="$SELF_DIR"
+elif [ -f "/opt/sulan-ndr/install.sh" ]; then
+  INSTALL_HOME="/opt/sulan-ndr"
+else
+  echo "[ERROR] 未找到溯澜 NDR 安装目录：请设置 NDR_INSTALL_DIR 或在工作副本/安装目录内运行 scripts/ndrctl" >&2
+  exit 1
+fi
+
+if [ ! -f "$INSTALL_HOME/install.sh" ]; then
+  echo "[ERROR] 安装目录中缺少 install.sh: $INSTALL_HOME/install.sh" >&2
+  exit 1
+fi
+
+if [ "$#" -eq 0 ]; then
+  exec bash "$INSTALL_HOME/install.sh" --install-dir "$INSTALL_HOME" --help
+fi
+exec bash "$INSTALL_HOME/install.sh" --install-dir "$INSTALL_HOME" "$@"

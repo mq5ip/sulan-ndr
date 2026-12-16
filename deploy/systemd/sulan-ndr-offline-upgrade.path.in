@@ -1,0 +1,12 @@
+[Unit]
+Description=Sulan NDR 系统内离线升级队列监听
+Documentation=file://@INSTALL_DIR@/current/docs/DEPLOYMENT.md
+ConditionPathExists=@INSTALL_DIR@/deploy/offline_upgrade_helper.py
+ConditionPathIsDirectory=@INSTALL_DIR@/upgrade/queue
+
+[Path]
+PathChanged=@INSTALL_DIR@/upgrade/queue
+Unit=sulan-ndr-offline-upgrade.service
+
+[Install]
+WantedBy=multi-user.target

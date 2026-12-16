@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 部署验证用 mock journalctl。
+echo "[mock journalctl] $*"
+exit 0

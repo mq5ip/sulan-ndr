@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# 部署验证用 mock useradd：以状态文件记录用户存在。
+set -u
+echo "[mock useradd] $*" >> "${MOCK_LOG:-/dev/null}"
+name=""
+skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    --home-dir|--shell|--gid|--uid|-d|-s|-g|-u|-G|-p|-c) skip=1 ;;
+    -*) ;;
+    *) name="$a" ;;
+  esac
+done
+[ -n "$name" ] || { echo "mock useradd: 缺少用户名" >&2; exit 2; }
+mkdir -p "${MOCK_STATE_DIR:?}" 2>/dev/null || true
+: > "${MOCK_STATE_DIR}/user_$name"
+exit 0

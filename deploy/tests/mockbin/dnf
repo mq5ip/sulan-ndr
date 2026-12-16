@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 部署验证用 mock dnf。
+echo "[mock dnf] $*" >> "${MOCK_LOG:-/dev/null}"
+exit 0

@@ -1,0 +1,68 @@
+# 溯澜 NDR Docker Compose（host 网络模式，可选；用于旁路镜像网卡实时采集 / 直接监听主机 5514）
+# 与 docker-compose.yml 的差异：network_mode: host，取消端口映射；增加 NET_RAW/NET_ADMIN 能力；
+# 容器直接使用主机端口 ${NDR_HTTPS_PORT}（HTTPS）与 5514/udp+tcp（Syslog）。
+# 用法：
+#   docker compose -p sulan-ndr --env-file /opt/sulan-ndr/ndr.env -f deploy/docker-compose.host.yml up -d
+#   或在 ndr.env 中加入 NDR_DOCKER_NETWORK=host 后执行 ndrctl restart（install.sh 会选用本文件）。
+# 注意：host 网络模式仅支持 Linux；容器与主机共用网络栈，请确认主机 9443/5514 端口空闲。
+name: sulan-ndr
+
+services:
+  ndr-center:
+    image: ${NDR_IMAGE:-sulan-ndr}:${NDR_IMAGE_TAG:-latest}
+    build:
+      context: ${NDR_BUILD_CONTEXT:-..}
+      dockerfile: deploy/Dockerfile
+      args:
+        NDR_ARCH: ${NDR_ARCH:-}
+        NDR_OFFLINE: ${NDR_OFFLINE:-0}
+    container_name: sulan-ndr-center
+    restart: unless-stopped
+    network_mode: host
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      NDR_ENV: production
+      NDR_DEMO_MODE: "${NDR_DEMO_MODE:-false}"
+      NDR_SEED_DEMO: "${NDR_SEED_DEMO:-false}"
+      NDR_DATA_DIR: /app/data
+      NDR_TLS_CERT: /app/certs/server.crt
+      NDR_TLS_KEY: /app/certs/server.key
+      NDR_HTTPS_PORT: "${NDR_HTTPS_PORT:-9443}"
+      NDR_HTTP_HOST: 0.0.0.0
+      NDR_LOG_LEVEL: "${NDR_LOG_LEVEL:-INFO}"
+      NDR_BUILD: "${NDR_BUILD:-dev}"
+      NDR_GIT_COMMIT: "${NDR_GIT_COMMIT:-nogit}"
+      NDR_INITIAL_ADMIN_PASSWORD: "${NDR_INITIAL_ADMIN_PASSWORD:-}"
+      NDR_RESPONSE_LIVE_ENABLED: "${NDR_RESPONSE_LIVE_ENABLED:-false}"
+      NDR_HOST_OPS_ENABLED: "${NDR_HOST_OPS_ENABLED:-false}"
+      NDR_CAPTURE_INTERFACE: "${NDR_CAPTURE_INTERFACE:-}"
+    volumes:
+      - ${NDR_DATA_DIR:-../data}:/app/data
+      - ${NDR_CERTS_DIR:-./certs}:/app/certs
+    command:
+      - sh
+      - -c
+      - exec python -m uvicorn app.main:app --app-dir /app/backend --host 0.0.0.0 --port "${NDR_HTTPS_PORT:-9443}" --ssl-certfile /app/certs/server.crt --ssl-keyfile /app/certs/server.key --proxy-headers --forwarded-allow-ips 127.0.0.1
+    healthcheck:
+      test: ["CMD-SHELL", "python /app/deploy/healthcheck.py --port \"${NDR_HTTPS_PORT:-9443}\" --insecure --timeout 4"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+      start_period: 25s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"

@@ -1,0 +1,71 @@
+import { api } from '@/api/client';
+import type { Page } from '@/types/api';
+import type {
+  AttackChainResponse,
+  IncidentAlertsResponse,
+  IncidentComment,
+  IncidentCreatePayload,
+  IncidentPatchPayload,
+  IncidentRecord,
+  IncidentTimelineItem,
+  IncidentTimelineResponse,
+  LinkAlertsResult,
+} from '@/types/ops';
+
+type Params = Record<string, string | number | boolean | null | undefined>;
+
+export const incidentsApi = {
+  list(params: Params = {}): Promise<Page<IncidentRecord>> {
+    return api.get<Page<IncidentRecord>>('/incidents', { page: 1, page_size: 20, sort: '-last_seen', ...params });
+  },
+  create(body: IncidentCreatePayload): Promise<IncidentRecord> {
+    return api.post<IncidentRecord>('/incidents', body);
+  },
+  get(id: number | string): Promise<IncidentRecord> {
+    return api.get<IncidentRecord>(`/incidents/${id}`);
+  },
+  update(id: number | string, body: IncidentPatchPayload): Promise<IncidentRecord> {
+    return api.patch<IncidentRecord>(`/incidents/${id}`, body);
+  },
+  remove(id: number | string): Promise<void> {
+    return api.delete<void>(`/incidents/${id}`);
+  },
+
+  // ---- 时间线 ----
+  timeline(id: number | string): Promise<IncidentTimelineResponse> {
+    return api.get<IncidentTimelineResponse>(`/incidents/${id}/timeline`);
+  },
+  addTimelineNote(id: number | string, body: { title?: string; description?: string; detail?: Record<string, unknown> }): Promise<IncidentTimelineItem> {
+    return api.post<IncidentTimelineItem>(`/incidents/${id}/timeline`, body);
+  },
+
+  // ---- 评论 ----
+  comments(id: number | string): Promise<{ items: IncidentComment[]; total?: number }> {
+    return api.get<{ items: IncidentComment[]; total?: number }>(`/incidents/${id}/comments`);
+  },
+  addComment(id: number | string, content: string): Promise<IncidentComment> {
+    return api.post<IncidentComment>(`/incidents/${id}/comments`, { content });
+  },
+  deleteComment(id: number | string, commentId: number): Promise<void> {
+    return api.delete<void>(`/incidents/${id}/comments/${commentId}`);
+  },
+
+  // ---- 关联告警 ----
+  alerts(id: number | string, params: Params = {}): Promise<IncidentAlertsResponse> {
+    return api.get<IncidentAlertsResponse>(`/incidents/${id}/alerts`, params);
+  },
+  linkAlerts(id: number | string, alertIds: number[]): Promise<LinkAlertsResult> {
+    return api.post<LinkAlertsResult>(`/incidents/${id}/alerts`, { alert_ids: alertIds });
+  },
+  unlinkAlert(id: number | string, alertId: number): Promise<unknown> {
+    return api.delete(`/incidents/${id}/alerts/${alertId}`);
+  },
+
+  // ---- 攻击链 ----
+  attackChain(id: number | string): Promise<AttackChainResponse> {
+    return api.get<AttackChainResponse>(`/incidents/${id}/attack-chain`);
+  },
+  rebuildAttackChain(id: number | string, body: { algorithm?: string; force?: boolean } = {}): Promise<AttackChainResponse> {
+    return api.post<AttackChainResponse>(`/incidents/${id}/attack-chain`, body);
+  },
+};

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# 部署验证用 mock curl：依据 systemd 状态、$NDR_MOCK_INSTALL_HOME/current/VERSION 与 ndr.env 模拟 /api/v1/health 与 /api/v1/version。
+set -u
+echo "[mock curl] $*" >> "${MOCK_LOG:-/dev/null}"
+url=""
+for a in "$@"; do
+  case "$a" in http://*|https://*) url="$a" ;; esac
+done
+[ -n "$url" ] || exit 7
+sd="${MOCK_STATE_DIR:?MOCK_STATE_DIR 未设置}"
+st="inactive"
+[ -f "$sd/systemd.state" ] && st="$(cat "$sd/systemd.state")"
+[ "$st" = "active" ] || exit 7
+home="${NDR_MOCK_INSTALL_HOME:?NDR_MOCK_INSTALL_HOME 未设置}"
+ver="$(tr -d ' \r\n' < "$home/current/VERSION" 2>/dev/null || echo unknown)"
+if [ "${MOCK_HEALTH_FAIL:-}" = "1" ]; then exit 7; fi
+if [ -n "${MOCK_FAIL_HEALTH_VERSION:-}" ] && [ "${MOCK_FAIL_HEALTH_VERSION}" = "$ver" ]; then exit 7; fi
+build="$(sed -n 's/^NDR_BUILD=//p' "$home/ndr.env" 2>/dev/null | tail -1)"
+gitc="$(sed -n 's/^NDR_GIT_COMMIT=//p' "$home/ndr.env" 2>/dev/null | tail -1)"
+rest="${url#*://}"
+case "$rest" in
+  */*) path="/${rest#*/}" ;;
+  *) path="/" ;;
+esac
+case "$path" in
+  /api/v1/health) printf '{"status":"ok","version":"%s","build":"%s","timestamp":"2026-01-01T00:00:00Z"}\n' "$ver" "$build" ;;
+  /api/v1/version) printf '{"name":"Sulan NDR","version":"%s","api_version":"v1","build":"%s","git_commit":"%s"}\n' "$ver" "$build" "${gitc:-nogit}" ;;
+  *) printf '{"detail":"Not Found"}\n' ;;
+esac
+exit 0

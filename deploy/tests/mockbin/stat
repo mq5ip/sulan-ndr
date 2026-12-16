@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# 部署验证用 mock stat：doctor 仅使用 stat -c '%a' 检查密钥权限。
+if [ "${1:-}" = "-c" ]; then
+  case "${2:-}" in
+    *a*) echo 600 ;;
+    *) echo 0 ;;
+  esac
+  exit 0
+fi
+echo 0
+exit 0

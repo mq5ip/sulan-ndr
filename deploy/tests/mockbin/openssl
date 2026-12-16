@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# 部署验证用 mock openssl：写出占位 PEM 文件，x509 检查恒成功（不校验证书内容）。
+set -u
+echo "[mock openssl] $*" >> "${MOCK_LOG:-/dev/null}"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  req)
+    key=""; out=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -keyout) key="${2:-}"; shift ;;
+        -out) out="${2:-}"; shift ;;
+      esac
+      shift
+    done
+    [ -n "$key" ] && printf -- '-----BEGIN %s KEY-----\nMOCK-DEPLOY-VERIFY\n-----END %s KEY-----\n' PRIVATE PRIVATE > "$key"
+    [ -n "$out" ] && printf -- '-----BEGIN CERTIFICATE-----\nMOCK-DEPLOY-VERIFY\n-----END CERTIFICATE-----\n' > "$out"
+    exit 0
+    ;;
+  x509)
+    case " $* " in
+      *" -enddate "*) echo "notAfter=Dec 31 23:59:59 2030 GMT" ;;
+    esac
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac

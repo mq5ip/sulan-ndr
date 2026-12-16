@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# 部署验证用 mock systemctl：主服务状态保存在 $MOCK_STATE_DIR/systemd.state（active / inactive），
+# 其它 unit 各用独立文件 systemd.state.<safe-unit>（T75 离线升级 path/service 单元）。
+set -u
+mkdir -p "${MOCK_STATE_DIR:?}" 2>/dev/null || true
+echo "[mock systemctl] $*" >> "${MOCK_LOG:-/dev/null}"
+action="${1:-}"; shift || true
+now=0; quiet=0; unit=""
+for a in "$@"; do
+  case "$a" in
+    --now) now=1 ;;
+    --quiet|-q) quiet=1 ;;
+    -*) ;;
+    *) [ -z "$unit" ] && unit="$a" ;;
+  esac
+done
+[ -z "$unit" ] && unit="sulan-ndr.service"
+if [ "$unit" = "sulan-ndr.service" ]; then
+  sd="${MOCK_STATE_DIR}/systemd.state"
+else
+  safe="$(printf "%s" "$unit" | tr -c "A-Za-z0-9._-" "_")"
+  sd="${MOCK_STATE_DIR}/systemd.state.${safe}"
+fi
+cur() { if [ -f "$sd" ]; then cat "$sd"; else echo inactive; fi; }
+case "$action" in
+  daemon-reload) exit 0 ;;
+  enable) if [ "$now" = 1 ]; then echo active > "$sd"; fi; exit 0 ;;
+  disable) if [ "$now" = 1 ]; then echo inactive > "$sd"; fi; exit 0 ;;
+  start|restart) echo active > "$sd"; exit 0 ;;
+  stop) echo inactive > "$sd"; exit 0 ;;
+  is-active)
+    if [ "$quiet" = 1 ]; then
+      [ "$(cur)" = "active" ]
+      exit $?
+    fi
+    cur
+    [ "$(cur)" = "active" ]
+    exit $?
+    ;;
+  status) st="$(cur)"; echo "● ${unit} - Sulan NDR (mock)"; echo "$st"; [ "$st" = active ] && exit 0; exit 3 ;;
+  *) exit 0 ;;
+esac

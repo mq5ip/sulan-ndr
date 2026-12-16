@@ -1,0 +1,40 @@
+# Sulan NDR 1.0.0 发布锁定清单（直接依赖 + 关键传递依赖）
+# 与本仓库 deploy/wheelhouse/{x86_64,aarch64} 离线 wheel 集合一致；
+# 联网环境可用 pip install -r backend/requirements.lock 复现相同版本。
+# 生成日期：2026-12-14（2026-12-15 追加 websockets 运行依赖，并补齐 cryptography TLS 解密依赖）；Python 3.11（发布镜像/离线 wheelhouse）
+fastapi==0.168.1
+starlette==1.10.0
+uvicorn==0.57.0
+websockets==15.0.1
+SQLAlchemy==2.1.10
+pydantic==2.14.4
+pydantic_core==2.50.5
+pydantic-settings==2.16.4
+python-multipart==0.0.34
+PyJWT==2.15.1
+httpx==0.29.0
+httpcore==1.0.9
+h11==0.16.0
+requests==2.34.2
+urllib3==2.8.0
+charset_normalizer==3.5.3
+anyio==4.16.0
+idna==3.22
+certifi==2026.11.20
+psutil==7.2.2
+cryptography==51.0.1
+pytest==9.2.0
+click==8.5.1
+colorama==0.4.6
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+pygments==2.21.0
+typing_extensions==4.16.0
+typing-inspection==0.4.5
+annotated-types==0.8.0
+annotated-doc==0.0.7
+python-dotenv==1.2.4
+opentelemetry-api==1.46.1
+cffi==2.1.1
+pycparser==3.12

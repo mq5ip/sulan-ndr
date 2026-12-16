@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# 部署验证用 mock python3：模拟 Python 3.11 版本与 venv/pip；其余调用透传真实 Python。
+set -u
+real="${NDR_TEST_REAL_PYTHON:?NDR_TEST_REAL_PYTHON 未设置}"
+logfile="${MOCK_LOG:-/dev/null}"
+if [ "${1:-}" = "-c" ] && printf '%s' "${2:-}" | grep -q 'version_info'; then
+  printf '3.11\n'
+  exit 0
+fi
+if [ "${1:-}" = "-m" ] && [ "${2:-}" = "venv" ]; then
+  venv="${3:?venv 路径}"
+  mkdir -p "$venv/bin"
+  cat > "$venv/bin/python" <<'EOS'
+#!/usr/bin/env bash
+real="${NDR_TEST_REAL_PYTHON:?NDR_TEST_REAL_PYTHON 未设置}"
+if [ "${1:-}" = "-m" ] && [ "${2:-}" = "pip" ]; then
+  echo "[mock venv pip] $*" >> "${MOCK_LOG:-/dev/null}"
+  # T66：在线 pip 可配置流式输出/失败模拟（离线 --no-index 路径保持 quiet + exit 0 不变）
+  online=1
+  for a in "$@"; do [ "$a" = "--no-index" ] && online=0; done
+  if [ "$online" = "1" ] && [ "${MOCK_PIP_STREAM:-0}" = "1" ]; then
+    if [ -n "${MOCK_PIP_FAIL_CODE:-}" ]; then
+      echo "Collecting fastapi>=0.115,<1.0"
+      echo "  Downloading fastapi-0.168.1-py3-none-any.whl (1.2 MB)"
+      echo "ERROR: Could not find a version that satisfies the requirement fastapi>=0.115,<1.0" >&2
+      echo "ERROR: No matching distribution found for fastapi>=0.115,<1.0" >&2
+      exit "${MOCK_PIP_FAIL_CODE}"
+    fi
+    if [ "${MOCK_PIP_NO_OUTPUT:-0}" != "1" ]; then
+      echo "Looking in indexes: https://pypi.org/simple"
+      echo "Collecting fastapi>=0.115,<1.0"
+      echo "  Downloading fastapi-0.168.1-py3-none-any.whl (1.2 MB)"
+      if [ "${MOCK_PIP_TTY_BAR:-0}" = "1" ]; then printf '\r  \342\224\201\342\224\201\342\224\201 40%% 1.0/2.5 MB\r'; fi
+      echo "Collecting uvicorn>=0.30,<1.0"
+      echo "  Using cached uvicorn-0.57.0-py3-none-any.whl (1.1 MB)"
+      echo "Collecting requests>=2.31,<3.0"
+      echo "  Downloading requests-2.34.2-py3-none-any.whl (64 kB)"
+      echo "Collecting pytest>=8.0,<10.0"
+      echo "  Downloading pytest-9.2.0-py3-none-any.whl (1.3 MB)"
+      echo "Installing collected packages: fastapi, uvicorn, requests, pytest"
+      echo "Successfully installed fastapi-0.168.1 pytest-9.2.0 requests-2.34.2 uvicorn-0.57.0"
+      if [ "${MOCK_PIP_STDERR:-0}" = "1" ]; then echo "WARNING: mock pip stderr line" >&2; fi
+    fi
+  fi
+  exit 0
+fi
+exec "$real" "$@"
+EOS
+  chmod +x "$venv/bin/python" 2>/dev/null || true
+  cp "$venv/bin/python" "$venv/bin/python3"
+  cat > "$venv/bin/uvicorn" <<'EOS'
+#!/usr/bin/env bash
+echo "[mock venv uvicorn] $*" >> "${MOCK_LOG:-/dev/null}"
+exit 0
+EOS
+  chmod +x "$venv/bin/uvicorn" 2>/dev/null || true
+  echo "[mock python3 venv] $venv" >> "$logfile"
+  exit 0
+fi
+exec "$real" "$@"

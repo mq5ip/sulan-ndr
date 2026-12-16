@@ -1,0 +1,1715 @@
+"""SOC dashboard aggregation service.
+
+All endpoints share a window resolver (window in 1h|6h|24h|7d|30d or explicit
+start/end up to 90 days), a short-TTL result cache keyed on a light DB stamp,
+and read-only aggregation over alerts / incidents / flows / assets / iocs /
+files / probes / attack chains.  Every function degrades gracefully on an
+empty database and never raises for missing rows.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import threading
+import time
+from collections import Counter, defaultdict
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import Session
+
+from app.core import (
+    SEVERITY_RANK,
+    AppError,
+    ValidationAppError,
+    ensure_utc,
+    parse_datetime,
+    to_iso,
+    utcnow,
+)
+from app.models.alert import Alert
+from app.models.asset import Asset
+from app.models.distributed import ProbeNode
+from app.models.incident import AttackChain, AttackChainEdge, AttackChainNode, Incident
+from app.models.intel import Ioc
+from app.models.traffic import Flow, RecoveredFile
+
+from app.domains.incidents.chain import KILL_CHAIN_ORDER, phase_label
+from app.domains.incidents.schemas import (
+    alert_to_dict,
+    edge_to_dict,
+    incident_summary,
+    node_to_dict,
+)
+from app.domains.system import geoip
+
+logger = logging.getLogger(__name__)
+
+WINDOW_SECONDS: dict[str, int] = {
+    "1h": 3600,
+    "6h": 21600,
+    "24h": 86400,
+    "7d": 604800,
+    "30d": 2592000,
+}
+DEFAULT_WINDOW = "realtime"
+REALTIME_WINDOW = "realtime"
+REALTIME_WINDOW_SECONDS = 60
+REALTIME_BUCKET_SECONDS = 5
+REALTIME_REFRESH_AFTER_MS = 3000
+MAX_RANGE_DAYS = 90
+WINDOW_SECONDS[REALTIME_WINDOW] = REALTIME_WINDOW_SECONDS
+WINDOW_BUCKET_SECONDS: dict[str, int] = {
+    "1h": 300,
+    "6h": 300,
+    "24h": 3600,
+    "7d": 21600,
+    "30d": 86400,
+    REALTIME_WINDOW: REALTIME_BUCKET_SECONDS,
+}
+OPEN_ALERT_STATUSES = ("new", "acknowledged", "investigating")
+ACTIVE_INCIDENT_STATUSES = ("open", "investigating", "contained")
+ALL_SEVERITIES = ("critical", "high", "medium", "low", "info")
+EDGE_LIMIT = 300
+DEFAULT_TOPOLOGY_NODES = 80
+MAX_TOPOLOGY_NODES = 200
+MAX_GEO_POINTS = 200
+MAX_GEO_ARCS = 100
+MAX_ATTACK_CHAINS = 20
+DEFAULT_ATTACK_CHAINS = 5
+MAX_BUCKETS = 3000
+RECENT_LIMIT = 10
+CRITICAL_RANK = SEVERITY_RANK.get("critical", 4)
+HIGH_RANK = SEVERITY_RANK.get("high", 3)
+
+
+# ---------------------------------------------------------------------------
+# Window resolution
+# ---------------------------------------------------------------------------
+def resolve_window(
+    window: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    *,
+    now: Any = None,
+) -> dict[str, Any]:
+    """Resolve the common dashboard time window and bucketing step."""
+    now_dt = ensure_utc(now) or utcnow()
+    start_s = (start or "").strip() or None
+    end_s = (end or "").strip() or None
+    explicit = bool(start_s or end_s)
+    window_s = (window or "").strip().lower()
+    if window_s:
+        raw_window = window_s
+    elif explicit:
+        # Backward compatibility: explicit start/end without window = custom range.
+        raw_window = "custom"
+    else:
+        raw_window = DEFAULT_WINDOW
+    if raw_window not in WINDOW_SECONDS and raw_window != "custom":
+        raise ValidationAppError(
+            f"不支持的 window: {window}",
+            {"field": "window", "allowed": sorted(WINDOW_SECONDS) + ["custom"]},
+        )
+    if raw_window == REALTIME_WINDOW and explicit:
+        raise ValidationAppError(
+            "realtime 窗口固定为最近 60 秒，不支持 start/end",
+            {"field": "window", "reason": "realtime_fixed_window"},
+        )
+    if explicit:
+        if end_s:
+            end_dt = parse_datetime(end_s, "end")
+        else:
+            end_dt = now_dt
+        if start_s:
+            start_dt = parse_datetime(start_s, "start")
+        else:
+            span = WINDOW_SECONDS.get(raw_window, 86400)
+            start_dt = end_dt - timedelta(seconds=span)
+        window_name = "custom"
+    else:
+        end_dt = now_dt
+        start_dt = now_dt - timedelta(seconds=WINDOW_SECONDS[raw_window])
+        window_name = raw_window
+    if start_dt >= end_dt:
+        raise ValidationAppError(
+            "start 必须早于 end",
+            {"field": "start", "reason": "invalid_time_range"},
+        )
+    span_seconds = (end_dt - start_dt).total_seconds()
+    if span_seconds > MAX_RANGE_DAYS * 86400:
+        raise AppError(
+            422,
+            "VALIDATION_ERROR",
+            f"时间跨度不能超过 {MAX_RANGE_DAYS} 天",
+            details={"reason": "time_range_too_large", "field": "end", "max_days": MAX_RANGE_DAYS},
+        )
+    if explicit:
+        if span_seconds <= 6 * 3600:
+            step = 300
+        elif span_seconds <= 86400:
+            step = 3600
+        elif span_seconds <= 7 * 86400:
+            step = 21600
+        else:
+            step = 86400
+    else:
+        step = WINDOW_BUCKET_SECONDS[window_name]
+    realtime = window_name == REALTIME_WINDOW
+    return {
+        "window": window_name,
+        "start": start_dt,
+        "end": end_dt,
+        "start_iso": to_iso(start_dt),
+        "end_iso": to_iso(end_dt),
+        "step": step,
+        "realtime": realtime,
+        "refresh_after_ms": REALTIME_REFRESH_AFTER_MS if realtime else None,
+    }
+
+
+def _buckets(win: dict[str, Any]) -> list[Any]:
+    start_dt, end_dt, step = win["start"], win["end"], int(win["step"])
+    total = int((end_dt - start_dt).total_seconds())
+    count = max(1, min(MAX_BUCKETS, (total + step - 1) // step))
+    return [start_dt + timedelta(seconds=step * i) for i in range(count)]
+
+
+def _bucket_index(ts: Any, win: dict[str, Any], count: int) -> int | None:
+    if ts is None:
+        return None
+    try:
+        t = ensure_utc(ts)
+    except Exception:
+        return None
+    if t is None or t < win["start"] or t >= win["end"]:
+        return None
+    step = int(win["step"])
+    idx = int((t - win["start"]).total_seconds() // step)
+    return idx if 0 <= idx < count else None
+
+
+def _window_meta(win: dict[str, Any]) -> dict[str, Any]:
+    realtime = bool(win.get("realtime"))
+    meta = {
+        "window": win["window"],
+        "start": win["start_iso"],
+        "end": win["end_iso"],
+        "generated_at": to_iso(utcnow()),
+        "realtime": realtime,
+        "refresh_after_ms": REALTIME_REFRESH_AFTER_MS if realtime else None,
+    }
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Result cache
+# ---------------------------------------------------------------------------
+_CACHE: dict[str, tuple[float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX = 256
+
+
+def cache_ttl() -> float:
+    raw = os.environ.get("NDR_DASHBOARD_CACHE_TTL")
+    if raw is None:
+        return 10.0
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        return 10.0
+
+
+def clear_cache(prefix: str | None = None) -> None:
+    with _CACHE_LOCK:
+        if prefix is None:
+            _CACHE.clear()
+        else:
+            for key in [k for k in _CACHE if k.startswith(prefix)]:
+                _CACHE.pop(key, None)
+
+
+def _db_stamp(db: Session) -> str:
+    parts: list[Any] = []
+    pairs = (
+        (Alert, Alert.updated_at),
+        (Incident, Incident.updated_at),
+        (Flow, Flow.start_time),
+        (Asset, Asset.updated_at),
+        (Ioc, Ioc.updated_at),
+        (RecoveredFile, RecoveredFile.first_seen),
+        (ProbeNode, ProbeNode.updated_at),
+        (AttackChain, AttackChain.updated_at),
+    )
+    for model, col in pairs:
+        try:
+            row = db.execute(select(func.count(), func.max(col))).first()
+            parts.append([int(row[0] or 0) if row else 0, str(row[1]) if row and row[1] is not None else ""])
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            parts.append(["err", ""])
+    return hashlib.md5(json.dumps(parts, default=str).encode("utf-8")).hexdigest()
+
+
+def _cached(
+    db: Session, endpoint: str, params: dict[str, Any], builder: Any, *, realtime: bool = False
+) -> Any:
+    if realtime:
+        # Realtime snapshots must always be fresh: bypass the TTL cache entirely.
+        return builder()
+    ttl = cache_ttl()
+    if ttl <= 0:
+        return builder()
+    try:
+        stamp = _db_stamp(db)
+    except Exception:
+        return builder()
+    key = endpoint + ":" + json.dumps(params, sort_keys=True, default=str) + ":" + stamp
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None and hit[0] > now:
+            return copy.deepcopy(hit[1])
+    value = builder()
+    with _CACHE_LOCK:
+        if len(_CACHE) >= _CACHE_MAX:
+            expired = [k for k, v in _CACHE.items() if v[0] <= now]
+            for k in expired:
+                _CACHE.pop(k, None)
+            if len(_CACHE) >= _CACHE_MAX:
+                oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[: len(_CACHE) - _CACHE_MAX + 1]
+                for k, _ in oldest:
+                    _CACHE.pop(k, None)
+        _CACHE[key] = (now + ttl, copy.deepcopy(value))
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def _f(value: Any, digits: int = 2) -> float:
+    try:
+        return round(float(value or 0.0), digits)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _max_severity(values: Any) -> str | None:
+    best: str | None = None
+    best_rank = -1
+    for v in values:
+        if not v:
+            continue
+        rank = SEVERITY_RANK.get(str(v).lower(), -1)
+        if rank > best_rank:
+            best_rank = rank
+            best = str(v).lower()
+    return best
+
+
+_INTERNAL_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+    )
+)
+
+
+def _is_internal_ip(ip: str | None, asset_is_internal: bool | None = None) -> bool:
+    if asset_is_internal is not None:
+        return bool(asset_is_internal)
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if addr.is_multicast or addr.is_unspecified:
+        return True
+    return any(addr.version == net.version and addr in net for net in _INTERNAL_NETWORKS)
+
+
+def _recent_alerts(
+    db: Session, limit: int = RECENT_LIMIT, win: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    stmt = select(Alert)
+    if win is not None:
+        stmt = stmt.where(Alert.first_seen >= win["start"], Alert.first_seen < win["end"])
+    rows = db.scalars(stmt.order_by(Alert.last_seen.desc(), Alert.id.desc()).limit(limit)).all()
+    return [alert_to_dict(r, include_evidence=False) for r in rows]
+
+
+def _recent_incidents(
+    db: Session, limit: int = RECENT_LIMIT, win: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    stmt = select(Incident)
+    if win is not None:
+        stmt = stmt.where(Incident.first_seen >= win["start"], Incident.first_seen < win["end"])
+    rows = db.scalars(stmt.order_by(Incident.last_seen.desc(), Incident.id.desc()).limit(limit)).all()
+    return [incident_summary(r) for r in rows]
+
+
+def _probe_counts(db: Session) -> tuple[int, int]:
+    rows = db.execute(
+        select(ProbeNode.enabled, ProbeNode.status).where(ProbeNode.enabled.is_(True))
+    ).all()
+    total = len(rows)
+    online = sum(1 for r in rows if r.status == "online")
+    return online, total
+
+
+def _health(db: Session) -> dict[str, Any]:
+    components: dict[str, Any] = {}
+    db_ok = True
+    try:
+        db.execute(select(1))
+    except Exception:
+        db_ok = False
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    components["database"] = "ok" if db_ok else "error"
+    components["capture"] = "ok"
+    try:
+        from app.core import scheduler
+
+        components["scheduler"] = "running" if scheduler.is_running() else "stopped"
+    except Exception:
+        components["scheduler"] = "unknown"
+    try:
+        from app.core import ws_manager
+
+        components["websocket"] = "ok"
+        components["ws_connections"] = int(ws_manager.connection_count)
+    except Exception:
+        components["websocket"] = "unknown"
+    online, total = _probe_counts(db)
+    components["probes"] = {"online": online, "total": total}
+    status = "ok" if (db_ok and components["scheduler"] in ("running", "unknown")) else "degraded"
+    return {"status": status, "components": components}
+
+
+def _alert_rows(db: Session, win: dict[str, Any]) -> list[Any]:
+    return db.execute(
+        select(
+            Alert.id,
+            Alert.severity,
+            Alert.status,
+            Alert.source,
+            Alert.engine,
+            Alert.alert_type,
+            Alert.src_ip,
+            Alert.dst_ip,
+            Alert.kill_chain_phase,
+            Alert.mitre_tactic,
+            Alert.mitre_technique,
+            Alert.first_seen,
+            Alert.resolved_at,
+            Alert.false_positive,
+        ).where(Alert.first_seen >= win["start"], Alert.first_seen < win["end"])
+    ).all()
+
+
+def _severity_distribution(alert_rows: list[Any]) -> list[dict[str, Any]]:
+    counts = Counter((r.severity or "info") for r in alert_rows)
+    return [{"severity": s, "count": int(counts.get(s, 0))} for s in ALL_SEVERITIES]
+
+
+# ---------------------------------------------------------------------------
+# Overview
+# ---------------------------------------------------------------------------
+def overview(db: Session, *, window: str | None = None, start: str | None = None, end: str | None = None) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
+
+    def build() -> dict[str, Any]:
+        start_dt, end_dt = win["start"], win["end"]
+        alert_rows = _alert_rows(db, win)
+        alerts_total = len(alert_rows)
+        alerts_open = sum(1 for r in alert_rows if r.status in OPEN_ALERT_STATUSES)
+        alerts_critical = sum(1 for r in alert_rows if r.severity == "critical")
+        alerts_high = sum(1 for r in alert_rows if r.severity == "high")
+
+        conv = db.execute(
+            select(
+                func.count(Flow.id),
+                func.coalesce(func.sum(Flow.bytes_total), 0),
+                func.coalesce(func.sum(Flow.packets_total), 0),
+            ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+        ).one()
+        flows_total = int(conv[0] or 0)
+        bytes_total = int(conv[1] or 0)
+        packets_total = int(conv[2] or 0)
+
+        asset_rows = db.execute(
+            select(Asset.risk_level, Asset.status).where(Asset.status != "merged")
+        ).all()
+        assets_total = len(asset_rows)
+        assets_at_risk = sum(1 for r in asset_rows if r.risk_level in ("high", "critical"))
+
+        online, total = _probe_counts(db)
+        ioc_active_rows = db.execute(
+            select(func.count(), func.coalesce(func.sum(Ioc.hit_count), 0)).where(Ioc.is_active.is_(True))
+        ).one()
+        iocs_active = int(ioc_active_rows[0] or 0)
+        iocs_hits = int(ioc_active_rows[1] or 0)
+
+        files_malicious = int(
+            db.scalar(
+                select(func.count())
+                .select_from(RecoveredFile)
+                .where(
+                    RecoveredFile.first_seen >= start_dt,
+                    RecoveredFile.first_seen < end_dt,
+                    RecoveredFile.av_verdict.in_(("malicious", "infected")),
+                )
+            )
+            or 0
+        )
+
+        buckets = _buckets(win)
+        n = len(buckets)
+        alerts_per = [0] * n
+        incidents_per = [0] * n
+        for r in alert_rows:
+            idx = _bucket_index(r.first_seen, win, n)
+            if idx is not None:
+                alerts_per[idx] += 1
+        inc_rows = db.execute(
+            select(Incident.first_seen, Incident.status).where(
+                Incident.last_seen >= start_dt, Incident.last_seen < end_dt
+            )
+        ).all()
+        for r in inc_rows:
+            idx = _bucket_index(r.first_seen, win, n)
+            if idx is not None:
+                incidents_per[idx] += 1
+        trends = [
+            {"bucket": to_iso(buckets[i]), "alerts": alerts_per[i], "incidents": incidents_per[i]}
+            for i in range(n)
+        ]
+
+        src_counts = Counter((r.source or "unknown") for r in alert_rows)
+        top_sources = [
+            {"source": s, "count": c} for s, c in src_counts.most_common(10)
+        ]
+        type_counts = Counter(
+            (r.alert_type or "unknown", r.engine or "unknown") for r in alert_rows
+        )
+        top_alert_types = [
+            {"alert_type": t, "count": c, "engine": e}
+            for (t, e), c in type_counts.most_common(10)
+        ]
+
+        risky_assets = db.execute(
+            select(Asset.id, Asset.ip, Asset.hostname, Asset.risk_score, Asset.risk_level, Asset.alert_count)
+            .where(Asset.status != "merged")
+            .order_by(Asset.risk_score.desc(), Asset.id.asc())
+            .limit(10)
+        ).all()
+        top_risky_assets = [
+            {
+                "id": r.id,
+                "ip": r.ip,
+                "hostname": r.hostname,
+                "risk_score": _f(r.risk_score, 1),
+                "risk_level": r.risk_level,
+                "alert_count": int(r.alert_count or 0),
+            }
+            for r in risky_assets
+        ]
+
+        incidents_active = sum(1 for r in inc_rows if r.status in ACTIVE_INCIDENT_STATUSES)
+        incidents_new = sum(1 for r in inc_rows if r.status == "open")
+        result = {
+            "kpi": {
+                "alerts_total": alerts_total,
+                "alerts_open": alerts_open,
+                "alerts_critical": alerts_critical,
+                "alerts_high": alerts_high,
+                "incidents_active": incidents_active,
+                "incidents_new": incidents_new,
+                "flows_total": flows_total,
+                "bytes_total": bytes_total,
+                "packets_total": packets_total,
+                "assets_total": assets_total,
+                "assets_at_risk": assets_at_risk,
+                "probes_online": online,
+                "probes_total": total,
+                "iocs_active": iocs_active,
+                "iocs_hits": iocs_hits,
+                "files_malicious": files_malicious,
+            },
+            "trends": trends,
+            "severity_distribution": _severity_distribution(alert_rows),
+            "top_sources": top_sources,
+            "top_alert_types": top_alert_types,
+            "recent_alerts": _recent_alerts(db, win=win),
+            "recent_incidents": _recent_incidents(db, win=win),
+            "top_risky_assets": top_risky_assets,
+            "health": _health(db),
+            "degraded": False,
+        }
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "overview", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Traffic
+# ---------------------------------------------------------------------------
+def traffic(db: Session, *, window: str | None = None, start: str | None = None, end: str | None = None) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
+
+    def build() -> dict[str, Any]:
+        start_dt, end_dt = win["start"], win["end"]
+        rows = db.execute(
+            select(
+                Flow.id,
+                Flow.src_ip,
+                Flow.dst_ip,
+                Flow.dst_port,
+                Flow.protocol,
+                Flow.app_protocol,
+                Flow.direction,
+                Flow.bytes_total,
+                Flow.packets_total,
+                Flow.start_time,
+                Flow.src_asset_id,
+                Flow.dst_asset_id,
+            ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+        ).all()
+        flows_n = len(rows)
+        total_bytes = 0
+        total_packets = 0
+        proto_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        app_acc: Counter = Counter()
+        dir_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        conv_acc: dict[tuple, list[int]] = defaultdict(lambda: [0, 0, 0])
+        port_acc: Counter = Counter()
+        asset_acc: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])
+
+        buckets = _buckets(win)
+        n = len(buckets)
+        bucket_bytes = [0] * n
+        bucket_packets = [0] * n
+        bucket_flows = [0] * n
+        for r in rows:
+            b = int(r.bytes_total or 0)
+            p = int(r.packets_total or 0)
+            total_bytes += b
+            total_packets += p
+            proto = r.protocol or "unknown"
+            proto_acc[proto][0] += b
+            proto_acc[proto][1] += 1
+            app_acc[r.app_protocol or "unknown"] += 1
+            direction = r.direction or "unknown"
+            dir_acc[direction][0] += 1
+            dir_acc[direction][1] += b
+            conv_key = (r.src_ip, r.dst_ip, r.dst_port, r.app_protocol or "unknown")
+            conv_acc[conv_key][0] += b
+            conv_acc[conv_key][1] += p
+            conv_acc[conv_key][2] += 1
+            if r.dst_port is not None:
+                port_acc[int(r.dst_port)] += 1
+            seen_assets = {a for a in (r.src_asset_id, r.dst_asset_id) if a is not None}
+            if r.src_asset_id is not None:
+                asset_acc[r.src_asset_id][0] += b
+            if r.dst_asset_id is not None:
+                asset_acc[r.dst_asset_id][1] += b
+            for aid in seen_assets:
+                asset_acc[aid][2] += 1
+            idx = _bucket_index(r.start_time, win, n)
+            if idx is not None:
+                bucket_bytes[idx] += b
+                bucket_packets[idx] += p
+                bucket_flows[idx] += 1
+
+        timeline = [
+            {"bucket": to_iso(buckets[i]), "bytes": bucket_bytes[i], "packets": bucket_packets[i], "flows": bucket_flows[i]}
+            for i in range(n)
+        ]
+        protocol_distribution = [
+            {"protocol": k, "bytes": v[0], "flows": v[1]}
+            for k, v in sorted(proto_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        ]
+        app_protocol_distribution = [
+            {"app_protocol": k, "flows": v} for k, v in app_acc.most_common(10)
+        ]
+        direction_distribution = [
+            {"direction": k, "flows": v[0], "bytes": v[1]}
+            for k, v in sorted(dir_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))
+        ]
+        top_conversations = [
+            {
+                "src_ip": k[0],
+                "dst_ip": k[1],
+                "dst_port": k[2],
+                "app_protocol": k[3],
+                "bytes": v[0],
+                "packets": v[1],
+                "flows": v[2],
+            }
+            for k, v in sorted(conv_acc.items(), key=lambda kv: (-kv[1][0], str(kv[0])))[:10]
+        ]
+        top_ports = [
+            {"port": port, "flows": c} for port, c in port_acc.most_common(10)
+        ]
+        top_assets: list[dict[str, Any]] = []
+        if asset_acc:
+            asset_rows = {
+                a.id: a
+                for a in db.scalars(select(Asset).where(Asset.id.in_(list(asset_acc.keys())))).all()
+            }
+            ordered = sorted(
+                asset_acc.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0])
+            )[:10]
+            for aid, v in ordered:
+                asset = asset_rows.get(aid)
+                top_assets.append(
+                    {
+                        "asset_id": aid,
+                        "ip": asset.ip if asset is not None else None,
+                        "hostname": asset.hostname if asset is not None else None,
+                        "bytes_out": v[0],
+                        "bytes_in": v[1],
+                        "flows": v[2],
+                    }
+                )
+        result = {
+            "kpi": {
+                "flows": flows_n,
+                "bytes": total_bytes,
+                "packets": total_packets,
+                "avg_bytes_per_flow": _f(total_bytes / flows_n, 1) if flows_n else 0.0,
+            },
+            "timeline": timeline,
+            "protocol_distribution": protocol_distribution,
+            "app_protocol_distribution": app_protocol_distribution,
+            "direction_distribution": direction_distribution,
+            "top_conversations": top_conversations,
+            "top_assets": top_assets,
+            "top_ports": top_ports,
+            "degraded": False,
+        }
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "traffic", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Threats
+# ---------------------------------------------------------------------------
+def threats(db: Session, *, window: str | None = None, start: str | None = None, end: str | None = None) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
+
+    def build() -> dict[str, Any]:
+        start_dt, end_dt = win["start"], win["end"]
+        now_dt = utcnow()
+        alert_rows = _alert_rows(db, win)
+        alerts_total = len(alert_rows)
+        alerts_open = sum(1 for r in alert_rows if r.status in OPEN_ALERT_STATUSES)
+        alerts_critical = sum(1 for r in alert_rows if r.severity == "critical")
+        alerts_high = sum(1 for r in alert_rows if r.severity == "high")
+        fp_count = sum(
+            1
+            for r in alert_rows
+            if r.false_positive or r.status == "false_positive"
+        )
+        resolved_durations = [
+            (ensure_utc(r.resolved_at) - ensure_utc(r.first_seen)).total_seconds()
+            for r in alert_rows
+            if r.resolved_at is not None and r.first_seen is not None and r.status == "resolved"
+        ]
+        mttr = _f(sum(resolved_durations) / len(resolved_durations), 1) if resolved_durations else None
+
+        new_24h = int(
+            db.scalar(
+                select(func.count())
+                .select_from(Alert)
+                .where(Alert.first_seen >= now_dt - timedelta(hours=24), Alert.first_seen <= now_dt)
+            )
+            or 0
+        )
+        inc_rows = db.execute(
+            select(Incident.last_seen, Incident.status).where(
+                Incident.last_seen >= start_dt, Incident.last_seen < end_dt
+            )
+        ).all()
+        active_incidents = sum(1 for r in inc_rows if r.status in ACTIVE_INCIDENT_STATUSES)
+        ioc_hits = int(
+            db.scalar(
+                select(func.coalesce(func.sum(Ioc.hit_count), 0)).where(Ioc.is_active.is_(True))
+            )
+            or 0
+        )
+
+        buckets = _buckets(win)
+        n = len(buckets)
+        tl_count = [0] * n
+        tl_crit = [0] * n
+        tl_high = [0] * n
+        for r in alert_rows:
+            idx = _bucket_index(r.first_seen, win, n)
+            if idx is None:
+                continue
+            tl_count[idx] += 1
+            if r.severity == "critical":
+                tl_crit[idx] += 1
+            elif r.severity == "high":
+                tl_high[idx] += 1
+        timeline = [
+            {"bucket": to_iso(buckets[i]), "count": tl_count[i], "critical": tl_crit[i], "high": tl_high[i]}
+            for i in range(n)
+        ]
+
+        # distributions
+        source_counts = Counter((r.source or "unknown") for r in alert_rows)
+        source_distribution = [{"source": s, "count": c} for s, c in source_counts.most_common()]
+        engine_counts = Counter((r.engine or "unknown") for r in alert_rows)
+        engine_distribution = [{"engine": s, "count": c} for s, c in engine_counts.most_common()]
+
+        type_acc: dict[str, list[Any]] = {}
+        for r in alert_rows:
+            key = r.alert_type or "unknown"
+            entry = type_acc.setdefault(key, [0, None])
+            entry[0] += 1
+            entry[1] = _max_severity([entry[1], r.severity])
+        attack_type_top = [
+            {"attack_type": k, "count": v[0], "severity": v[1]}
+            for k, v in sorted(type_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        ]
+
+        mitre_acc: Counter = Counter()
+        for r in alert_rows:
+            if r.mitre_tactic:
+                mitre_acc[(r.mitre_tactic, r.mitre_technique or None)] += 1
+        mitre_distribution = [
+            {"tactic": k[0], "technique": k[1], "count": c} for k, c in mitre_acc.most_common(20)
+        ]
+
+        phase_acc = Counter(r.kill_chain_phase for r in alert_rows if r.kill_chain_phase)
+        kill_chain_distribution = [
+            {"phase": p, "count": c} for p, c in phase_acc.most_common()
+        ]
+
+        src_acc: dict[str, list[Any]] = {}
+        dst_acc: dict[str, list[Any]] = {}
+        for r in alert_rows:
+            if r.src_ip:
+                entry = src_acc.setdefault(r.src_ip, [0, None])
+                entry[0] += 1
+                entry[1] = _max_severity([entry[1], r.severity])
+            if r.dst_ip:
+                entry = dst_acc.setdefault(r.dst_ip, [0, None])
+                entry[0] += 1
+                entry[1] = _max_severity([entry[1], r.severity])
+        top_attackers = [
+            {"ip": ip, "count": v[0], "max_severity": v[1]}
+            for ip, v in sorted(src_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        ]
+        target_items = sorted(dst_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        asset_map: dict[str, Asset] = {}
+        if target_items:
+            for a in db.scalars(select(Asset).where(Asset.ip.in_([ip for ip, _ in target_items]))).all():
+                asset_map[a.ip] = a
+        top_targets = []
+        for ip, v in target_items:
+            a = asset_map.get(ip)
+            top_targets.append(
+                {
+                    "ip": ip,
+                    "asset_id": a.id if a is not None else None,
+                    "count": v[0],
+                    "hostname": a.hostname if a is not None else None,
+                    "max_severity": v[1],
+                }
+            )
+
+        result = {
+            "kpi": {
+                "alerts_total": alerts_total,
+                "alerts_open": alerts_open,
+                "alerts_critical": alerts_critical,
+                "alerts_high": alerts_high,
+                "new_24h": new_24h,
+                "false_positive_rate": _f(fp_count / alerts_total, 4) if alerts_total else 0.0,
+                "mttr_seconds": mttr,
+                "active_incidents": active_incidents,
+                "ioc_hits": ioc_hits,
+            },
+            "timeline": timeline,
+            "severity_distribution": _severity_distribution(alert_rows),
+            "source_distribution": source_distribution,
+            "engine_distribution": engine_distribution,
+            "attack_type_top": attack_type_top,
+            "mitre_distribution": mitre_distribution,
+            "kill_chain_distribution": kill_chain_distribution,
+            "top_attackers": top_attackers,
+            "top_targets": top_targets,
+            "recent_alerts": _recent_alerts(db, win=win),
+            "recent_incidents": _recent_incidents(db, win=win),
+            "degraded": False,
+        }
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "threats", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Topology
+# ---------------------------------------------------------------------------
+def topology(
+    db: Session,
+    *,
+    window: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = DEFAULT_TOPOLOGY_NODES,
+    include_probes: bool = True,
+) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    try:
+        limit_i = int(limit)
+    except (TypeError, ValueError):
+        limit_i = DEFAULT_TOPOLOGY_NODES
+    limit_i = max(1, min(MAX_TOPOLOGY_NODES, limit_i))
+    params = {
+        "window": win["window"],
+        "start": win["start_iso"],
+        "end": win["end_iso"],
+        "limit": limit_i,
+        "include_probes": bool(include_probes),
+    }
+
+    def build() -> dict[str, Any]:
+        start_dt, end_dt = win["start"], win["end"]
+        rows = db.execute(
+            select(
+                Flow.src_ip,
+                Flow.dst_ip,
+                Flow.protocol,
+                Flow.app_protocol,
+                Flow.direction,
+                Flow.bytes_total,
+                Flow.packets_total,
+                Flow.alert_count,
+            ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+        ).all()
+        ip_bytes: dict[str, int] = defaultdict(int)
+        ip_flows: dict[str, int] = defaultdict(int)
+        pairs: dict[tuple[str, str], dict[str, Any]] = {}
+        for r in rows:
+            if not r.src_ip or not r.dst_ip:
+                continue
+            b = int(r.bytes_total or 0)
+            p = int(r.packets_total or 0)
+            ip_bytes[r.src_ip] += b
+            ip_bytes[r.dst_ip] += b
+            ip_flows[r.src_ip] += 1
+            ip_flows[r.dst_ip] += 1
+            acc = pairs.get((r.src_ip, r.dst_ip))
+            if acc is None:
+                acc = {
+                    "bytes": 0,
+                    "packets": 0,
+                    "flows": 0,
+                    "alert_count": 0,
+                    "app": Counter(),
+                    "proto": Counter(),
+                    "dir": Counter(),
+                }
+                pairs[(r.src_ip, r.dst_ip)] = acc
+            acc["bytes"] += b
+            acc["packets"] += p
+            acc["flows"] += 1
+            acc["alert_count"] += int(r.alert_count or 0)
+            if r.app_protocol:
+                acc["app"][r.app_protocol] += 1
+            if r.protocol:
+                acc["proto"][r.protocol] += 1
+            if r.direction:
+                acc["dir"][r.direction] += 1
+
+        asset_rows = db.scalars(select(Asset).where(Asset.status != "merged")).all()
+        asset_by_ip: dict[str, Asset] = {}
+        for a in asset_rows:
+            if a.ip:
+                asset_by_ip[a.ip] = a
+
+        alert_rows = db.execute(
+            select(Alert.src_ip, Alert.dst_ip, Alert.severity).where(
+                Alert.first_seen >= start_dt, Alert.first_seen < end_dt
+            )
+        ).all()
+        ip_alert_count: dict[str, int] = defaultdict(int)
+        ip_max_sev: dict[str, str | None] = {}
+        pair_sev: dict[tuple[str, str], str | None] = {}
+        for r in alert_rows:
+            for ip in (r.src_ip, r.dst_ip):
+                if ip:
+                    ip_alert_count[ip] += 1
+                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), r.severity])
+            if r.src_ip and r.dst_ip:
+                key = (r.src_ip, r.dst_ip)
+                pair_sev[key] = _max_severity([pair_sev.get(key), r.severity])
+
+        def node_id_for(ip: str) -> str:
+            asset = asset_by_ip.get(ip)
+            return f"asset:{asset.id}" if asset is not None else f"ip:{ip}"
+
+        candidates: list[dict[str, Any]] = []
+        for ip, b in ip_bytes.items():
+            asset = asset_by_ip.get(ip)
+            if asset is not None:
+                node = {
+                    "id": f"asset:{asset.id}",
+                    "kind": "asset",
+                    "label": asset.hostname or asset.ip or ip,
+                    "ip": asset.ip or ip,
+                    "hostname": asset.hostname,
+                    "device_type": asset.device_type,
+                    "risk_score": _f(asset.risk_score, 1),
+                    "risk_level": asset.risk_level,
+                    "alert_count": int(ip_alert_count.get(ip, asset.alert_count or 0)),
+                    "status": asset.status,
+                    "importance": asset.importance,
+                    "is_internal": bool(asset.is_internal),
+                    "href": f"/assets/{asset.id}",
+                }
+            else:
+                node = {
+                    "id": f"ip:{ip}",
+                    "kind": "ip",
+                    "label": ip,
+                    "ip": ip,
+                    "hostname": None,
+                    "alert_count": int(ip_alert_count.get(ip, 0)),
+                    "risk_level": None,
+                    "is_internal": _is_internal_ip(ip),
+                    "status": "external" if not _is_internal_ip(ip) else "internal",
+                }
+            candidates.append((b, ip_flows.get(ip, 0), node))
+        # Deduplicate asset nodes (an asset appears under one ip) and sort by traffic.
+        seen_ids: set[str] = set()
+        ordered_nodes: list[tuple[int, int, dict[str, Any]]] = []
+        for b, fcount, node in sorted(candidates, key=lambda x: (-x[0], -x[1], x[2]["id"])):
+            if node["id"] in seen_ids:
+                continue
+            seen_ids.add(node["id"])
+            ordered_nodes.append((b, fcount, node))
+        probe_nodes: list[dict[str, Any]] = []
+        if include_probes:
+            try:
+                for p in db.scalars(select(ProbeNode).order_by(ProbeNode.name.asc())).all():
+                    probe_nodes.append(
+                        {
+                            "id": f"probe:{p.node_id}",
+                            "kind": "probe",
+                            "label": p.name or p.node_id,
+                            "ip": p.ip_address,
+                            "hostname": p.hostname,
+                            "status": p.status,
+                            "alert_count": 0,
+                        }
+                    )
+            except Exception:
+                logger.exception("topology: failed to load probes")
+        all_nodes = [n for _, _, n in ordered_nodes] + probe_nodes
+        truncated = len(all_nodes) > limit_i
+        nodes = all_nodes[:limit_i]
+        kept = {n["id"] for n in nodes}
+
+        edge_acc: dict[tuple[str, str], dict[str, Any]] = {}
+        for (src_ip, dst_ip), acc in pairs.items():
+            src_id = node_id_for(src_ip)
+            dst_id = node_id_for(dst_ip)
+            if src_id == dst_id or src_id not in kept or dst_id not in kept:
+                continue
+            key = (src_id, dst_id)
+            e = edge_acc.get(key)
+            if e is None:
+                e = {
+                    "source": src_id,
+                    "target": dst_id,
+                    "bytes": 0,
+                    "packets": 0,
+                    "flows": 0,
+                    "alert_count": 0,
+                    "app": Counter(),
+                    "proto": Counter(),
+                    "dir": Counter(),
+                    "sev": None,
+                }
+                edge_acc[key] = e
+            e["bytes"] += acc["bytes"]
+            e["packets"] += acc["packets"]
+            e["flows"] += acc["flows"]
+            e["alert_count"] += acc["alert_count"]
+            e["app"].update(acc["app"])
+            e["proto"].update(acc["proto"])
+            e["dir"].update(acc["dir"])
+            e["sev"] = _max_severity([e["sev"], pair_sev.get((src_ip, dst_ip))])
+
+        edges_all: list[dict[str, Any]] = []
+        for e in sorted(edge_acc.values(), key=lambda x: (-x["bytes"], x["source"], x["target"])):
+            edges_all.append(
+                {
+                    "source": e["source"],
+                    "target": e["target"],
+                    "bytes": e["bytes"],
+                    "packets": e["packets"],
+                    "flows": e["flows"],
+                    "protocol": e["proto"].most_common(1)[0][0] if e["proto"] else None,
+                    "app_protocol": e["app"].most_common(1)[0][0] if e["app"] else None,
+                    "alert_count": e["alert_count"],
+                    "direction": e["dir"].most_common(1)[0][0] if e["dir"] else None,
+                    "severity": e["sev"],
+                }
+            )
+        if len(edges_all) > EDGE_LIMIT:
+            edges_all = edges_all[:EDGE_LIMIT]
+            truncated = True
+
+        result = {
+            "nodes": nodes,
+            "edges": edges_all,
+            "meta": {
+                "max_nodes": limit_i,
+                "truncated": bool(truncated),
+                "scope": "assets+ip+probes" if include_probes else "assets+ip",
+                "include_probes": bool(include_probes),
+                "node_count": len(nodes),
+                "edge_count": len(edges_all),
+            },
+        }
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "topology", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Geo
+# ---------------------------------------------------------------------------
+def geo(
+    db: Session,
+    *,
+    window: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
+
+    def build() -> dict[str, Any]:
+        start_dt, end_dt = win["start"], win["end"]
+        rows = db.execute(
+            select(Flow.src_ip, Flow.dst_ip, Flow.bytes_total).where(
+                Flow.start_time >= start_dt, Flow.start_time < end_dt
+            )
+        ).all()
+        ip_bytes: dict[str, int] = defaultdict(int)
+        ip_flows: dict[str, int] = defaultdict(int)
+        pair_bytes: dict[tuple[str, str], int] = defaultdict(int)
+        pair_flows: dict[tuple[str, str], int] = defaultdict(int)
+        for r in rows:
+            b = int(r.bytes_total or 0)
+            if r.src_ip:
+                ip_bytes[r.src_ip] += b
+                ip_flows[r.src_ip] += 1
+            if r.dst_ip:
+                ip_bytes[r.dst_ip] += b
+                ip_flows[r.dst_ip] += 1
+            if r.src_ip and r.dst_ip:
+                pair_bytes[(r.src_ip, r.dst_ip)] += b
+                pair_flows[(r.src_ip, r.dst_ip)] += 1
+
+        alert_rows = db.execute(
+            select(Alert.src_ip, Alert.dst_ip, Alert.severity, Alert.alert_type).where(
+                Alert.first_seen >= start_dt, Alert.first_seen < end_dt
+            )
+        ).all()
+        ip_alert_count: dict[str, int] = defaultdict(int)
+        ip_max_sev: dict[str, str | None] = {}
+        ip_types: dict[str, Counter] = defaultdict(Counter)
+        pair_sev: dict[tuple[str, str], str | None] = {}
+        for r in alert_rows:
+            for ip in (r.src_ip, r.dst_ip):
+                if ip:
+                    ip_alert_count[ip] += 1
+                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), r.severity])
+                    if r.alert_type:
+                        ip_types[ip][r.alert_type] += 1
+            if r.src_ip and r.dst_ip:
+                key = (r.src_ip, r.dst_ip)
+                pair_sev[key] = _max_severity([pair_sev.get(key), r.severity])
+
+        asset_internal: dict[str, bool] = {}
+        for a in db.scalars(select(Asset).where(Asset.status != "merged")).all():
+            if a.ip:
+                asset_internal[a.ip] = bool(a.is_internal)
+
+        info: dict[str, dict[str, Any]] = {}
+        any_non_demo = False
+        any_demo = False
+        unmatched_public = 0
+        for ip in ip_bytes.keys():
+            internal = _is_internal_ip(ip, asset_internal.get(ip))
+            if internal:
+                info[ip] = {
+                    "internal": True,
+                    "country_code": "LAN",
+                    "country_name": "内部网络",
+                    "city": None,
+                    "latitude": None,
+                    "longitude": None,
+                    "asn": None,
+                    "as_org": None,
+                }
+                continue
+            try:
+                g = geoip.lookup_ip(db, ip)
+            except Exception:
+                logger.exception("geo: lookup failed for %s", ip)
+                g = {"matched": False}
+            if g.get("matched"):
+                info[ip] = {
+                    "internal": False,
+                    "country_code": g.get("country_code") or "XX",
+                    "country_name": g.get("country_name") or "未知",
+                    "city": g.get("city"),
+                    "latitude": g.get("latitude"),
+                    "longitude": g.get("longitude"),
+                    "asn": g.get("asn"),
+                    "as_org": g.get("as_org"),
+                }
+                if g.get("is_demo"):
+                    any_demo = True
+                else:
+                    any_non_demo = True
+            else:
+                unmatched_public += 1
+                info[ip] = {
+                    "internal": False,
+                    "country_code": "XX",
+                    "country_name": "未知",
+                    "city": None,
+                    "latitude": None,
+                    "longitude": None,
+                    "asn": None,
+                    "as_org": None,
+                }
+
+        points_all: list[dict[str, Any]] = []
+        for ip, b in ip_bytes.items():
+            i = info[ip]
+            max_sev = ip_max_sev.get(ip)
+            rank = SEVERITY_RANK.get(max_sev or "", -1)
+            if rank >= HIGH_RANK:
+                threat_level = "malicious"
+            elif rank >= 0:
+                threat_level = "suspicious"
+            else:
+                threat_level = "normal"
+            top_types = [t for t, _ in ip_types.get(ip, Counter()).most_common(3)]
+            points_all.append(
+                {
+                    "ip": ip,
+                    "country_code": i["country_code"],
+                    "country_name": i["country_name"],
+                    "city": i["city"],
+                    "latitude": i["latitude"],
+                    "longitude": i["longitude"],
+                    "is_internal": bool(i["internal"]),
+                    "flows": ip_flows.get(ip, 0),
+                    "bytes": b,
+                    "alerts": int(ip_alert_count.get(ip, 0)),
+                    "threat_level": threat_level,
+                    "asn": i["asn"],
+                    "as_org": i["as_org"],
+                    "top_attack_types": top_types,
+                }
+            )
+        points_all.sort(key=lambda p: (-p["bytes"], p["ip"]))
+        points = points_all[:MAX_GEO_POINTS]
+
+        arcs_all: list[dict[str, Any]] = []
+        for (src_ip, dst_ip), b in pair_bytes.items():
+            si = info.get(src_ip)
+            di = info.get(dst_ip)
+            if si is None or di is None:
+                continue
+            if si["internal"] or di["internal"]:
+                continue
+            if si["latitude"] is None or si["longitude"] is None or di["latitude"] is None or di["longitude"] is None:
+                continue
+            arcs_all.append(
+                {
+                    "src_ip": src_ip,
+                    "dst_ip": dst_ip,
+                    "src_latitude": si["latitude"],
+                    "src_longitude": si["longitude"],
+                    "dst_latitude": di["latitude"],
+                    "dst_longitude": di["longitude"],
+                    "src_country": si["country_code"],
+                    "dst_country": di["country_code"],
+                    "bytes": b,
+                    "flows": pair_flows.get((src_ip, dst_ip), 0),
+                    "severity": pair_sev.get((src_ip, dst_ip)),
+                }
+            )
+        arcs_all.sort(key=lambda a: (-a["bytes"], a["src_ip"], a["dst_ip"]))
+        arcs = arcs_all[:MAX_GEO_ARCS]
+
+        # One bucket per ISO country code: the same country can be labelled by
+        # different data sources (demo seed vs. built-in DB-IP), and must not be
+        # listed twice. The display name comes from the highest-byte source seen first
+        # (points_all is sorted by bytes descending).
+        country_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+        country_names: dict[str, str] = {}
+        for p in points_all:
+            if p["is_internal"] or p["country_code"] == "XX":
+                continue
+            key = p["country_code"]
+            country_names.setdefault(key, p["country_name"])
+            country_acc[key][0] += p["flows"]
+            country_acc[key][1] += p["bytes"]
+            country_acc[key][2] += p["alerts"]
+        countries = [
+            {"country_code": k, "country_name": country_names[k], "flows": v[0], "bytes": v[1], "alerts": v[2]}
+            for k, v in sorted(country_acc.items(), key=lambda kv: (-kv[1][1], kv[0]))[:50]
+        ]
+
+        internal_total = sum(1 for p in points_all if p["is_internal"])
+        if any_non_demo:
+            geo_source = "db"
+        elif any_demo:
+            geo_source = "demo_seed"
+        else:
+            geo_source = "none"
+        degraded = geo_source == "none" or unmatched_public > 0
+
+        result = {
+            "points": points,
+            "arcs": arcs,
+            "countries": countries,
+            "internal_assets": {"with_location": 0, "total": internal_total},
+            "degraded": bool(degraded),
+            "geo_source": geo_source,
+        }
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "geo", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Attack chains
+# ---------------------------------------------------------------------------
+def attack_chains(
+    db: Session,
+    *,
+    window: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = DEFAULT_ATTACK_CHAINS,
+    incident_id: int | None = None,
+    incident_uid: str | None = None,
+    min_confidence: float | None = None,
+) -> dict[str, Any]:
+    win = resolve_window(window, start, end)
+    try:
+        limit_i = int(limit)
+    except (TypeError, ValueError):
+        limit_i = DEFAULT_ATTACK_CHAINS
+    limit_i = max(1, min(MAX_ATTACK_CHAINS, limit_i))
+    params = {
+        "window": win["window"],
+        "start": win["start_iso"],
+        "end": win["end_iso"],
+        "limit": limit_i,
+        "incident_id": incident_id,
+        "incident_uid": incident_uid,
+        "min_confidence": min_confidence,
+    }
+
+    def build() -> dict[str, Any]:
+        stmt = select(AttackChain, Incident).join(Incident, AttackChain.incident_id == Incident.id)
+        if win.get("realtime"):
+            # Realtime attack-chain semantics: a chain is "hot" when the chain
+            # itself (generated/updated) OR its incident (last_seen/updated)
+            # falls inside the sliding 60s window (half-open [start, end)).
+            stmt = stmt.where(
+                or_(
+                    and_(
+                        AttackChain.generated_at >= win["start"],
+                        AttackChain.generated_at < win["end"],
+                    ),
+                    and_(
+                        AttackChain.updated_at >= win["start"],
+                        AttackChain.updated_at < win["end"],
+                    ),
+                    and_(
+                        Incident.last_seen >= win["start"],
+                        Incident.last_seen < win["end"],
+                    ),
+                    and_(
+                        Incident.updated_at >= win["start"],
+                        Incident.updated_at < win["end"],
+                    ),
+                )
+            )
+        else:
+            stmt = stmt.where(
+                AttackChain.generated_at >= win["start"],
+                AttackChain.generated_at < win["end"],
+            )
+        if incident_id is not None:
+            stmt = stmt.where(AttackChain.incident_id == incident_id)
+        if incident_uid:
+            stmt = stmt.where(Incident.incident_uid == incident_uid)
+        if min_confidence is not None:
+            stmt = stmt.where(AttackChain.confidence >= float(min_confidence))
+        total = int(db.scalar(select(func.count()).select_from(stmt.subquery())) or 0)
+        rows = db.execute(
+            stmt.order_by(AttackChain.generated_at.desc(), AttackChain.id.desc()).limit(limit_i)
+        ).all()
+        items: list[dict[str, Any]] = []
+        for chain, inc in rows:
+            nodes = db.scalars(
+                select(AttackChainNode)
+                .where(AttackChainNode.chain_id == chain.id)
+                .order_by(AttackChainNode.order_index.asc(), AttackChainNode.id.asc())
+            ).all()
+            edges = db.scalars(
+                select(AttackChainEdge)
+                .where(AttackChainEdge.chain_id == chain.id)
+                .order_by(AttackChainEdge.id.asc())
+            ).all()
+            phase_counts = Counter(
+                n.phase for n in nodes if n.phase and n.phase != "unknown"
+            )
+            phases = [
+                {"phase": p, "count": int(phase_counts[p]), "label": phase_label(p)}
+                for p in KILL_CHAIN_ORDER
+                if p in phase_counts
+            ]
+            items.append(
+                {
+                    "id": chain.id,
+                    "chain_uid": chain.chain_uid,
+                    "incident_id": chain.incident_id,
+                    "incident_uid": inc.incident_uid,
+                    "incident_title": inc.title,
+                    "title": chain.title,
+                    "summary": chain.summary,
+                    "severity": inc.severity,
+                    "algorithm": chain.algorithm,
+                    "confidence": _f(chain.confidence, 2),
+                    "phases": phases,
+                    "raw_phases": list(chain.phases or []),
+                    "node_count": len(nodes),
+                    "edge_count": len(edges),
+                    "generated_at": to_iso(chain.generated_at),
+                    "window_start": to_iso(chain.window_start),
+                    "window_end": to_iso(chain.window_end),
+                    "nodes": [node_to_dict(n) for n in nodes],
+                    "edges": [edge_to_dict(e) for e in edges],
+                }
+            )
+        degraded = False
+        try:
+            db.execute(select(1))
+        except Exception:
+            degraded = True
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        result = {"chains": items, "total": total, "degraded": degraded}
+        result.update(_window_meta(win))
+        return result
+
+    return _cached(db, "attack-chains", params, build, realtime=bool(win.get("realtime")))
+
+
+# ---------------------------------------------------------------------------
+# Realtime status snapshot (GET /dashboards/realtime-status)
+# ---------------------------------------------------------------------------
+def _db_available(db: Session) -> bool:
+    try:
+        db.execute(select(1))
+        return True
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _realtime_traffic_stats(
+    db: Session, start_dt: Any, end_dt: Any
+) -> tuple[int, int, int, Any]:
+    """Aggregate flows started inside [start_dt, end_dt) plus latest flow time."""
+    row = db.execute(
+        select(
+            func.count(Flow.id),
+            func.coalesce(func.sum(Flow.bytes_total), 0),
+            func.coalesce(func.sum(Flow.packets_total), 0),
+        ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+    ).one()
+    flows = int(row[0] or 0)
+    bytes_total = int(row[1] or 0)
+    packets_total = int(row[2] or 0)
+    latest_flow_at = db.scalar(select(func.max(Flow.start_time)))
+    return flows, bytes_total, packets_total, latest_flow_at
+
+
+def _realtime_threat_stats(
+    db: Session, start_dt: Any, end_dt: Any
+) -> tuple[dict[str, int], Any]:
+    """Threat counters: new-in-window alerts/incidents and current active state."""
+    time_cond = (Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+    alerts_new = int(
+        db.scalar(select(func.count()).select_from(Alert).where(*time_cond)) or 0
+    )
+    alerts_critical_new = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Alert)
+            .where(*time_cond, Alert.severity == "critical")
+        )
+        or 0
+    )
+    alerts_high_new = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Alert)
+            .where(*time_cond, Alert.severity == "high")
+        )
+        or 0
+    )
+    alerts_open_critical = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Alert)
+            .where(
+                Alert.status.in_(OPEN_ALERT_STATUSES),
+                Alert.severity == "critical",
+            )
+        )
+        or 0
+    )
+    incidents_active = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Incident)
+            .where(Incident.status.in_(ACTIVE_INCIDENT_STATUSES))
+        )
+        or 0
+    )
+    incidents_new = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Incident)
+            .where(Incident.first_seen >= start_dt, Incident.first_seen < end_dt)
+        )
+        or 0
+    )
+    latest_alert_at = db.scalar(select(func.max(Alert.first_seen)))
+    counts = {
+        "alerts_new": alerts_new,
+        "alerts_critical_new": alerts_critical_new,
+        "alerts_high_new": alerts_high_new,
+        "alerts_open_critical": alerts_open_critical,
+        "incidents_active": incidents_active,
+        "incidents_new": incidents_new,
+    }
+    return counts, latest_alert_at
+
+
+def _empty_capture_health(reason: str = "health_error") -> dict[str, Any]:
+    return {
+        "status": "degraded",
+        "ready": False,
+        "degraded_reasons": [reason],
+        "active_task": None,
+        "interface": None,
+        "last_packet_at": None,
+        "recent_packets": 0,
+        "receiving": False,
+        "live_tasks": [],
+    }
+
+
+def realtime_status(db: Session, *, now: Any = None) -> dict[str, Any]:
+    """Consistent realtime snapshot for the situational screen.
+
+    Read-only, never raises: DB or health failures degrade into structured
+    reasons (HTTP 200) instead of a 500.  Reuses capture.capture_health and
+    core.websocket_runtime_info as the single sources of truth.
+    """
+    now_dt = ensure_utc(now) or utcnow()
+    start_dt = now_dt - timedelta(seconds=REALTIME_WINDOW_SECONDS)
+    reasons: list[str] = []
+
+    def add_reason(code: Any) -> None:
+        text = str(code) if code is not None else ""
+        if text and text not in reasons:
+            reasons.append(text)
+
+    db_ok = _db_available(db)
+    if not db_ok:
+        add_reason("database_error")
+
+    # --- capture health (real capture_health snapshot) ---------------------
+    try:
+        from app.domains.capture.service import capture_health
+
+        health = capture_health(db)
+        if not isinstance(health, dict):
+            raise RuntimeError("capture_health returned non-dict result")
+    except Exception as exc:  # pragma: no cover - defensive against broken health
+        logger.warning("realtime capture health evaluation failed: %s", exc)
+        health = _empty_capture_health("health_error")
+    capture_reasons = [str(r) for r in (health.get("degraded_reasons") or []) if r]
+    for code in capture_reasons:
+        add_reason(code)
+    capture = {
+        "status": health.get("status") or ("ready" if health.get("ready") else "degraded"),
+        "ready": bool(health.get("ready")),
+        "degraded_reasons": capture_reasons,
+        "active_task": health.get("active_task"),
+        "interface": health.get("interface"),
+        "last_packet_at": health.get("last_packet_at"),
+        "recent_packets": int(health.get("recent_packets") or 0),
+        "receiving": bool(health.get("receiving")),
+        "live_tasks": list(health.get("live_tasks") or []),
+    }
+
+    # --- websocket protocol availability + live connections ----------------
+    ws_available = False
+    ws_connections = 0
+    try:
+        from app.core import websocket_runtime_info
+
+        ws_info = websocket_runtime_info() or {}
+        ws_available = bool(ws_info.get("available"))
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("realtime websocket runtime probe failed: %s", exc)
+        ws_available = False
+    if not ws_available:
+        add_reason("websocket_unavailable")
+    try:
+        from app.core import ws_manager
+
+        ws_connections = int(ws_manager.connection_count)
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("realtime websocket connection count failed: %s", exc)
+        ws_connections = 0
+        if ws_available:
+            add_reason("websocket_error")
+
+    # --- probes ------------------------------------------------------------
+    online, total = 0, 0
+    if db_ok:
+        try:
+            online, total = _probe_counts(db)
+        except Exception as exc:
+            logger.warning("realtime probe counts failed: %s", exc)
+            add_reason("database_error")
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    # --- traffic (last 60 seconds) -----------------------------------------
+    flows = bytes_total = packets_total = 0
+    latest_flow_at: Any = None
+    if db_ok:
+        try:
+            flows, bytes_total, packets_total, latest_flow_at = _realtime_traffic_stats(
+                db, start_dt, now_dt
+            )
+        except Exception as exc:
+            logger.warning("realtime traffic aggregation failed: %s", exc)
+            add_reason("traffic_query_error")
+            flows = bytes_total = packets_total = 0
+            latest_flow_at = None
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    # --- threats (last 60 seconds / current active state) ------------------
+    threat_counts = {
+        "alerts_new": 0,
+        "alerts_critical_new": 0,
+        "alerts_high_new": 0,
+        "alerts_open_critical": 0,
+        "incidents_active": 0,
+        "incidents_new": 0,
+    }
+    latest_alert_at: Any = None
+    if db_ok:
+        try:
+            threat_counts, latest_alert_at = _realtime_threat_stats(db, start_dt, now_dt)
+        except Exception as exc:
+            logger.warning("realtime threat aggregation failed: %s", exc)
+            add_reason("threats_query_error")
+            latest_alert_at = None
+            try:
+                db.rollback()
+            except Exception:
+                pass
+
+    query_errors = any(
+        code in reasons
+        for code in ("database_error", "traffic_query_error", "threats_query_error")
+    )
+    live = bool(capture["ready"]) and ws_available and not query_errors
+    status = "live" if live else "degraded"
+
+    window_seconds = float(REALTIME_WINDOW_SECONDS)
+    return {
+        "generated_at": to_iso(now_dt),
+        "refresh_after_ms": REALTIME_REFRESH_AFTER_MS,
+        "status": status,
+        "degraded_reasons": reasons,
+        "capture": capture,
+        "websocket": {"available": ws_available, "connections": ws_connections},
+        "probes": {"online": int(online), "total": int(total)},
+        "traffic": {
+            "flows": int(flows),
+            "bytes": int(bytes_total),
+            "packets": int(packets_total),
+            "bytes_per_second": _f(bytes_total / window_seconds, 2),
+            "packets_per_second": _f(packets_total / window_seconds, 2),
+            "flows_per_minute": _f(flows * 60.0 / window_seconds, 2),
+        },
+        "threats": {k: int(v) for k, v in threat_counts.items()},
+        "latest_alert_at": to_iso(latest_alert_at) if latest_alert_at is not None else None,
+        "latest_flow_at": to_iso(latest_flow_at) if latest_flow_at is not None else None,
+    }

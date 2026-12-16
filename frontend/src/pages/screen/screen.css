@@ -1,0 +1,254 @@
+/* 态势大屏专属视觉：玻璃拟态面板、顶部扫描线、KPI 卡、地图扫描、滚动条与降级动效 */
+
+.tj-screen-panel {
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--tj-bg-3) 52%, transparent) 0%, transparent 42%);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--tj-cyan-500) 16%, transparent),
+    0 16px 40px -28px var(--tj-shadow-color);
+  --panel-accent: var(--tj-cyan-500);
+}
+.tj-screen-panel::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--panel-accent) 70%, transparent), transparent);
+}
+.tj-screen-panel--gold {
+  --panel-accent: var(--tj-gold-500);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--tj-gold-500) 20%, transparent),
+    0 16px 40px -28px var(--tj-shadow-color);
+}
+.tj-screen-panel--danger {
+  --panel-accent: var(--tj-cinnabar-500);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--tj-cinnabar-500) 22%, transparent),
+    0 16px 40px -28px var(--tj-shadow-color);
+}
+
+.tj-screen-kpi {
+  background-image: linear-gradient(135deg, color-mix(in srgb, var(--kpi) 12%, transparent) 0%, transparent 58%);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--kpi) 22%, transparent);
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.tj-screen-kpi:hover {
+  border-color: color-mix(in srgb, var(--kpi) 45%, transparent);
+}
+
+.tj-geo-map {
+  background-image: radial-gradient(ellipse 60% 60% at 52% 46%, color-mix(in srgb, var(--tj-cyan-500) 12%, transparent), transparent 70%);
+}
+.tj-geo-scan {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 96px;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent, color-mix(in srgb, var(--tj-cyan-500) 9%, transparent) 70%, color-mix(in srgb, var(--tj-cyan-500) 26%, transparent) 99%, transparent);
+  animation: tj-geo-scan 9s linear infinite;
+  opacity: 0.75;
+}
+@keyframes tj-geo-scan {
+  0% { transform: translateY(-100px); opacity: 0; }
+  12% { opacity: 0.8; }
+  88% { opacity: 0.8; }
+  100% { transform: translateY(760px); opacity: 0; }
+}
+
+.tj-screen-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--tj-cyan-500) 32%, transparent) transparent;
+  overscroll-behavior: contain;
+}
+.tj-screen-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.tj-screen-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--tj-cyan-500) 32%, transparent);
+  border-radius: 999px;
+}
+.tj-screen-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tj-live-dot {
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--tj-ok) 55%, transparent);
+  animation: tj-live-pulse 2.4s ease-out infinite;
+}
+@keyframes tj-live-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tj-ok) 55%, transparent); }
+  70% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--tj-ok) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tj-ok) 0%, transparent); }
+}
+
+.tj-selected-pulse {
+  animation: tj-selected-pulse 2s ease-in-out infinite;
+}
+
+/* T61：实时窗口选项与状态条脉冲（轻微透明度呼吸）；减少动效时关闭 */
+.tj-rt-pulse {
+  animation: tj-rt-pulse 2.2s ease-in-out infinite;
+}
+@keyframes tj-rt-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--tj-ok) 45%, transparent); }
+  50% { opacity: 0.55; box-shadow: 0 0 0 3px color-mix(in srgb, var(--tj-ok) 0%, transparent); }
+}
+@keyframes tj-selected-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+.tj-chain-node {
+  transition: filter 140ms ease;
+}
+.tj-chain-node:hover {
+  filter: brightness(1.25);
+}
+
+/* 实时新到告警：一次性高亮脉冲 */
+.tj-alert-flash {
+  animation: tj-alert-flash 1.8s ease-out 1;
+}
+@keyframes tj-alert-flash {
+  0% { background-color: color-mix(in srgb, var(--tj-cinnabar-500) 26%, transparent); }
+  100% { background-color: transparent; }
+}
+
+/* 事件轮播切换淡入 */
+.tj-carousel-enter {
+  animation: tj-carousel-in 320ms ease-out 1;
+}
+@keyframes tj-carousel-in {
+  0% { opacity: 0; transform: translateX(10px); }
+  100% { opacity: 1; transform: translateX(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-geo-scan,
+  .tj-live-dot,
+  .tj-rt-pulse,
+  .tj-selected-pulse,
+  .tj-alert-flash,
+  .tj-carousel-enter {
+    animation: none;
+  }
+  .tj-geo-scan {
+    display: none;
+  }
+}
+
+html[data-reduce-motion='true'] .tj-rt-pulse,
+html[data-reduce-motion='true'] .tj-live-dot {
+  animation: none;
+}
+
+/* ---------- 地理态势：离线矢量底图、弧线流动与落点脉冲 ---------- */
+.tj-geo-land {
+  fill: color-mix(in srgb, var(--tj-cyan-500) 9%, transparent);
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 34%, transparent);
+  stroke-width: 0.55;
+  stroke-linejoin: round;
+}
+.tj-geo-graticule path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 9%, transparent);
+  stroke-width: 0.5;
+}
+.tj-geo-label {
+  fill: color-mix(in srgb, var(--tj-ink-2) 88%, var(--tj-cyan-500));
+  font-family: var(--tj-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  paint-order: stroke;
+  stroke: var(--tj-bg-0);
+  stroke-width: 2.4px;
+  stroke-linejoin: round;
+  user-select: none;
+}
+.tj-geo-marker {
+  cursor: pointer;
+  outline: none;
+}
+.tj-geo-marker:focus-visible {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tj-cyan-500) 95%, transparent));
+}
+.tj-geo-arc {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 5 11;
+  opacity: 0.86;
+  animation: tj-geo-arc-flow 1.8s linear infinite;
+  pointer-events: none;
+}
+.tj-geo-arc-base {
+  fill: none;
+  stroke-linecap: round;
+  opacity: 0.2;
+  pointer-events: none;
+}
+.tj-geo-arc--focus {
+  opacity: 1;
+  stroke-dasharray: 8 8;
+  animation-duration: 1.05s;
+}
+@keyframes tj-geo-arc-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -32; }
+}
+.tj-geo-ping {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tj-geo-ping 2.4s ease-out infinite;
+  pointer-events: none;
+}
+@keyframes tj-geo-ping {
+  0% { transform: scale(0.7); opacity: 0.8; }
+  100% { transform: scale(2.9); opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-geo-arc {
+    animation: none;
+    stroke-dasharray: none;
+    opacity: 0.9;
+  }
+  .tj-geo-ping {
+    animation: none;
+    display: none;
+  }
+}
+
+/* 攻击链大屏：路径图节点与边 */
+.tj-ac-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 160ms ease;
+}
+.tj-ac-node-box {
+  transition: stroke 160ms ease, fill 160ms ease;
+}
+.tj-ac-node:hover .tj-ac-node-box,
+.tj-ac-node:focus-visible .tj-ac-node-box {
+  fill: var(--tj-bg-3);
+}
+.tj-ac-node:focus-visible .tj-ac-node-box {
+  stroke: var(--tj-cyan-400);
+  stroke-width: 1.8;
+}
+.tj-ac-edge {
+  pointer-events: none;
+  transition: stroke 160ms ease, stroke-opacity 160ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tj-ac-node,
+  .tj-ac-node-box,
+  .tj-ac-edge {
+    transition: none;
+  }
+}

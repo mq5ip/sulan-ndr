@@ -1,0 +1,26 @@
+[Unit]
+Description=Sulan NDR 系统内离线升级助手（root oneshot）
+Documentation=file://@INSTALL_DIR@/current/docs/DEPLOYMENT.md
+After=network-online.target sulan-ndr.service
+Wants=network-online.target
+ConditionPathExists=@INSTALL_DIR@/deploy/offline_upgrade_helper.py
+ConditionPathIsDirectory=@INSTALL_DIR@/upgrade/queue
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=@PYTHON@ -B @INSTALL_DIR@/deploy/offline_upgrade_helper.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+# T72：install.sh 以助手 umask 创建新 release 树；0022 确保运行用户 ndr 可进入/读取（助手内部作业/日志目录仍显式 750/640）
+UMask=0022
+PrivateTmp=true
+TimeoutStartSec=3600
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sulan-ndr-offline-upgrade
+# 不设置 NoNewPrivileges：助手仅以 root 调用受控的 install.sh upgrade，不修改 sulan-ndr.service 的安全属性
+NoNewPrivileges=false
+
+[Install]
+WantedBy=multi-user.target

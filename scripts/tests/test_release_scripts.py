@@ -1,0 +1,368 @@
+# -*- coding: utf-8 -*-
+"""离线自测 release_manifest.py / publish_release.py（不联网、不创建发布、不写入真实私钥）。"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+SRC_DIR = SCRIPTS_DIR.parent
+BACKEND_DIR = SRC_DIR / "backend"
+sys.path.insert(0, str(SCRIPTS_DIR))
+sys.path.insert(0, str(BACKEND_DIR))
+
+import publish_release as pub  # noqa: E402
+import release_manifest as rm  # noqa: E402
+
+VERSION = "1.0.0"
+BUILD = "1.0.0.20261216033959.nogit"
+BUILD_TIME = "2026-12-16T03:39:59Z"
+
+
+def _write_zip(path: Path, root: str, info: dict) -> None:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{root}/RELEASE.json", json.dumps(info))
+        zf.writestr(f"{root}/VERSION", info.get("version", VERSION))
+
+
+def make_release_dir(tmp_path: Path, *, overrides: dict | None = None, extra_files: dict | None = None) -> Path:
+    dirp = tmp_path / "releases"
+    dirp.mkdir(parents=True, exist_ok=True)
+    overrides = overrides or {}
+    specs = rm.expected_zip_specs(VERSION)
+    sums = []
+    for spec in specs:
+        name = spec["name"]
+        info = {
+            "product": spec["product"],
+            "version": VERSION,
+            "build": BUILD,
+            "build_time": BUILD_TIME,
+            "arch": spec["arch"],
+            "edition": "release",
+            "license": "MPL-2.0",
+        }
+        info.update(overrides.get(name, {}))
+        _write_zip(dirp / name, name[:-4], info)
+        digest = hashlib.sha256((dirp / name).read_bytes()).hexdigest()
+        sums.append(f"{digest} *{name}")
+    for name, content in (extra_files or {}).items():
+        (dirp / name).write_bytes(content)
+    (dirp / rm.SUMS_NAME).write_text("\n".join(sums) + "\n", encoding="utf-8")
+    return dirp
+
+
+def _env_clean() -> dict[str, str]:
+    env = os.environ.copy()
+    for name in ("NDR_RELEASE_SIGNING_KEY", "GITEE_TOKEN", "GITEE_TOKEN_FILE", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN_FILE"):
+        env.pop(name, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _run_cli(script: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / script), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env if env is not None else _env_clean(),
+        cwd=str(SCRIPTS_DIR),
+        timeout=60,
+    )
+
+
+def _sign_release(dirp: Path) -> tuple[Ed25519PrivateKey, Path]:
+    raw, _, _ = rm.build_manifest_bytes(dirp)
+    key = Ed25519PrivateKey.generate()
+    sig = rm.sign_manifest_bytes(raw, key)
+    (dirp / rm.MANIFEST_NAME).write_bytes(raw)
+    (dirp / rm.SIGNATURE_NAME).write_bytes(sig)
+    pub_path = dirp.parent / "trusted_release_key.pub"
+    raw_pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    pub_path.write_text(raw_pub.hex() + "\n", encoding="utf-8")
+    return key, pub_path
+
+
+def test_manifest_matches_backend_contract(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    raw, manifest, meta = rm.build_manifest_bytes(dirp)
+    assert manifest["schema"] == 1
+    assert manifest["product"] == "Sulan NDR"
+    assert manifest["version"] == VERSION
+    assert manifest["build"] == BUILD
+    assert manifest["edition"] == "release"
+    assert manifest["published_at"] == BUILD_TIME
+    assert [item["arch"] for item in manifest["assets"]] == ["x86_64", "aarch64", "all"]
+    assert not any("sulan-probe" in item["name"] for item in manifest["assets"])
+    assert len(meta["zips"]) == 5
+    assert len(manifest["assets"]) == 3
+    for item in manifest["assets"]:
+        assert item["sha256"] == hashlib.sha256((dirp / item["name"]).read_bytes()).hexdigest()
+        assert item["size"] == (dirp / item["name"]).stat().st_size
+    from app.domains.system import online_upgrade
+
+    validated = online_upgrade._validate_manifest(raw)
+    assert validated["assets"] == manifest["assets"]
+    assert validated["product"] == manifest["product"]
+    assert validated["version"] == manifest["version"]
+    assert validated["build"] == manifest["build"]
+    assert validated["edition"] == "release"
+
+
+def test_manifest_is_deterministic(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    raw1, _, _ = rm.build_manifest_bytes(dirp)
+    raw2, _, _ = rm.build_manifest_bytes(dirp)
+    assert raw1 == raw2
+    assert raw1.endswith(b"\n")
+    assert hashlib.sha256(raw1).hexdigest() == hashlib.sha256(raw2).hexdigest()
+
+
+def test_manifest_rejects_checksum_and_missing_or_extra_zip(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    sums_path = dirp / rm.SUMS_NAME
+    original = sums_path.read_text(encoding="utf-8")
+    first = original.splitlines()[0]
+    digest, name = first.split(" *", 1)
+    sums_path.write_text(original.replace(digest, "0" * 64, 1), encoding="utf-8")
+    with pytest.raises(rm.ManifestError, match="SHA-256"):
+        rm.build_manifest_bytes(dirp)
+    sums_path.write_text(original, encoding="utf-8")
+    probe = dirp / f"sulan-probe-{VERSION}-linux-x86_64.zip"
+    probe_bytes = probe.read_bytes()
+    probe.unlink()
+    with pytest.raises(rm.ManifestError, match="不一致"):
+        rm.build_manifest_bytes(dirp)
+    probe.write_bytes(probe_bytes)
+    extra = dirp / "extra.zip"
+    _write_zip(extra, "extra", {"product": "Sulan NDR", "version": VERSION, "build": BUILD, "build_time": BUILD_TIME, "arch": "x86_64", "edition": "release", "license": "MPL-2.0"})
+    with pytest.raises(rm.ManifestError, match="不一致"):
+        rm.build_manifest_bytes(dirp)
+
+
+def test_manifest_rejects_duplicate_sums_line(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    sums_path = dirp / rm.SUMS_NAME
+    text = sums_path.read_text(encoding="utf-8")
+    sums_path.write_text(text + text.splitlines()[0] + "\n", encoding="utf-8")
+    with pytest.raises(rm.ManifestError, match="重复"):
+        rm.build_manifest_bytes(dirp)
+
+
+@pytest.mark.parametrize(
+    "override,match",
+    [
+        ({"build": "1.0.0.19990101000000.deadbee"}, "build 不一致"),
+        ({"edition": "demo"}, "edition"),
+        ({"arch": "aarch64"}, "arch 与文件名不一致"),
+        ({"product": "Sulan NDR Probe"}, "product"),
+        ({"version": "1.0.1"}, "版本不一致"),
+        ({"license": "Apache-2.0"}, "license"),
+    ],
+)
+def test_manifest_rejects_inconsistent_release_metadata(tmp_path, override, match):
+    target = f"sulan-ndr-{VERSION}-linux-x86_64.zip"
+    dirp = make_release_dir(tmp_path, overrides={target: override})
+    with pytest.raises(rm.ManifestError, match=match):
+        rm.build_manifest_bytes(dirp)
+
+
+def test_sign_verify_tamper_and_formats(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    raw, _, _ = rm.build_manifest_bytes(dirp)
+    key = Ed25519PrivateKey.generate()
+    sig = rm.sign_manifest_bytes(raw, key)
+    assert len(sig) == 64
+    pub = key.public_key()
+    rm.verify_manifest_bytes(raw, sig, pub)
+    raw_pub = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    fingerprint = hashlib.sha256(raw_pub).hexdigest()
+    pem = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+    for variant in (sig + b"\n", sig + b"\r\n", base64.b64encode(sig), sig.hex().encode("ascii") + b"\n"):
+        rm.verify_manifest_bytes(raw, variant, pub)
+    for content in (raw_pub.hex().encode("ascii") + b"\n", base64.b64encode(raw_pub) + b"\n", pem, b"# comment\n" + raw_pub.hex().encode("ascii") + b"\n"):
+        loaded, fp = rm.parse_public_key(content)
+        assert fp == fingerprint
+        rm.verify_manifest_bytes(raw, sig, loaded)
+    tampered_manifest = raw.replace(b'"version":"1.0.0"', b'"version":"1.0.1"')
+    assert tampered_manifest != raw
+    with pytest.raises(rm.ManifestError, match="签名校验失败"):
+        rm.verify_manifest_bytes(tampered_manifest, sig, pub)
+    tampered_sig = bytes([sig[0] ^ 0x01]) + sig[1:]
+    with pytest.raises(rm.ManifestError, match="签名校验失败"):
+        rm.verify_manifest_bytes(raw, tampered_sig, pub)
+    with pytest.raises(rm.ManifestError, match="签名校验失败"):
+        rm.verify_manifest_bytes(raw, sig, Ed25519PrivateKey.generate().public_key())
+
+
+def test_cli_unsigned_build_then_sign_without_key_fails_and_writes_no_sig(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    result = _run_cli("release_manifest.py", "--dir", str(dirp))
+    assert result.returncode == 0, result.stderr
+    assert (dirp / rm.MANIFEST_NAME).is_file()
+    assert not (dirp / rm.SIGNATURE_NAME).exists()
+    assert "未指定 --sign" in result.stdout
+    result = _run_cli("release_manifest.py", "--dir", str(dirp), "--sign")
+    assert result.returncode != 0
+    assert "NDR_RELEASE_SIGNING_KEY" in result.stderr
+    assert not (dirp / rm.SIGNATURE_NAME).exists()
+    assert "PRIVATE KEY" not in result.stdout + result.stderr
+
+
+def test_cli_verify_and_fingerprint(tmp_path):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    result = _run_cli("release_manifest.py", "--verify", "--dir", str(dirp), "--public-key", str(pub_path))
+    assert result.returncode == 0, result.stderr
+    assert "验签通过" in result.stdout
+    fingerprint = hashlib.sha256(bytes.fromhex(pub_path.read_text(encoding="utf-8").strip())).hexdigest()
+    result = _run_cli("release_manifest.py", "--fingerprint", "--public-key", str(pub_path))
+    assert result.returncode == 0, result.stderr
+    assert fingerprint in result.stdout
+    manifest_path = dirp / rm.MANIFEST_NAME
+    manifest_path.write_bytes(manifest_path.read_bytes().replace(b'"version":"1.0.0"', b'"version":"1.0.1"'))
+    result = _run_cli("release_manifest.py", "--verify", "--dir", str(dirp), "--public-key", str(pub_path))
+    assert result.returncode != 0
+    assert "签名校验失败" in result.stderr
+
+
+def test_publish_dry_run_does_not_call_network_or_fabricate_upload(tmp_path, monkeypatch, capsys):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    monkeypatch.setattr(pub, "_http_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("network must not be called in dry-run")))
+    for name in ("GITEE_TOKEN", "GITEE_TOKEN_FILE", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    rc = pub.main(["--dry-run", "--provider", "all", "--dir", str(dirp), "--public-key", str(pub_path)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[DRY-RUN]" in out
+    assert "待上传资产（8 个" in out
+    assert "未发送任何网络请求" in out
+    assert "未上传任何文件" in out
+    assert "已上传" not in out
+    assert "发布完成" not in out
+    assert "- gitee: 未设置" in out
+    assert "- github: 未设置" in out
+
+
+def test_publish_dry_run_requires_valid_signature_and_assets(tmp_path, monkeypatch, capsys):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    monkeypatch.setattr(pub, "_http_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("network must not be called")))
+    manifest_path = dirp / rm.MANIFEST_NAME
+    original = manifest_path.read_bytes()
+    manifest_path.write_bytes(original.replace(b'"version":"1.0.0"', b'"version":"1.0.1"'))
+    rc = pub.main(["--dry-run", "--dir", str(dirp), "--public-key", str(pub_path)])
+    assert rc != 0
+    assert "验签失败" in capsys.readouterr().err
+    manifest_path.write_bytes(original)
+    rc = pub.main(["--dry-run", "--dir", str(dirp), "--public-key", str(pub_path), "--tag", "v2.0.0"])
+    assert rc != 0
+    assert "不一致" in capsys.readouterr().err
+    zip_path = dirp / f"sulan-ndr-{VERSION}-linux-x86_64.zip"
+    zip_original = zip_path.read_bytes()
+    zip_path.write_bytes(zip_original + b"x")
+    rc = pub.main(["--dry-run", "--dir", str(dirp), "--public-key", str(pub_path)])
+    assert rc != 0
+    assert "SHA-256" in capsys.readouterr().err
+    zip_path.write_bytes(zip_original)
+    rc = pub.main(["--dry-run", "--dir", str(dirp), "--public-key", str(tmp_path / "missing.pub")])
+    assert rc != 0
+    assert "受信公钥" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("provider,missing_name", [("gitee", "GITEE_TOKEN"), ("github", "GITHUB_TOKEN")])
+def test_publish_non_dry_run_without_token_fails_before_network(tmp_path, monkeypatch, capsys, provider, missing_name):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    monkeypatch.setattr(pub, "_http_request", lambda *a, **k: (_ for _ in ()).throw(AssertionError("network must not be called")))
+    for name in ("GITEE_TOKEN", "GITEE_TOKEN_FILE", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    rc = pub.main(["--provider", provider, "--dir", str(dirp), "--public-key", str(pub_path)])
+    assert rc != 0
+    assert missing_name in capsys.readouterr().err
+
+
+def test_publish_all_with_fake_http_uploads_assets_and_never_prints_tokens(tmp_path, monkeypatch, capsys):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    gitee_token = "GITEE_SECRET_TEST_TOKEN_123"
+    github_token = "GITHUB_SECRET_TEST_TOKEN_456"
+    monkeypatch.setenv("GITEE_TOKEN", gitee_token)
+    monkeypatch.setenv("GITHUB_TOKEN", github_token)
+    calls = []
+    uploaded = {"gitee": [], "github": []}
+
+    def fake_http(method, url, *, headers=None, body=None, timeout=60.0):
+        headers = headers or {}
+        calls.append((method, url))
+        if "gitee.com/api/v5" in url:
+            assert f"access_token={gitee_token}" in url
+            if "/releases/tags/" in url:
+                return 404, b"{}", {}
+            if url.split("?", 1)[0].endswith("/tags"):
+                return 201, b"{}", {}
+            if url.split("?", 1)[0].endswith("/releases"):
+                return 201, json.dumps({"id": 101}).encode(), {}
+            if "/attach_files" in url:
+                import re as _re
+
+                match = _re.search(rb'filename="([^"]+)"', body or b"")
+                assert match, "multipart body missing filename"
+                uploaded["gitee"].append(match.group(1).decode())
+                return 201, json.dumps({"browser_download_url": "https://gitee.com/files/x"}).encode(), {}
+        if "api.github.com" in url:
+            assert headers.get("Authorization") == f"Bearer {github_token}"
+            if "/releases/tags/" in url:
+                return 404, b"{}", {}
+            if url.endswith("/releases"):
+                return 201, json.dumps({"id": 202, "html_url": "https://github.com/example/releases/tag/v1.0.0"}).encode(), {}
+        if "uploads.github.com" in url:
+            assert headers.get("Authorization") == f"Bearer {github_token}"
+            from urllib.parse import parse_qs, urlparse
+
+            name = parse_qs(urlparse(url).query)["name"][0]
+            uploaded["github"].append(name)
+            assert body is not None and len(body) > 0
+            return 201, json.dumps({"browser_download_url": "https://github.com/files/x"}).encode(), {}
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    monkeypatch.setattr(pub, "_http_request", fake_http)
+    rc = pub.main(["--provider", "all", "--dir", str(dirp), "--public-key", str(pub_path)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    expected = [
+        f"sulan-ndr-{VERSION}-linux-x86_64.zip",
+        f"sulan-ndr-{VERSION}-linux-aarch64.zip",
+        f"sulan-ndr-{VERSION}-offline-all.zip",
+        f"sulan-probe-{VERSION}-linux-x86_64.zip",
+        f"sulan-probe-{VERSION}-linux-aarch64.zip",
+        "SHA256SUMS",
+        "update-manifest.json",
+        "update-manifest.json.sig",
+    ]
+    assert uploaded["gitee"] == expected
+    assert uploaded["github"] == expected
+    assert "发布完成" in captured.out
+    assert gitee_token not in captured.out + captured.err
+    assert github_token not in captured.out + captured.err
+    assert "SECRET_TEST_TOKEN" not in captured.out + captured.err
+
+
+def test_scrub_hides_tokens():
+    text = "POST https://x?access_token=SECRET123&a=1 Authorization: Bearer SECRET123"
+    scrubbed = pub._scrub(text, "SECRET123")
+    assert "SECRET123" not in scrubbed

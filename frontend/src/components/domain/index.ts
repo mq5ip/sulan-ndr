@@ -1,0 +1,27 @@
+// 领域组件统一出口（DESIGN_SYSTEM §6 领域组件）
+export { SeverityBadge, severityLabel, severityRank, normalizeSeverity, SEVERITY_ORDER, SEVERITY_LABEL, SEVERITY_VAR, SEVERITY_HEX } from './SeverityBadge';
+export type { SeverityBadgeProps } from './SeverityBadge';
+export { StatusPill, statusLabel, statusTone, STATUS_LABEL, STATUS_TONE } from './StatusPill';
+export type { StatusPillProps, StatusTone } from './StatusPill';
+export { RiskScore, riskToSeverity } from './RiskScore';
+export type { RiskScoreProps } from './RiskScore';
+export { AssetChip, IocChip, iocTypeLabel } from './Chips';
+export type { AssetChipProps, IocChipProps } from './Chips';
+export { MitreBadge, tacticLabel, MITRE_TACTICS } from './MitreBadge';
+export type { MitreBadgeProps } from './MitreBadge';
+export { KillChainRibbon, KILL_CHAIN_PHASES, killChainLabel, killChainColor } from './KillChainRibbon';
+export type { KillChainRibbonProps, KillChainPhaseDef } from './KillChainRibbon';
+export { Timeline } from './Timeline';
+export type { TimelineItem, TimelineProps, TimelineTone } from './Timeline';
+export { PageHeader } from './PageHeader';
+export type { PageHeaderProps, PageCrumb } from './PageHeader';
+export { SectionCard } from './SectionCard';
+export type { SectionCardProps } from './SectionCard';
+export { StatCard } from './StatCard';
+export type { StatCardProps } from './StatCard';
+export { TimeRangeBar, localTimezoneLabel } from './TimeRangeBar';
+export type { TimeRangeBarProps } from './TimeRangeBar';
+export { ChartCard } from './ChartCard';
+export type { ChartCardProps } from './ChartCard';
+export { EvidencePanel } from './EvidencePanel';
+export type { EvidencePanelProps, EvidenceSection } from './EvidencePanel';

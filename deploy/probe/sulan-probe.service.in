@@ -1,0 +1,39 @@
+# Sulan NDR probe systemd unit TEMPLATE (rendered by install-probe.sh).
+# Replace @PROBE_USER@, @PROBE_DIR@ and @ENV_FILE@ then install as:
+#   sudo cp sulan-probe.service.in /etc/systemd/system/sulan-probe.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now sulan-probe
+[Unit]
+Description=Sulan NDR Probe Agent
+Documentation=file://@PROBE_DIR@/deploy/probe/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=@PROBE_USER@
+Group=@PROBE_USER@
+EnvironmentFile=@ENV_FILE@
+Environment=PROBE_ENV_FILE=@ENV_FILE@
+Environment=PROBE_BACKEND_DIR=@PROBE_DIR@/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=@PROBE_DIR@
+ExecStart=/bin/sh @PROBE_DIR@/deploy/probe/run_probe.sh run
+# Queue state lives in PROBE_DATA_DIR (default /var/lib/sulan-probe); no root required.
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+# Linux AF_PACKET live capture needs CAP_NET_RAW; when unavailable the probe
+# logs a warning and falls back to PCAP replay / demo traffic.
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

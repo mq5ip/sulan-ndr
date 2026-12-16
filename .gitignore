@@ -1,0 +1,39 @@
+# --- Secrets / runtime data ---
+data/
+.agent-teams/
+*.pem
+*.key
+*.crt
+!deploy/certs/README.md
+!deploy/certs/server.crt.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.pytest_tmp/
+.mypy_cache/
+.ruff_cache/
+backend/_pytest_run_tmp/
+_pytest_run_tmp/
+
+# --- Frontend ---
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/coverage/
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# --- Build / release outputs ---
+dist/
+output/
+build/
+*.log

@@ -1,0 +1,28 @@
+@import './tokens.css';
+@import './base.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer utilities {
+  /* 文本截断 */
+  .tj-truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tj-clamp-2 {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  /* 数字/日志页面无滚动条（大屏） */
+  .tj-no-scrollbar {
+    scrollbar-width: none;
+  }
+  .tj-no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}

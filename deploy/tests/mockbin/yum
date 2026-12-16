@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 部署验证用 mock yum。
+echo "[mock yum] $*" >> "${MOCK_LOG:-/dev/null}"
+exit 0

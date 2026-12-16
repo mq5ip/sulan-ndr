@@ -1,0 +1,194 @@
+"""Database engine, session management and bootstrap helpers.
+
+Default is SQLite (WAL mode) under NDR_DATA_DIR; DATABASE_URL can point to
+PostgreSQL (psycopg driver) without code changes.
+"""
+from __future__ import annotations
+
+import logging
+from contextlib import contextmanager
+from typing import Iterator
+
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from .config import settings
+
+logger = logging.getLogger("ndr.db")
+
+
+def _make_engine(url: str):
+    is_sqlite = url.startswith("sqlite")
+    kwargs: dict = {"pool_pre_ping": True, "future": True}
+    is_memory = False
+    if is_sqlite:
+        is_memory = ":memory:" in url or url in ("sqlite://", "sqlite:///:memory:")
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
+        if is_memory:
+            kwargs["poolclass"] = StaticPool
+    eng = create_engine(url, **kwargs)
+    if is_sqlite:
+
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragma(dbapi_conn, _record):  # pragma: no cover - driver hook
+            cursor = dbapi_conn.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA busy_timeout=30000")
+                if not is_memory:
+                    cursor.execute("PRAGMA journal_mode=WAL")
+                    cursor.execute("PRAGMA synchronous=NORMAL")
+            finally:
+                cursor.close()
+
+    return eng
+
+
+engine = _make_engine(settings.database_url or "sqlite://")
+
+SessionLocal = sessionmaker(
+    bind=engine,
+    autoflush=False,
+    autocommit=False,
+    expire_on_commit=False,
+    class_=Session,
+)
+
+
+def get_db() -> Iterator[Session]:
+    """FastAPI dependency yielding a request-scoped session."""
+    db = SessionLocal()
+    try:
+        yield db
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        raise
+    finally:
+        db.close()
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    """Context manager for background threads/services: commit or rollback."""
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _ensure_schema_compat() -> None:
+    """Best-effort additive migration for databases created by older versions.
+
+    Only adds nullable/defaulted columns or new tables; never drops data.
+    """
+    from sqlalchemy import inspect, text
+
+    try:
+        insp = inspect(engine)
+        table_names = set(insp.get_table_names())
+        is_postgres = engine.dialect.name == "postgresql"
+        bool_false = "FALSE" if is_postgres else "0"
+        timestamp_sql = "TIMESTAMP WITH TIME ZONE" if is_postgres else "DATETIME"
+        if "users" in table_names:
+            cols = {c["name"] for c in insp.get_columns("users")}
+            additions = {
+                "token_version": "INTEGER NOT NULL DEFAULT 0",
+                "totp_secret": "TEXT",
+                "totp_enabled": f"BOOLEAN NOT NULL DEFAULT {bool_false}",
+                "totp_confirmed_at": timestamp_sql,
+                "totp_recovery_hashes": "JSON",
+                "totp_last_used_step": "INTEGER",
+            }
+            missing = [name for name in additions if name not in cols]
+            if missing:
+                with engine.begin() as conn:
+                    for name in missing:
+                        conn.execute(text(
+                            f"ALTER TABLE users ADD COLUMN {name} {additions[name]}"
+                        ))
+                        logger.info("schema migration: added users.%s", name)
+        if "capture_tasks" in table_names:
+            task_cols = {c["name"] for c in insp.get_columns("capture_tasks")}
+            if "restart_policy" not in task_cols:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        "ALTER TABLE capture_tasks ADD COLUMN restart_policy VARCHAR(16) NOT NULL DEFAULT 'none'"
+                    ))
+                    # Legacy rows that were genuinely running live capture when
+                    # the old service stopped are the only ones eligible for
+                    # boot restore; paused/failed/pending/stopped stay as-is.
+                    conn.execute(text(
+                        "UPDATE capture_tasks SET restart_policy = 'on_boot' "
+                        "WHERE mode = 'live' AND status = 'running' "
+                        f"AND is_simulated = {bool_false}"
+                    ))
+                logger.info("schema migration: added capture_tasks.restart_policy")
+        if "tls_sessions" in table_names:
+            tls_cols = {c["name"] for c in insp.get_columns("tls_sessions")}
+            tls_additions = {
+                "decrypt_status": "VARCHAR(32) NOT NULL DEFAULT 'not_attempted'",
+                "decrypted_protocol": "VARCHAR(16)",
+                "decrypt_error": "VARCHAR(128)",
+            }
+            missing_tls = [name for name in tls_additions if name not in tls_cols]
+            if missing_tls:
+                with engine.begin() as conn:
+                    for name in missing_tls:
+                        conn.execute(text(
+                            f"ALTER TABLE tls_sessions ADD COLUMN {name} {tls_additions[name]}"
+                        ))
+                        logger.info("schema migration: added tls_sessions.%s", name)
+        if "tls_session_keys" not in table_names:
+            from app.models import Base
+
+            Base.metadata.tables["tls_session_keys"].create(bind=engine, checkfirst=True)
+            logger.info("schema migration: created table tls_session_keys")
+        if "ioc_sources" not in table_names:
+            from app.models import Base
+
+            Base.metadata.tables["ioc_sources"].create(bind=engine, checkfirst=True)
+            logger.info("schema migration: created table ioc_sources")
+    except Exception:  # pragma: no cover - never block startup on migration probe
+        logger.exception("schema compatibility check failed")
+
+
+def init_db() -> None:
+    """Create tables and seed default settings and the initial admin user."""
+    from app import models  # noqa: F401  (register all mappers)
+    from app.models import Base
+    from .bootstrap import ensure_default_admin
+    from .settings_service import ensure_defaults
+
+    Base.metadata.create_all(bind=engine)
+    _ensure_schema_compat()
+    with session_scope() as db:
+        ensure_defaults(db)
+        ensure_default_admin(db)
+
+
+def reset_db() -> None:
+    """Drop and recreate every table (tests / demo reset only)."""
+    from app import models  # noqa: F401
+    from app.models import Base
+
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    with session_scope() as db:
+        from .bootstrap import ensure_default_admin
+        from .settings_service import ensure_defaults
+
+        ensure_defaults(db)
+        ensure_default_admin(db)
+
+
+def dispose_engine() -> None:
+    engine.dispose()

@@ -1,0 +1,368 @@
+/* ==========================================================================
+ * 溯澜 NDR Design Tokens — 多主题风格体系
+ * 默认主题：玄青曜黑（xuanqing）；可选：皓月霜白（haoyue，浅色）、
+ * 鎏金玄夜（liujin）、青岚碧影（qinglan）。均为离线可用（无外网/CDN）。
+ * 唯一颜色源：组件/图表/SVG 必须使用 var(--tj-*) 或 Tailwind 映射，
+ * 主题切换只改 <html data-theme="...">，无需刷新页面。
+ * ========================================================================== */
+
+:root,
+html[data-theme='xuanqing'] {
+  color-scheme: dark;
+
+  /* ---- 基底（墨蓝夜色） ---- */
+  --tj-bg-0: #070c15;
+  --tj-bg-1: #0b1322;
+  --tj-bg-2: #101b2e;
+  --tj-bg-3: #16243a;
+  --tj-bg-4: #1e3050;
+  --tj-line-1: rgba(120, 170, 220, 0.12);
+  --tj-line-2: rgba(120, 170, 220, 0.22);
+  --tj-line-gold: rgba(214, 180, 104, 0.45);
+  --tj-scrim: rgba(3, 7, 13, 0.72);
+
+  /* ---- 文字 ---- */
+  --tj-text-1: #e8f1fa;
+  --tj-text-2: #a9bcd2;
+  --tj-text-3: #6e8199;
+  --tj-text-4: #4a5b72;
+
+  /* ---- 主色与强调 ---- */
+  --tj-cyan-500: #2fb6d9;
+  --tj-cyan-400: #55cdeb;
+  --tj-cyan-700: #1b7e9c;
+  --tj-cyan-soft: rgba(47, 182, 217, 0.14);
+  --tj-gold-500: #d6b468;
+  --tj-gold-400: #f1d9a4;
+  --tj-gold-soft: rgba(214, 180, 104, 0.14);
+  --tj-cinnabar-500: #e0503c;
+  --tj-cinnabar-600: #c8382a;
+  --tj-cinnabar-soft: rgba(224, 80, 60, 0.16);
+  --tj-on-accent: #04131c;
+  --tj-on-gold: #1a1408;
+  --tj-on-ok: #04131c;
+
+  /* ---- 语义与严重级 ---- */
+  --tj-sev-critical: #e0503c;
+  --tj-sev-high: #f08a3c;
+  --tj-sev-medium: #d6b468;
+  --tj-sev-low: #4c9be8;
+  --tj-sev-info: #7e93ab;
+  --tj-ok: #3fbf8f;
+  --tj-warn: #e0a63c;
+  --tj-danger: #e0503c;
+  --tj-simulated: #9b7be0;
+
+  /* ---- 图表色序（ECharts 系列色） ---- */
+  --tj-chart-1: #2fb6d9;
+  --tj-chart-2: #d6b468;
+  --tj-chart-3: #e0503c;
+  --tj-chart-4: #3fbf8f;
+  --tj-chart-5: #4c9be8;
+  --tj-chart-6: #9b7be0;
+  --tj-chart-7: #f08a3c;
+  --tj-chart-8: #7e93ab;
+
+  /* ---- 图表派生（网格/提示框/高分屏统一取用） ---- */
+  --tj-chart-grid: rgba(120, 170, 220, 0.14);
+  --tj-chart-grid-strong: rgba(120, 170, 220, 0.26);
+  --tj-chart-grid-soft: rgba(120, 170, 220, 0.08);
+  --tj-chart-tooltip-bg: rgba(7, 12, 21, 0.96);
+  --tj-chart-tooltip-border: rgba(120, 170, 220, 0.28);
+  --tj-chart-tooltip-shadow: rgba(0, 0, 0, 0.45);
+  --tj-chart-label: #f2f8fd;
+
+  /* ---- 控件/焦点/阴影 ---- */
+  --tj-focus-ring: rgba(47, 182, 217, 0.45);
+  --tj-shadow-color: rgba(0, 0, 0, 0.45);
+  --tj-alert-ring: rgba(224, 80, 60, 0.55);
+  --tj-alert-ring-end: rgba(224, 80, 60, 0);
+  --tj-modal-border: rgba(120, 170, 220, 0.22);
+  --tj-input-bg: #0b1322;
+  --tj-skeleton-base: #101b2e;
+  --tj-skeleton-shine: rgba(120, 170, 220, 0.12);
+
+  /* ---- 字体（离线系统栈） ---- */
+  --tj-font-sans: "Noto Sans SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei",
+    "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
+  --tj-font-display: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", serif;
+  --tj-font-mono: "JetBrains Mono", "DejaVu Sans Mono", "Cascadia Mono", Consolas,
+    "SFMono-Regular", monospace;
+
+  /* ---- 形状 ---- */
+  --tj-radius-sm: 3px;
+  --tj-radius-md: 6px;
+  --tj-radius-lg: 10px;
+
+  /* ---- 层级 ---- */
+  --tj-z-dropdown: 100;
+  --tj-z-sticky: 200;
+  --tj-z-drawer: 300;
+  --tj-z-modal: 400;
+  --tj-z-toast: 500;
+  --tj-z-tooltip: 600;
+}
+
+/* ==========================================================================
+ * 皓月霜白（haoyue）— 浅色指挥台：霜白纸面 + 深青墨线
+ * ========================================================================== */
+html[data-theme='haoyue'] {
+  color-scheme: light;
+
+  --tj-bg-0: #eef2f7;
+  --tj-bg-1: #f7f9fc;
+  --tj-bg-2: #ffffff;
+  --tj-bg-3: #eaf0f7;
+  --tj-bg-4: #d9e3ef;
+  --tj-line-1: rgba(24, 52, 82, 0.12);
+  --tj-line-2: rgba(24, 52, 82, 0.22);
+  --tj-line-gold: rgba(146, 102, 24, 0.42);
+  --tj-scrim: rgba(15, 23, 42, 0.42);
+
+  --tj-text-1: #0c1b2c;
+  --tj-text-2: #35495f;
+  --tj-text-3: #5c6f86;
+  --tj-text-4: #8193a8;
+
+  --tj-cyan-500: #0b7695;
+  --tj-cyan-400: #0a6c88;
+  --tj-cyan-700: #07566d;
+  --tj-cyan-soft: rgba(11, 118, 149, 0.12);
+  --tj-gold-500: #916417;
+  --tj-gold-400: #7a5210;
+  --tj-gold-soft: rgba(145, 100, 23, 0.12);
+  --tj-cinnabar-500: #c23b2b;
+  --tj-cinnabar-600: #a62e20;
+  --tj-cinnabar-soft: rgba(194, 59, 43, 0.12);
+  --tj-on-accent: #ffffff;
+  --tj-on-gold: #ffffff;
+  --tj-on-ok: #ffffff;
+
+  --tj-sev-critical: #c23b2b;
+  --tj-sev-high: #b4580f;
+  --tj-sev-medium: #8d6318;
+  --tj-sev-low: #1f66b8;
+  --tj-sev-info: #5e7288;
+  --tj-ok: #167d5c;
+  --tj-warn: #9c650b;
+  --tj-danger: #c23b2b;
+  --tj-simulated: #6a4cc0;
+
+  --tj-chart-1: #0b7695;
+  --tj-chart-2: #a8731b;
+  --tj-chart-3: #c23b2b;
+  --tj-chart-4: #1a8a66;
+  --tj-chart-5: #2f6fc4;
+  --tj-chart-6: #7457c8;
+  --tj-chart-7: #c66a1c;
+  --tj-chart-8: #6f8298;
+
+  --tj-chart-grid: rgba(24, 52, 82, 0.10);
+  --tj-chart-grid-strong: rgba(24, 52, 82, 0.18);
+  --tj-chart-grid-soft: rgba(24, 52, 82, 0.06);
+  --tj-chart-tooltip-bg: rgba(255, 255, 255, 0.98);
+  --tj-chart-tooltip-border: rgba(24, 52, 82, 0.24);
+  --tj-chart-tooltip-shadow: rgba(15, 23, 42, 0.16);
+  --tj-chart-label: #0c1b2c;
+
+  --tj-focus-ring: rgba(11, 118, 149, 0.35);
+  --tj-shadow-color: rgba(15, 23, 42, 0.14);
+  --tj-alert-ring: rgba(194, 59, 43, 0.4);
+  --tj-alert-ring-end: rgba(194, 59, 43, 0);
+  --tj-modal-border: rgba(24, 52, 82, 0.24);
+  --tj-input-bg: #ffffff;
+  --tj-skeleton-base: #e7edf5;
+  --tj-skeleton-shine: rgba(24, 52, 82, 0.08);
+}
+
+/* ==========================================================================
+ * 鎏金玄夜（liujin）— 暖调深色：乌金底 + 琥珀鎏金高光
+ * ========================================================================== */
+html[data-theme='liujin'] {
+  color-scheme: dark;
+
+  --tj-bg-0: #0a0805;
+  --tj-bg-1: #120e08;
+  --tj-bg-2: #19140c;
+  --tj-bg-3: #241d12;
+  --tj-bg-4: #342a19;
+  --tj-line-1: rgba(232, 196, 120, 0.13);
+  --tj-line-2: rgba(232, 196, 120, 0.24);
+  --tj-line-gold: rgba(241, 209, 138, 0.55);
+  --tj-scrim: rgba(6, 4, 2, 0.74);
+
+  --tj-text-1: #f5ecd9;
+  --tj-text-2: #cebda0;
+  --tj-text-3: #9b8b70;
+  --tj-text-4: #6f6250;
+
+  --tj-cyan-500: #dba63e;
+  --tj-cyan-400: #f3ca73;
+  --tj-cyan-700: #a47624;
+  --tj-cyan-soft: rgba(219, 166, 62, 0.15);
+  --tj-gold-500: #f2d58f;
+  --tj-gold-400: #f8e6b8;
+  --tj-gold-soft: rgba(242, 213, 143, 0.14);
+  --tj-cinnabar-500: #d9573c;
+  --tj-cinnabar-600: #b9422c;
+  --tj-cinnabar-soft: rgba(217, 87, 60, 0.16);
+  --tj-on-accent: #1c1305;
+  --tj-on-gold: #1c1305;
+  --tj-on-ok: #08130c;
+
+  --tj-sev-critical: #e05a40;
+  --tj-sev-high: #ee9144;
+  --tj-sev-medium: #e5b95f;
+  --tj-sev-low: #73a7e0;
+  --tj-sev-info: #a09279;
+  --tj-ok: #74b88a;
+  --tj-warn: #e1a744;
+  --tj-danger: #e05a40;
+  --tj-simulated: #b08ae0;
+
+  --tj-chart-1: #e0a63e;
+  --tj-chart-2: #f2d58f;
+  --tj-chart-3: #d9573c;
+  --tj-chart-4: #74b88a;
+  --tj-chart-5: #6fa3dc;
+  --tj-chart-6: #b08ae0;
+  --tj-chart-7: #ea7f3c;
+  --tj-chart-8: #a89880;
+
+  --tj-chart-grid: rgba(232, 196, 120, 0.10);
+  --tj-chart-grid-strong: rgba(232, 196, 120, 0.18);
+  --tj-chart-grid-soft: rgba(232, 196, 120, 0.05);
+  --tj-chart-tooltip-bg: rgba(14, 10, 5, 0.97);
+  --tj-chart-tooltip-border: rgba(232, 196, 120, 0.30);
+  --tj-chart-tooltip-shadow: rgba(0, 0, 0, 0.5);
+  --tj-chart-label: #fbf3e2;
+
+  --tj-focus-ring: rgba(219, 166, 62, 0.42);
+  --tj-shadow-color: rgba(0, 0, 0, 0.5);
+  --tj-alert-ring: rgba(217, 87, 60, 0.5);
+  --tj-alert-ring-end: rgba(217, 87, 60, 0);
+  --tj-modal-border: rgba(232, 196, 120, 0.24);
+  --tj-input-bg: #120e08;
+  --tj-skeleton-base: #19140c;
+  --tj-skeleton-shine: rgba(232, 196, 120, 0.10);
+}
+
+/* ==========================================================================
+ * 青岚碧影（qinglan）— 冷翠深色：碧潭玄底 + 青玉/玉金
+ * ========================================================================== */
+html[data-theme='qinglan'] {
+  color-scheme: dark;
+
+  --tj-bg-0: #04110f;
+  --tj-bg-1: #071a17;
+  --tj-bg-2: #0b2420;
+  --tj-bg-3: #10312b;
+  --tj-bg-4: #17423a;
+  --tj-line-1: rgba(120, 220, 196, 0.12);
+  --tj-line-2: rgba(120, 220, 196, 0.24);
+  --tj-line-gold: rgba(214, 190, 120, 0.42);
+  --tj-scrim: rgba(2, 10, 9, 0.72);
+
+  --tj-text-1: #e6f5f0;
+  --tj-text-2: #a8c9c0;
+  --tj-text-3: #6d9389;
+  --tj-text-4: #4b6b63;
+
+  --tj-cyan-500: #3ec6a8;
+  --tj-cyan-400: #6fdfc4;
+  --tj-cyan-700: #1f8f78;
+  --tj-cyan-soft: rgba(62, 198, 168, 0.14);
+  --tj-gold-500: #d8c37e;
+  --tj-gold-400: #ecdc9f;
+  --tj-gold-soft: rgba(216, 195, 126, 0.13);
+  --tj-cinnabar-500: #e0604c;
+  --tj-cinnabar-600: #c24a36;
+  --tj-cinnabar-soft: rgba(224, 96, 76, 0.16);
+  --tj-on-accent: #03120e;
+  --tj-on-gold: #1b1608;
+  --tj-on-ok: #04120e;
+
+  --tj-sev-critical: #e0604c;
+  --tj-sev-high: #eda05c;
+  --tj-sev-medium: #d8c37e;
+  --tj-sev-low: #63aee6;
+  --tj-sev-info: #82a39a;
+  --tj-ok: #4cc39c;
+  --tj-warn: #e0b25f;
+  --tj-danger: #e0604c;
+  --tj-simulated: #a08be0;
+
+  --tj-chart-1: #3ec6a8;
+  --tj-chart-2: #d8c37e;
+  --tj-chart-3: #e0604c;
+  --tj-chart-4: #6cc4d8;
+  --tj-chart-5: #63aee6;
+  --tj-chart-6: #a08be0;
+  --tj-chart-7: #eda05c;
+  --tj-chart-8: #82a39a;
+
+  --tj-chart-grid: rgba(120, 220, 196, 0.10);
+  --tj-chart-grid-strong: rgba(120, 220, 196, 0.18);
+  --tj-chart-grid-soft: rgba(120, 220, 196, 0.05);
+  --tj-chart-tooltip-bg: rgba(5, 18, 16, 0.97);
+  --tj-chart-tooltip-border: rgba(120, 220, 196, 0.30);
+  --tj-chart-tooltip-shadow: rgba(0, 0, 0, 0.48);
+  --tj-chart-label: #ecf8f4;
+
+  --tj-focus-ring: rgba(62, 198, 168, 0.42);
+  --tj-shadow-color: rgba(0, 0, 0, 0.48);
+  --tj-alert-ring: rgba(224, 96, 76, 0.5);
+  --tj-alert-ring-end: rgba(224, 96, 76, 0);
+  --tj-modal-border: rgba(120, 220, 196, 0.24);
+  --tj-input-bg: #071a17;
+  --tj-skeleton-base: #0b2420;
+  --tj-skeleton-shine: rgba(120, 220, 196, 0.10);
+}
+
+/* ==========================================================================
+ * 密度 / 字号 / 主题切换过渡（html 属性由 appearance store 与 /theme-init.js 写入）
+ * ========================================================================== */
+html {
+  font-size: 16px;
+  --tj-font-scale: 1;
+}
+html[data-density='compact'] {
+  font-size: 14px;
+}
+html[data-font-scale='small'] {
+  --tj-font-scale: 0.94;
+}
+html[data-font-scale='standard'] {
+  --tj-font-scale: 1;
+}
+html[data-font-scale='large'] {
+  --tj-font-scale: 1.08;
+}
+
+/* 主题切换瞬时过渡：只过渡颜色类属性，避免布局抖动；减少动效时禁用 */
+html.tj-theme-switching *,
+html.tj-theme-switching *::before,
+html.tj-theme-switching *::after {
+  transition:
+    background-color 220ms ease,
+    border-color 220ms ease,
+    color 220ms ease,
+    fill 220ms ease,
+    stroke 220ms ease,
+    box-shadow 220ms ease !important;
+}
+html[data-reduce-motion='true'].tj-theme-switching *,
+html[data-reduce-motion='true'].tj-theme-switching *::before,
+html[data-reduce-motion='true'].tj-theme-switching *::after {
+  transition: none !important;
+}
+
+/* 历史短名 token 兼容别名（旧页面/大屏使用 --tj-ink-1..4、--tj-gold、--tj-cinnabar，统一映射到主题变量） */
+:root {
+  --tj-ink-1: var(--tj-text-1);
+  --tj-ink-2: var(--tj-text-2);
+  --tj-ink-3: var(--tj-text-3);
+  --tj-ink-4: var(--tj-text-4);
+  --tj-gold: var(--tj-gold-500);
+  --tj-cinnabar: var(--tj-cinnabar-500);
+}

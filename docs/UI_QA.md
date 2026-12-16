@@ -1,0 +1,703 @@
+# 溯澜 NDR 前端联调与视觉走查报告（UI_QA）
+
+> 任务：T19 前后端全量联调、视觉走查与前端收尾  
+> 日期：2026-12-14 ~ 2026-12-15（Asia/Shanghai）  
+> 环境：Windows 11 / Python 3.14.3 / Node.js / Chromium 无头浏览器（由调试面板驱动）  
+> 后端：`uvicorn app.main:app --host 127.0.0.1 --port 8000`（真实后端 + SQLite `data/ndr.db` 演示种子）  
+> 前端：`npm run dev -- --host 127.0.0.1 --port 5173`（Vite 代理 `/api` 与 `/ws` 到 8000）  
+
+## 1. 结论摘要
+
+| 项目 | 结果 |
+| --- | --- |
+| 路由覆盖 | 27 条路由（4 态大屏 + 23 个控制台页面，含 3 个详情路由 + `/system/host`）全部真实渲染；`/dashboard`、`/capture` 已由占位页替换为真实业务页 |
+| 类型检查 | `npx tsc --noEmit` 通过（exit 0） |
+| 单元测试 | `npx vitest run`：15 个测试文件 / 123 个用例全部通过 |
+| 生产构建 | `rm -rf dist && npm run build` 通过（exit 0）；主包 1,529.99 kB（gzip 416.71 kB），ECharts 分包 770.32 kB |
+| 视觉走查 | 登录页、总览大屏、拓扑、地理态势、攻击链、控制台总览/采集在 1920×1080 与 1440×900 下截图；`overflowX = 0`，无破版 |
+| 本轮修复 | 7 项（含 2 个功能性缺陷：401 引导、严重级环形图百分比；1 个时间范围参数缺陷；采集任务表单、采集 API/页面补齐） |
+| 最小后端适配 | 无（后端契约已满足前端需求；仅在验收备注中记录演示种子 GeoIP 未覆盖 45.83.220.66 的现象） |
+| 未闭环/遗留 | 主 JS 包体积告警（无路由级懒加载）、GeoIP 缺失态在演示种子下恒显示、无头浏览器无法验证真实音频输出（详见 §7） |
+
+## 2. 本轮实现补全（原占位页）
+
+### 2.1 控制台总览 `/dashboard`
+- `frontend/src/pages/dashboard/DashboardPage.tsx`：接入 `GET /api/v1/dashboards/overview?window=`（T78 起缺省为 `realtime` 实时窗口/最近 60 秒、约 3 秒轮询；`1h/6h/24h/7d/30d` 历史窗口按 30 秒轮询，详见 §14）与 `GET /api/v1/system/services`。
+- 6 张 KPI 卡：告警总数、活跃事件、采集流量、风险资产、在线探针、失陷文件；实时条展示 WS 连接状态及 `stats.tick` 的 near-1h 告警数/活跃事件/在线探针/流速率/推送时间。
+- 图表与列表：告警与事件趋势（柱+线）、严重级分布环形图（点击下钻 `/alerts?severity=`）、攻击来源 Top、告警类型 Top、系统健康（数据库/采集/调度器/实时通道/WS 连接数/后端服务及模拟标签）、最新告警、重点事件、Top 风险资产，行点击分别进入 `/alerts/:id`、`/events/:id`、`/assets/:id`。
+- 实时性：订阅 `stats.tick` 更新实时条；订阅 `alert.*` / `incident.*` / `attack_chain.updated` / `capture.status`，900ms 去抖后失效查询；接入失败时显示 `OpsErrorBanner` 并保留上一次成功快照。
+
+### 2.2 采集与解析 `/capture`
+- `frontend/src/pages/capture/`：`CapturePage.tsx` + 7 个页签 `TasksTab` / `InterfacesTab` / `PcapsTab` / `FlowsTab` / `DnsTab` / `TlsTab` / `FilesTab`，以及 `captureUtils.ts`。
+- 顶部 4 张统计卡（会话流总数、PCAP 文件、DNS/TLS/还原文件、运行中任务）来自 `GET /api/v1/capture/stats`；支持 `?tab=tasks|interfaces|pcaps|flows|dns|tls|files` 深链。
+- 采集任务：新建 Modal（演示/旁路/回放模式、网卡、BPF、包上限、时长上限、立即启动；仅回放模式显示回放倍速）、快速回放 PCAP、删除确认、状态过滤；非回放模式隐藏倍速字段。
+- 接口：只读网卡卡片与采集候选标识，说明 live 模式在非 Linux 环境会降级模拟。
+- PCAP 库：上传（multipart）、下载、删除、回放（需 analyst+）。
+- 会话流：时间窗/协议/应用/方向/告警过滤 + 行点击详情 Drawer（协议元数据 JSON、下载会话 PCAP、跳转全流量回溯检索）。
+- DNS / TLS / 还原文件：服务端分页 + 各维度过滤 + 行详情 Drawer；文件下载按后端要求仅 analyst+ 可用（viewer 按钮禁用并提示）。
+- 权限：viewer 只读 Banner；写操作按钮（新建任务/回放/上传/删除/文件下载）按角色禁用；后端 403/409 统一以 `errorMessage` 展示。
+- `frontend/src/api/ops/capture.ts`：补齐 stats/interfaces/tasks/CRUD/replay/pcaps/flows/dns/tls/files 与下载方法及类型。
+
+## 3. 页面可达性与联调结果（1920×1080，管理员 + 只读账号）
+
+判定口径：真实后端数据加载完成（`role=alert` 数量、正文是否含错误态、`documentElement.scrollWidth - innerWidth`）。
+
+| 路由 | 关键验证 | 结果 |
+| --- | --- | --- |
+| `/login` | 表单登录、错误提示、记住用户名、版本号、1440/1920 截图 | 通过 |
+| `/screen/overview` | KPI/趋势/分布/实时告警/风险资产/事件轮播，1920 与 1440 截图 | 通过（溢出 0） |
+| `/screen/topology` | 访问关系图（12 节点/10 关系）、风险节点、流量 Top，双视口截图 | 通过（溢出 0） |
+| `/screen/geo` | 离线 SVG 世界地图、GeoIP 缺失降级卡片、未知位置、演示数据标识，双视口截图 | 通过（溢出 0；降级态见 §7） |
+| `/screen/attack-chain` | 事件选择、Kill Chain 泳道、路径图、节点证据、时间线、事件工作台联动，双视口截图 | 通过（溢出 0） |
+| `/dashboard` | 真实数据 + WS 实时刷新 + 断线重连 + 1440/1920 截图 | 通过 |
+| `/capture` | 7 页签巡检、新建任务表单校验、flows 时间范围修复、viewer 只读门控、详情 Drawer | 通过 |
+| `/detection` | 5 页签巡检（检测概览/IDS 规则/AV 特征/特征库升级/检测引擎） | 通过 |
+| `/events`、`/events/1` | 列表与详情（概览/关联告警/攻击链/时间线/评论），攻击链大屏反向跳转 | 通过 |
+| `/alerts`、`/alerts/1` | 列表筛选与详情；实时创建/删除告警后计数与列表同步 | 通过 |
+| `/search` | 全流量回溯检索页、筛选与空态 | 通过 |
+| `/assets`、`/assets/1` | 列表与详情（画像、关联告警/流量） | 通过 |
+| `/intel` | 5 页签（IOC 库/情报查询/查询记录/情报源配置/沙箱分析）降级标注 | 通过 |
+| `/ai` | AI 对话（SSE 流式、本地降级引擎）、研判洞察（置信度 0–1 归一化）、服务商、用量 | 通过 |
+| `/reports` | 报告中心空态/列表 | 通过 |
+| `/response` | 动作/策略/防火墙设备/厂商支持矩阵；测试/新建/删除模拟设备；`simulated` 标识 | 通过 |
+| `/notifications` | 渠道/路由/投递/播报 4 页签；语音开关与静默时段 | 通过 |
+| `/logs` | 日志接入与条目浏览 | 通过 |
+| `/distributed` | 5 页签（概览/节点/命令/批次/注册令牌） | 通过 |
+| `/network` | 网卡/静态路由/DNS 三页签，演练预览 + 428 确认令牌流程 | 通过 |
+| `/system/host` | 主机实时监控：CPU/每核心/趋势/网络/磁盘/进程/传感器/能力，2 秒串行轮询、暂停、时间窗、错误保留旧数据 | 通过 |
+| `/system` | 设置（分类/密钥掩码）/系统服务（模拟）/主机重启（确认令牌）/GeoIP 四页签 | 通过 |
+| `/system/users` | 管理员可见用户与令牌管理；viewer 访问显示 403 无权限页 | 通过 |
+| `/system/audit` | 管理员可见审计日志；其余角色进入 403 页 | 通过 |
+| `/about` | 版本信息（GET `/version` 回退前端构建版本）、能力开关、平台信息 | 通过 |
+| 未知路径 | 404 页面（返回控制台/进入态势大屏入口） | 通过 |
+
+说明：`/detection`、`/intel`、`/response`、`/notifications`、`/distributed`、`/network`、`/system`、`/ai`、`/system/host` 的深度交互已在各自开发任务中逐项验证（规则导入校验、IOC 批量导入/查询降级、响应动作审批/回放模拟、AI SSE 降级、主机监控暂停/失败保留等）；本轮重新全量巡检了可达性、真实数据加载、无未捕获错误与无横向溢出。
+
+## 4. 关键流程与缺陷修复
+
+### 4.1 401 会话引导（功能性缺陷，已修复）
+- 现象：localStorage 中 access token 失效但 refresh token 仍有效时刷新任意控制台页面，进入 `BOOT FAILED 无法连接后端服务 … 令牌无效` 启动失败页，既不刷新令牌也不跳转登录页。
+- 根因：`authApi.me()` 使用 `retryOn401: false`，且 `apiFetch` 明确排除 `/auth/` 路径；`runBootstrap` 遇到 401 未尝试单飞刷新。
+- 修复：`frontend/src/stores/auth.ts` 新增 `statusOf(err)`；`runBootstrap` 在 `/auth/me` 返回 401 时调用 `refreshSession()` 并重试 `/auth/me`；刷新成功 → `authenticated`；重试仍 401 或刷新 401/403 清空令牌 → `anonymous` → 跳转 `/login?next=...`；网络异常/5xx 保留令牌并进入 `error` 状态（可由启动失败页重试）。
+- 回归测试：新增 `frontend/src/stores/auth.test.ts` 4 个用例（401→刷新成功→authenticated；刷新 401→清空令牌 anonymous；503→error 保留令牌；刷新网络异常→error 保留令牌）。
+- 浏览器复验：注入无效令牌后访问 `/alerts`，自动跳转 `/login?next=%2Falerts`，`tj.auth.tokens = null`；未登录访问 `/capture?tab=tasks` 同样被守卫拦截并登录后回到原地址。
+
+### 4.2 严重级环形图百分比（显示缺陷，已修复）
+- 现象：`/dashboard` 与 `/screen/overview` 的严重级分布图例显示 `高 17 0.8% / 中 4 0.2%`。
+- 根因：`frontend/src/charts/SeverityDonut.tsx` 把 0–1 比例 `pct` 传给按百分数处理的 `formatPercent`。
+- 修复：改为 `formatPercent(pct * 100, 1)`；复验显示 `高 17 81.0%`、`中 4 19.0%`（创建 1 条严重告警时显示 `严重 1 4.5%`）。
+
+### 4.3 采集会话流时间范围校验（功能性缺陷，已修复）
+- 现象：`/capture?tab=flows` 报错 `会话流加载失败：时间范围不得超过 90 天 VALIDATION_ERROR`。
+- 根因：`frontend/src/pages/capture/captureUtils.ts` 的 `recentRangeIso(days)` 按天计算，但 FlowsTab 传入 `24 * 7`（意图为小时），DNS/TLS/Files 传入小时数被当成天数。
+- 修复：统一为小时语义 `recentRangeIso(hours = 24 * 7, now = new Date())`，内部按 `hours * 3_600_000` 计算；复验 flows 返回 34 条、分页正常、详情 Drawer 正常。
+
+### 4.4 采集任务表单（体验修复）
+- `frontend/src/pages/capture/TasksTab.tsx`：非回放模式不再显示禁用的「回放倍速」字段，按模式切换两列/三列栅格；文案 `Bpf` → `BPF`。空名称提交在表单内显示「请填写任务名称」，不写库。
+
+### 4.5 WebSocket 实时推送与断线重连
+- 实时推送：管理员在 `/dashboard` 保持页面打开，通过 API 创建严重级告警（id=22，`C2 通信`，`203.0.113.199 → 10.10.1.21`）：约 1 秒内（900ms 去抖）KPI 变为 `告警总数 22 / 严重 1`，实时条显示 `近 1h 告警 1`、`推送于 刚刚`，最新告警列表首行出现该告警；删除该告警后又自动恢复为 21 条、严重 0。证据：`output/capture/t19-ws-realtime-dashboard-1920.png`。
+- 断线重连：在 `/screen/overview` 停止后端进程（pid 732）后约 3 秒，页脚实时状态变为 `实时通道重连中`（金色），页面出现请求失败 toast 但保留已有画面；重启后端（pid 41724）后约 14 秒内 WebSocket 自动重连成功，状态恢复 `实时通道正常`，无需刷新页面。
+- 说明：Vite 开发代理在后端离线时对 HTTP 返回 500，导致 toast 显示 `HTTP 500`；生产 nginx 环境将返回 502/503，属代理层差异，不影响重连逻辑。
+
+### 4.6 权限与守卫
+- 路由守卫：未登录访问受限路由 → `/login?next=...`，登录后回跳原地址。
+- 403：viewer 访问 `/system/users`（仅 admin）渲染 `403 · FORBIDDEN 此门不对当前角色开启` 页面，含当前角色/所需角色说明、返回总览与切换账号入口；证据：`output/capture/t19-forbidden-403-viewer-1920.png`。
+- 只读角色：`/capture` 顶部只读提示 Banner，所有写操作按钮 `disabled`（新建采集任务、快速回放、删除、上传 PCAP、文件下载等）；viewer 仍可浏览与下载 PCAP。证据：`output/capture/t19-capture-tasks-1920.png` 等。
+
+### 4.7 语音播报开关与版本号
+- 顶栏语音按钮默认 `语音关`（`aria-label=开启语音播报`，`aria-pressed=false`，默认静音）；点击后变为 `语音开`（`aria-label=静音语音播报`，`aria-pressed=true`），持久化键 `tj.ui.broadcastMuted=false`；再次点击恢复静音并写回 `true`。
+- 登录页与大屏/控制台页脚均显示版本号 `v1.0.0`，与 `GET /version` 及前端构建版本一致（`/about` 页核对）。
+- 限制：无头浏览器环境无法试听真实语音输出；本轮验证了开关状态、持久化及播报页联动门控，实际 TTS 音色取决于浏览器/操作系统语音。
+
+### 4.8 视觉走查（1440×900 与 1920×1080）
+以下截图均由本轮真实环境采集（`output/capture/`）：
+
+| 页面 | 1920×1080 | 1440×900 |
+| --- | --- | --- |
+| 登录页 | `t19-login-1920.png` | `t19-login-1440.png` |
+| 总览大屏 | `t19-screen-overview-1920.png` | `t19-screen-overview-1440.png` |
+| 网络拓扑大屏 | `t19-screen-topology-1920.png` | `t19-screen-topology-1440.png` |
+| 地理态势大屏 | `t19-screen-geo-1920.png` | `t19-screen-geo-1440.png` |
+| 攻击链大屏 | `t19-screen-attack-chain-1920.png` | `t19-screen-attack-chain-1440.png` |
+| 控制台总览 | `t19-dashboard-1920.png`、`t19-ws-realtime-dashboard-1920.png` | `t19-dashboard-1440.png` |
+| 采集与解析 | `t19-capture-tasks-1920.png`、`t19-capture-flows-1920.png`、`t19-capture-new-task-modal-1920.png` | `t19-capture-tasks-1440.png`、`t19-capture-flows-1440.png` |
+| 403 无权限页 | `t19-forbidden-403-viewer-1920.png` | — |
+
+走查结论：
+- 所有被测页面在 1440×900 与 1920×1080 下 `documentElement.scrollWidth - innerWidth = 0`；大屏四页在 1440 下摘要/图表/侧栏完整，无裁切或重叠；登录页双视口均居中且底部版本号可见。
+- 视觉语言保持「玄青曜黑 × 东方赛博」：罗盘/星图标识、玻璃拟态面板、青色主操作与金色演示数据徽标、朱砂/琥珀/金色严重级语义色、告警脉冲与实时通道状态点；未出现默认 Admin 模板外观。
+
+## 5. 验收命令与结果
+
+| 命令（工作目录 `frontend`） | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；15 个测试文件，123 个用例通过（含新增 `src/stores/auth.test.ts` 4 例） |
+| `rm -rf dist && npm run build` | exit 0；`index.html 1.04 kB`、`index-CdcEic1n.css 79.61 kB (gzip 14.15 kB)`、`query-CbbixuB7.js 93.96 kB`、`react-BBHkU6wC.js 208.64 kB`、`echarts-L-y0z4Mh.js 770.32 kB`、`index-BrtCxaoc.js 1,529.99 kB (gzip 416.71 kB)` |
+
+## 6. 本轮改动文件
+
+- `frontend/src/pages/dashboard/DashboardPage.tsx`（替换占位，真实总览页）
+- `frontend/src/api/ops/capture.ts`（扩充采集 API 与类型）
+- `frontend/src/pages/capture/CapturePage.tsx`、`TasksTab.tsx`、`InterfacesTab.tsx`、`PcapsTab.tsx`、`FlowsTab.tsx`、`DnsTab.tsx`、`TlsTab.tsx`、`FilesTab.tsx`、`captureUtils.ts`（新建/替换占位）
+- `frontend/src/charts/SeverityDonut.tsx`（百分比缩放修复）
+- `frontend/src/stores/auth.ts`（401 引导自动刷新修复）
+- `frontend/src/stores/auth.test.ts`（新增 4 个回归用例）
+- `docs/UI_QA.md`（本报告）
+
+## 7. 未闭环问题、演示种子现象与限制
+
+1. **主 JS 包体积**：`index-BrtCxaoc.js` 1,529.99 kB（gzip 416.71 kB），Vite 给出 >1500 kB 告警。当前未做路由级 `React.lazy` 拆包，首屏在中低带宽环境加载偏慢；后续可按路由分组懒加载并配置 `manualChunks`。
+2. **GeoIP 演示态**：当前种子数据中 45.83.220.66 未被 6 条演示 GeoIP 记录覆盖，`/screen/geo` 按设计显示「GeoIP 缺失，暂无地图落点 / 未配置 GeoIP」降级态（`geo_source=none`），地图与未知位置面板正常；这不是前端缺陷，需补充 GeoIP 数据或对齐演示种子后即可看到落点与攻击弧线。
+3. **攻击链演示种子结构**：当前演示流量仅覆盖「命令与控制」阶段（13 节点/17 边），故大屏 `/screen/attack-chain` 仅显示单阶段竖列；多阶段泳道/筛选/横向滚动逻辑已在前序任务用 9 阶段造数验证（见 `output/capture/t15-*.png`）。
+4. **后端离线时代理错误码**：Vite 开发代理在后端停止时返回 HTTP 500（toast `请求失败（HTTP 500）`），生产 nginx 预期为 502/503；前端仅按统一错误处理展示，不影响恢复。
+5. **告警自动联动副作用**：创建测试告警会触发后端响应策略自动生成 dry-run `block_ip` 动作及自动播报记录；本轮测试告警已删除并同步清理对应 `response_actions` / `response_action_logs` / `broadcasts` 行，恢复基线（actions 19、broadcasts 30）。
+6. **审计日志**：按不可篡改原则未清理，本轮临时账号（ui_t19_admin / ui_t19_viewer / ui_t19_analyst）产生的登录、查询等审计记录保留在 `audit_logs`（共 317 条）。
+7. **语音播报实际音频**：无头浏览器无法验证扬声器输出，仅验证开关状态、持久化与播报页联动；默认静音，首次开启需用户主动操作。
+8. **历史遗留账号**：`ui_t15`、`ui_t15_admin`（id=2、3，`is_active=0`）为早期任务清理后保留的停用账号，不在本轮范围，未改动。
+9. **环境清理**：本轮启动的后端（pid 732，重启后 41724）与 Vite（cmd 63076 / node 41288）已在收尾时停止；临时 token 文件与开发日志已删除；临时账号及 refresh_tokens 已删除，`users` 恢复为 3 行。
+
+## 8. T48 补充验收（采集健康真实化、任务策略与运行时版本）
+
+> 日期：2026-12-15 12:35 ~ 13:00（Asia/Shanghai）  
+> 环境：Windows 11 / 后端 `uvicorn`（隔离数据目录 `output/capture/t48-tmp`，`NDR_SEED_DEMO=true`）+ Vite 5173  
+> 范围：`frontend/src/**` 页面/组件/测试 + `docs/UI_QA.md`；未修改后端契约与正式 `data/ndr.db`。
+
+### 8.1 实现要点
+- **采集健康真实化**（新增 `captureHealth.ts` / `CaptureHealthPanel.tsx` / `captureHealth.test.ts` / `CaptureHealthPanel.test.tsx`）：`/capture` 顶部健康面板读取公开 `GET /health` 的 `components.capture`，以 15 秒轮询（页面隐藏时暂停），提供「刷新健康」按钮；仅当抓包能力可用、非演示模式、真实旁路任务运行且运行器存活、近 60 秒有收包流量时才判定为 `ready`，否则明确显示 `degraded/unknown` 及原因，不把模拟状态伪装为正常。面板展示模式（演示/实时）、活动任务/运行中实时任务、运行器存活、监听网卡、近期收包（60 秒）、抓包能力（平台/原因码）、原因标签与处置指引（`non_linux_platform`、`demo_mode`、`no_live_task`、`no_raw_socket_permission`、运行器/任务异常、无近期收包、能力不可用等 17 类原因码均有中文说明与操作建议）；空库与降级态下提供「创建采集任务」「前往 PCAP 回放」入口。
+- **Dashboard 健康卡**：`DashboardPage.tsx` 系统健康区改用 `/health` 实时组件状态（数据库、调度器、event_bus、采集解析、实时通道），并内嵌采集健康摘要（模式、降级原因码、服务管理入口）。
+- **任务 `auto_start` 与 `restart_policy`**（`TasksTab.tsx` / `CapturePage.tsx` / `captureUtils.ts` / `api/ops/capture.ts` / `types/api.ts`）：新建任务表单提供 `restart_policy` 选择（未指定时由后端默认 `none`，界面明示）与「创建后立即启动」开关；编辑运行中/等待中任务时，名称禁用并提示只允许修改 `restart_policy`，已完成/失败任务可编辑名称与策略；提交按后端 schema 发送（非 live 模式不发送 `interface`）。
+- **运行时版本展示**（`lib/version.ts` / `components/RuntimeVersion.tsx` / `AppSidebar.tsx` / `LoginPage.tsx` / `AboutPage.tsx`）：统一优先读取 `GET /version` 的 `version` 与 `build`，失败时回退前端构建版本并隐藏 `build`；登录页品牌区、登录卡底部、侧栏底部、`/about` 页均展示运行时版本（`v1.0.0 build dev`），`data-version-source` 区分 `runtime` / `fallback`。
+- **契约说明（非前端缺陷）**：后端 `capture/service.py` 的 `start_task` 会将显式启动的任务 `restart_policy` 置为 `on_boot`（用于服务重启恢复运行中的实时任务）。因此本环境以 `auto_start=true` 创建的 demo 任务启动后立即完成并回显「随服务恢复」，属后端既定语义；前端按后端返回展示并允许编辑为 `none`。
+
+### 8.2 自动化验证（工作目录 `frontend`）
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**23 个测试文件 / 223 个用例全部通过**（新增 `RuntimeVersion.test.tsx` 6 例、`captureHealth.test.ts` 18 例、`CaptureHealthPanel.test.tsx` 7 例、`TasksTab.test.tsx` 7 例；修复了 `RuntimeVersion.test.tsx` 中闭包变量类型收窄与 `captureHealth.test.ts` 旧格式健康夹具的类型断言） |
+| `rm -rf dist && npm run build` | exit 0；`dist/index.html 1.19 kB (gzip 0.70 kB)`、`index-Zq9MqaBi.css 89.74 kB (gzip 16.06 kB)`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-L-y0z4Mh.js 770.32 kB`、`index-DDyxj3dm.js 1,703.62 kB (gzip 465.17 kB)`；主包 >1500 kB 告警仍在 |
+
+### 8.3 真实后端端到端证据（1920×1080，admin 登录）
+- **登录页**：`v1.0.0 build dev` 同时显示于品牌区（`data-testid="login-brand-version"`）与登录卡底部（`login-card-version`）；无横向溢出。
+- **`/dashboard`**：侧栏版本为 `Sulan NDR v1.0.0 build dev`（`data-version-source=runtime`、`data-build=dev`）；系统健康区显示真实 `/health` 状态（数据库 ok、调度器 running、event_bus ok、采集解析 降级运行、实时通道 unknown）与采集健康降级摘要：`模式 demo · 原因：当前平台不支持 AF_PACKET 实时抓包、演示模式已启用、未运行实时采集任务 non_linux_platform/demo_mode/no_live_task`。
+- **`/about`**：版本号 `v1.0.0（运行时）`、构建编号 `dev`、API 版本 `v1`、Python `3.14.3`、启动时间与平台数据目录正常展示。
+- **`/capture` 采集健康**：`capture-health-panel` 为 `data-health-status="degraded"`，显示当前平台 `windows` 不支持 AF_PACKET 实时抓包、演示模式已启用、无实时任务三条原因码与三条处置指引；按钮「创建采集任务」「前往 PCAP 回放」可点击；无控制台运行时错误（`window.__t48errs=[]`，含 `/about → /capture → /dashboard` 的 SPA 导航与 error / unhandledrejection / console.error 钩子）。
+- **任务创建/策略**：经健康面板「创建采集任务」以默认 demo 模式 + 勾选立即启动创建「T48 验收-演示采集」→ 任务 #3 启动即完成并显示「随服务恢复」；编辑改 `restart_policy=none` 成功、显示「不自动恢复」；再创建「T48 验收-运行中演示」(#4) 亦立即完成；取消勾选立即启动创建「T48 验收-待启动演示」(#5) → 行显示「待启动 · 不自动恢复 · 仅可改策略 · 0 包」，编辑时名称禁用、仅 `restart_policy` 可改，改为 `on_boot` 保存成功并显示「待启动 · 随服务恢复 · 仅可改策略」。
+- **主题联动回归**：停留在 `/capture` 不刷新页面，经顶栏 `appearance-menu-trigger` 依次切换 `liujin → haoyue → qinglan → xuanqing`，四套主题均即时生效，采集健康面板保持 `degraded`，`window.__t48keep` 标记保留、无横向溢出/无告警/无错误，证明页面增量未破坏 t45 主题体系与图表联动。
+- **多视口**：1366×768、1440×900、1920×1080 下 `/login`、`/dashboard`、`/about`、`/capture` 均 `documentElement.scrollWidth - innerWidth = 0`、`main` 容器 `overflowX = 0`、无 `role=alert` 错误、无 error boundary；所有视口中侧栏版本均为 `Sulan NDR v1.0.0 build dev`。
+- **网络**：E2E 期间网络采集（`t48-e2e`）过滤 `statusClass=4xx/5xx` 与 `failed` 均为 0 条。
+
+### 8.4 本轮截图（`output/capture/`）
+
+| 文件 | 说明 |
+| --- | --- |
+| `t48-login-version-1920.png` | 登录页双处版本 `v1.0.0 build dev` |
+| `t48-dashboard-health-1920.png` | 总览页真实系统健康与采集健康摘要 |
+| `t48-capture-health-degraded-1920.png` | 采集页健康面板（degraded + 原因 + 指引） |
+| `t48-capture-liujin-1920.png` / `t48-capture-haoyue-1920.png` | 采集页鎏金玄夜 / 皓月霜白主题即时切换 |
+| `t48-capture-1440.png` / `t48-capture-1366.png` | 采集页 1440 / 1366 视口（健康网格无溢出） |
+| `t48-dashboard-1440.png` | 总览页 1440 视口 |
+
+### 8.5 残余风险与限制
+1. **真实 Linux live-ready 路径未验**：本机为 Windows，无法产生真实 `raw_capture=true` + 运行中 live 任务 + 近期收包流量；`ready` 判定由单元测试覆盖，真实 Linux 旁路采集需在具备 `CAP_NET_RAW` 的 Linux 主机上另行验证。
+2. **demo 任务启动即完成**：demo 模式任务启动后立即完成，无法用于验证运行中任务暂停/恢复/停止的生命周期；`restart_policy` 的「随服务恢复」回显来自后端 `start_task` 的既定行为，真实 live 任务需 Linux 环境验证。
+3. **主包体积**：`index-DDyxj3dm.js` 为 1,703.62 kB（gzip 465.17 kB），构建仍有 >1500 kB 告警；路由级懒加载与图表按需拆包列为后续优化项（不阻塞本轮验收）。
+4. **测试夹具类型**：`captureHealth.test.ts` 对旧格式 `capture: "ok"` 使用 `as unknown as HealthStatus` 以保留对历史格式的防御性断言，属测试数据构造，不涉及生产逻辑。
+5. **清理**：本轮隔离目录 `output/capture/t48-tmp`、`t48-*.log`、`t48-health.json`、临时进程与端口均已清理；正式 `data/ndr.db` 与 `admin` 状态未改动。
+## 9. T54 补充验收（AI 研判入口、本地语音与静默时段、主机监控文案、探针部署指南）
+
+> 日期：2026-12-15 14:50 ~ 15:45（Asia/Shanghai）  
+> 环境：Windows 11 / 后端 `uvicorn`（隔离数据目录 `output/capture/t54-tmp`，`NDR_SEED_DEMO=true`，`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`，临时管理员 `admin` 与只读用户 `t54_viewer`）+ Vite 5173  
+> 范围：`frontend/src/**` 前端页面/组件/测试 + `docs/UI_QA.md`；未修改后端契约、部署脚本与正式 `data/ndr.db`。
+
+### 9.1 实现要点
+- **AI 研判入口与 URL 预填**（新增 `lib/aiLinks.ts`；修改 `AlertDetailPage.tsx`、`AlertDetailView.tsx`、`EventDetailPage.tsx`、`InsightsTab.tsx`）：告警详情与事件详情页头新增「AI 研判」按钮（`minRole=analyst`，viewer 自动禁用并提示），分别跳转 `/ai?tab=insights&kind=alert_triage&ref_type=alert&ref_id=<id>` 与 `incident_triage/incident/<id>`。`InsightsTab` 解析 URL 预填生成洞察弹窗（类型/关联对象/对象 ID）、提示来源并清空地址栏参数（`replace`），不自动提交；缺失/非法参数自动回退并给出提示；手动新增流程保持原样。
+- **AI 无服务商引导与出站选项**（新增 `AiModelGuide.tsx`；修改 `AiPage.tsx`、`ProvidersTab.tsx`）：`/ai` 顶部常驻模型指引卡，未配置外部服务商时展示「尚未接入外部大模型：当前使用本地规则引擎降级运行」、DeepSeek / 通义千问 DashScope / 本地 Ollama / 内网 vLLM 四个 OpenAI 兼容示例与直达服务商按钮；配置后可显示当前默认服务商并跳转对话。`ProvidersTab` 将 `allow_local`（仅本机回环）与 `allow_private`（内网地址）做成复选项，默认关闭；保存时强制写入布尔值并保留高级 JSON 中的其余字段（如 `extra_headers`），API Key 仅写不读。
+- **本地浏览器语音播报**（新增 `lib/tts.ts`、`hooks/useLocalTts.ts`、`lib/tts.test.ts`；修改 `BroadcastsTab.tsx`、`screen/hooks.ts`）：基于 `window.speechSynthesis` 与 `SpeechSynthesisUtterance` 枚举本机音色（优先 zh-CN/中文）、支持 `voiceschanged` 刷新、音色列表、语速 0.7–1.6、音量 0–1，偏好持久化到 `localStorage['tj.ui.tts']` 并跨标签同步；不支持语音合成/无音色/无中文音色均给出降级提示而不报错。`BroadcastsTab` 新增「本地语音」弹窗：复用顶栏/队列的自动播报偏好 `tj.ui.broadcastMuted`（默认静音），展示服务端 `features.tts_enabled` 约束说明，提供音色下拉、语速/音量滑块、试听「溯澜 NDR 语音播报测试」与恢复默认；`useScreenTts` 与手动播报/重播共享同一偏好。
+- **可复用静默时段编辑器**（新增 `lib/quietHours.ts`、`components/ops/QuietHoursEditor.tsx` 与单测；修改 `SystemSettingsTab.tsx`、`BroadcastsTab.tsx`、`RoutesTab.tsx`）：组件包含启用开关、`input[type=time]` 起止时间、常用 IANA 时区下拉（支持未知时区回显与合法性校验）、放行优先级（不例外/仅紧急 urgent/高及以上 high）、跨午夜与当前生效摘要、保存/重置、校验错误与只读态。`/system?tab=settings` 的 `broadcast.quiet_hours` 由 JSON 文本框替换为该组件，仍保存同一 JSON 结构；`BroadcastsTab` 新增「静默时段」Drawer（admin 可编辑保存并刷新，viewer 只读展示服务端配置）；`RoutesTab` 静默时段改为时间输入、时区下拉/输入兼容、放行优先级完整，不破坏既有路由载荷。
+- **主机监控降级横幅**（修改 `HostMonitorPage.tsx` 与单测）：横幅改为「部分主机监控指标不可用（降级运行）」，明确这些是主机监控指标（如虚拟机温度、风扇传感器等）不可用或平台限制，不影响流量采集与威胁检测，并给出前往 `/capture` 查看流量采集健康的链接；保留 `limitations`/`notes` 与 `data-testid=host-degraded-banner`。
+- **分布式探针部署指南**（新增 `pages/distributed/deployGuide.ts`、`DeployGuideDrawer.tsx` 与单测；修改 `api/ops/distributed.ts`、`DistributedPage.tsx`）：`/distributed` 新增「部署指南」按钮与 Drawer，从 `GET /api/v1/distributed/probe-deploy-info` 读取版本、架构包名与安装栈，按「创建注册令牌 → 下载对应架构探针包并 scp → 解包并以当前中心地址安装（含自签 CA / `--insecure` 说明）→ 上线确认」分步展示；命令使用当前页面 origin，支持 x86_64/aarch64 切换与复制；接口失败时显示错误、文档指引与重试，不编造包名或命令。
+
+### 9.2 自动化验证（工作目录 `frontend`）
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**30 个测试文件 / 274 个用例全部通过**（新增 `aiLinks.test.ts` 12 例、`tts.test.ts` 10 例、`quietHours.test.ts`、`deployGuide.test.ts` 5 例、`DeployGuideDrawer.test.tsx` 3 例、`QuietHoursEditor.test.tsx` 4 例、`HostMonitorPage.test.tsx` 2 例） |
+| `rm -rf dist && npm run build` | exit 0（built in 9.38s）；`dist/index.html 1.19 kB`、`index-BuSJZT6l.css 91.00 kB (gzip 16.21 kB)`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-L-y0z4Mh.js 770.32 kB`、`index-BVrSUb7A.js 1,761.67 kB (gzip 483.26 kB)`；主包 >1500 kB 告警仍在 |
+
+### 9.3 真实后端端到端证据（隔离后端 + Chromium 调试浏览器）
+- **告警 AI 研判**：`/alerts/1` 点击 `data-testid=alert-ai-triage` → `/ai?tab=insights`，预填弹窗 `insight-kind=alert_triage`、`ref-type=alert`、`ref-id=1`，提示「已从详情页预填：告警研判 · 告警 #1。确认信息后点击「生成洞察」才会开始生成。」，未自动提交，地址栏预填参数已清；列表保持 1 条洞察。
+- **事件 AI 研判**：`/events/1` 点击 `data-testid=event-ai-triage` → 预填 `incident_triage/incident/1`，未自动提交。
+- **AI 引导与服务商出站配置**：清空服务商时 `ai-model-guide[data-state=setup]` 展示四类 OpenAI 兼容示例与「前往服务商配置模型」按钮，点击进入 `/ai?tab=providers`；新增「T54 本地兼容测试」（OpenAI 兼容、Base URL `http://127.0.0.1:11434/v1`、模型 `qwen2.5:7b`、API Key `sk-t54-secret`），勾选 `provider-allow-local`、`provider-allow-private`，高级配置填 `{"extra_headers":{"X-T54":"1"},"x_custom":"keep"}` → 创建成功；数据库 `ai_providers.config` 同时保留 `extra_headers`、`x_custom`、`allow_local=true`、`allow_private=true`，响应不回显 API Key；配置后引导卡进入 `ready` 态（截图含皓月霜白 1440 视口）。
+- **本地语音弹层**：`/notifications?tab=broadcasts` 打开「本地语音」弹窗，说明无需配置 TTS 服务；自动开关默认关闭并与顶栏语音按钮、`localStorage['tj.ui.broadcastMuted']` 双向同步；选择音色（如 Microsoft Huihui）、语速 1.25、音量 0.7 后 `localStorage['tj.ui.tts']` 持久化；点击试听调用 `speechSynthesis.speak`（`speechSynthesis.speaking=true`），无错误/无 `role=alert`。
+- **静默时段（管理员）**：`/notifications?tab=broadcasts` 打开「静默时段」Drawer，设置启用、`23:30`–`06:30`、`Asia/Tokyo`、放行 `high` 并保存成功，DB `broadcast.quiet_hours` 与摘要「每日 23:30 至次日 06:30（跨午夜），时区 Asia/Tokyo；放行高（high）及以上优先级广播」一致；`/system?tab=settings` 「告警播报」分类同步显示同一编辑器与值，TTS 开关仍正常；`/notifications?tab=routes` 编辑路由静默时段（`23:15`/`06:45`/`Asia/Tokyo`/`urgent`）保存成功并可回填。
+- **静默时段（只读用户）**：`t54_viewer` 打开 Broadcasts 静默 Drawer 显示「只读：仅管理员可修改静默时段」，所有控件 disabled、无保存按钮、读取管理员保存值；`/system?tab=settings` 的静默编辑器同样禁用并提示只读，无 `role=alert`。
+- **主机监控文案**：`/system/host` 降级横幅显示「部分主机监控指标不可用（降级运行）」「以上为主机监控指标（如虚拟机温度、风扇传感器等）不可用或平台限制，不影响流量采集与威胁检测。前往采集与解析查看流量采集健康」、`/capture` 链接与 `limitations`；5 个 ECharts 图与进程/传感器数据正常渲染。
+- **部署指南**：`/distributed` 打开 Drawer，读取真实 `probe-deploy-info`：`Sulan NDR Probe`、版本 `1.0.0`、构建 `dev`、当前中心 `http://127.0.0.1:5173`、四步命令与 `sulan-probe-1.0.0-linux-x86_64.tar.gz`，切 aarch64 后包名/scp/解包命令同步变化；「前往注册令牌」跳 `/distributed?tab=tokens`；在令牌页签发临时令牌成功（明文仅弹窗展示一次）。（T72 更正：该记录为 T53 当时的 tar.gz 形态；自 T64 起正式包为 `.zip`，T72 已将 `probe-deploy-info` 同步为 `.zip` 与 `python3 -m zipfile -e` 解压命令，最终实机验证见 `docs/UI_QA.md` T72 节。）
+- **四主题 × 三视口回归矩阵**：对 `xuanqing/haoyue/liujin/qinglan` × `1366×768 / 1440×900 / 1920×1080` × 5 个关键页面（`/dashboard`、`/ai?tab=insights`、`/notifications?tab=broadcasts`、`/system/host`、`/distributed`）共 60 次页面加载检查：主题持久化与 `data-theme` 一致、`documentElement.scrollWidth` 与 `main` 无横向溢出、目标内容加载完成、`role=alert` 为 0。
+- **四主题 × 三视口弹层回归矩阵**：4 类弹层（洞察预填 Modal、本地语音 Modal、静默时段 Drawer、部署指南 Drawer）× 12 主题/视口组合共 48 次打开检查：弹层矩形均在视口内、内部无横向溢出、页面无横向溢出、无 `role=alert`。
+- **SPA 运行时错误钩子**：在 `xuanqing` 1920 视口挂载 `window error / unhandledrejection / console.error` 钩子后，经侧栏 SPA 导航 `/system/host → /ai → /notifications → /distributed`，`window.__t54errs` 为空、无 `role=alert`、主内容正常渲染。
+
+### 9.4 本轮截图（`output/capture/`）
+
+| 文件 | 说明 |
+| --- | --- |
+| `t54-alert-ai-prefill-1920.png` / `t54-event-ai-prefill-1920.png` | 告警/事件详情跳转 AI 研判后的 URL 预填弹窗（未自动提交） |
+| `t54-ai-guide-setup-1920.png` | 未配置外部服务商时的 AI 模型引导卡（setup） |
+| `t54-ai-guide-haoyue-1440.png` | 皓月霜白 1440 视口下 AI 引导卡（配置后 ready 态） |
+| `t54-ai-provider-created-1920.png` | 新增本地兼容服务商与出站选项保存成功 |
+| `t54-broadcast-local-voice-1920.png` / `t54-broadcast-voice-qinglan-1366.png` | 本地语音设置弹窗（1920 默认主题 / 1366 青岚主题） |
+| `t54-broadcast-quiet-drawer-1920.png` | Broadcasts 静默时段 Drawer（管理员可编辑） |
+| `t54-system-quiet-hours-1920.png` | `/system` 告警播报分类中的可视化静默编辑器 |
+| `t54-routes-quiet-time-1920.png` / `t54-routes-quiet-saved-1920.png` | 路由静默时段时间/时区/优先级输入与保存回填 |
+| `t54-host-degraded-banner-1920.png` / `t54-host-banner-1366.png` | 主机监控降级横幅新文案与 `/capture` 链接（1920 / 1366） |
+| `t54-distributed-deploy-guide-1920.png` / `t54-deploy-guide-liujin-1440.png` | 探针部署指南 Drawer（x86_64、aarch64 切换；鎏金玄夜 1440） |
+| `t54-viewer-quiet-readonly-1920.png` / `t54-viewer-system-quiet-readonly-1920.png` | viewer 只读查看 Broadcasts 静默 Drawer 与系统设置编辑器 |
+
+### 9.5 残余风险与限制
+1. **部署指南错误态仅单测覆盖**：浏览器内用 `window.fetch` 覆盖制造 `probe-deploy-info` 失败未生效（Drawer 使用已缓存查询，仍显示真实数据）；错误提示、文档指引与重试由 `DeployGuideDrawer.test.tsx` 覆盖，未在浏览器中强制造接口失败。
+2. **真实音频输出未验证**：无头 Chromium 中试听使 `speechSynthesis.speaking=true` 且无异常，但无法确认扬声器实际发声；音色与偏好选择/持久化已验。
+3. **真实外部大模型推理未验证**：临时服务商指向不存在的 `127.0.0.1:11434`，仅验证了出站选项与高级 JSON 持久化、API Key 不回显及引导卡状态切换；未验证真实 LLM 连通性（临时库随本轮清理删除）。
+4. **主包体积**：`index-BVrSUb7A.js` 1,761.67 kB（gzip 483.26 kB），构建仍有 >1500 kB 告警；路由级懒加载与图表按需拆包仍是后续优化项。
+5. **HostMonitorPage 尾段重建**：本轮编辑中该文件尾段被工具截断，已依据原逻辑重建并由 `HostMonitorPage.test.tsx` 与浏览器实测复核（5 个图表、进程与传感器区域渲染正常）；后续改动建议整体替换而非局部大范围编辑。
+6. **清理**：本轮隔离目录 `output/capture/t54-tmp`、临时 `t54-*.log` 与临时进程均已清理；正式 `data/ndr.db` 与 `admin` 状态未改动。
+
+## 10. T62 补充验收（控制台总览实时窗口与常驻实时状态区）
+
+> 日期：2026-12-15 17:25 ~ 17:48（Asia/Shanghai）  
+> 环境：Windows 11 / 后端 `uvicorn`（隔离数据目录 `output/capture/t62-tmp/data`，`NDR_SEED_DEMO=true`，`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`；隔离库管理员临时补丁 `must_change_password=0`）+ Vite 5173  
+> 范围：`frontend/src/pages/dashboard/**`、共享实时组件/工具（`pages/screen/realtime.ts`、`components/RealtimeStatusBar.tsx`、`RealtimeStatusPanel.tsx`）、对应单测与 `docs/UI_QA.md`；未修改后端契约、部署脚本与正式 `data/ndr.db`。
+
+### 10.1 实现要点
+- **时间窗扩展**：`/dashboard` 复用 `SCREEN_WINDOWS`，新增「实时」（`window=realtime`，后端解释为最近 60 秒）；窗口状态与 URL `?window=` 同步。实时窗口约每 3 秒轮询 `GET /api/v1/dashboards/overview?window=realtime`（尊重响应 `meta.refresh_after_ms`，限制在 2–10 秒区间），非实时窗口保持 30 秒轮询；页面隐藏暂停、失败指数退避（上限 30 秒）、切换窗口/卸载通过 `AbortSignal` 取消旧请求。WebSocket `stats.tick` / `alert.created` / `incident.*` 仍触发查询失效（约 900ms 合并）。
+- **常驻实时状态区**（`DashboardRealtimeStatus.tsx` 复用 `RealtimeStatusPanel`）：每 3 秒轮询 `GET /api/v1/dashboards/realtime-status`，展示实时/降级状态与 `degraded_reasons` 中文说明、采集状态（任务/网卡/收包/degraded 原因）、WebSocket 可用与连接数、探针在线/总数、最近 60 秒流量速率（bps、流/分、包、pps）、新增/严重/高危告警、活跃事件、最新告警时间；0 与缺失（`—`）区分；不绘制无数据 Sparkline。
+- **新鲜度与降级**：页面头部与状态区均显示「最后更新 HH:MM:SS · 距今 x 秒」，每秒本地跳秒；超过 10 秒未更新或请求失败时保留上次成功快照，切换为「数据陈旧 / 连接中断」样式，不显示「实时」；加载阶段显示骨架不闪假数字；减少动效下不脉冲。状态摘要通过 `role=status aria-live=polite` 播报，详情明细不进入实时播报区。
+
+### 10.2 自动化验证（工作目录 `frontend`）
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**38 个测试文件 / 359 个用例全部通过**（新增 `pages/dashboard/realtimeDashboard.test.ts` 9 例、`pages/dashboard/DashboardRealtimeStatus.test.tsx` 14 例；包含 3s/30s 轮询切换、隐藏暂停、失败退避、WS 失效合并、live/degraded/stale/error/loading 各态、0/缺失、aria 与减少动效） |
+| `rm -rf dist && npm run build` | exit 0（2665 modules）；`index-CmvJnhsw.css 94.03 kB`、`query-*.js 93.96 kB`、`react-*.js 208.65 kB`、`echarts-L-y0z4Mh.js 770.32 kB`、`index-I2BA_QSH.js 1,820.11 kB`；主包 >1500 kB 告警仍在 |
+
+### 10.3 真实后端端到端证据（隔离后端 + Chromium 调试浏览器）
+- **默认实时窗口（T78 后；T62 当时默认为 24h）与加载骨架**：`/dashboard` 无 `?window` 时默认请求 `window=realtime` 并显示实时状态骨架，约 3–4 秒后转为「降级」；`documentElement.scrollWidth == innerWidth == 1920`，无未捕获错误。T78 的默认窗口验收见 §14。
+- **切实时窗口与请求 URL**：真实点击 `[data-testid=dashboard-window-realtime]` 后 URL 变为 `/dashboard?window=realtime`，按钮 `aria-pressed=true`；网络事件确认最新请求为 `GET /api/v1/dashboards/overview?window=realtime` 200。新鲜度时间逐秒跳动（17:38:48 → 51 → 52）。
+- **轮询节奏**：`overview?window=realtime` 响应间隔约 3028/1994/3027/2302/3050/2002 ms；`realtime-status` 约 3030/2314/3049/1991/10154/3025/637/3037/1994 ms（3 秒轮询叠加 WS 触发失效；其中一次约 10 秒为页面/采样暂停窗口）。
+- **WS 事件驱动刷新**：页面内通过 API 注入 `POST /api/v1/alerts`（`T62 实时状态注入告警`，`severity=critical`）→ 201；500ms 内实时状态区新增告警 0→1（严重 1）、KPI 告警总数 1/待处置 1/严重 1，页面头部与状态区新鲜度同步更新。
+- **流量速率**：注入会话流 `POST /api/v1/capture/flows`（TCP/HTTPS，双向共 6144 字节、60 包）→ 201；4.2 秒后状态区显示 819 bps、1 流/分、1 流、60 包、1 pps；KPI 采集流量 6 KB。
+- **后端中断与陈旧态**：终止隔离后端后 3 秒内状态区变为「连接中断」，描述为「实时状态接口请求失败，保留上次快照；最后更新 17:42:37 · 距今 5 秒」，头部显示「更新失败 · 数据陈旧」，KPI 旧值（告警 1、819 bps、新增告警 1）保留；持续采样至 42 秒保持稳定、无未捕获错误；顶栏显示「重连中」，内容区显示「总览刷新失败，已保留上次成功快照」错误条与重试按钮。
+- **后端恢复**：用相同隔离环境重启后端后未刷新页面，约 18 秒自动恢复为「降级」态，新鲜度回到「距今 0 秒」，旧错误条消失，无未捕获错误。
+- **四主题 × 三视口矩阵**：`xuanqing / haoyue / liujin / qinglan` × `1366×768 / 1440×900 / 1920×1080` 共 12 格加载 `/dashboard?window=realtime`：全部 `docW=innerW`、`docH=innerH`、无横向溢出、无页面级崩溃、实时窗口 `aria-pressed=true`、状态摘要 `role=status aria-live=polite` 正常；深色/浅色背景色与四主题 token 一致（玄青曜黑 `rgb(7,12,21)`、皓月霜白 `rgb(238,242,247)`、鎏金玄夜 `rgb(10,8,5)`、青岚碧影 `rgb(4,17,15)`）；两格瞬时处于加载骨架后自动恢复。
+
+### 10.4 本轮截图（`output/capture/`，共 17 张）
+
+| 文件 | 说明 |
+| --- | --- |
+| `t62-dashboard-1920-default.png` | 24h 默认窗口 + 实时状态区（降级） |
+| `t62-dashboard-realtime-1920.png` | 实时窗口（注入告警前、0 值空态） |
+| `t62-dashboard-realtime-injected-1920.png` | WS 推送后新增严重告警 1、KPI 告警 1 |
+| `t62-dashboard-realtime-traffic-1920.png` | 注入会话流后 819 bps / 1 流/分 / 60 包 |
+| `t62-dashboard-realtime-backend-down-1920.png` | 停后端后的「连接中断」、数据陈旧与旧快照保留 |
+| `t62-dashboard-{1366,1440,1920}-{xuanqing,haoyue,liujin,qinglan}.png` | 四主题 × 三视口回归矩阵（12 张） |
+
+### 10.5 残余风险与限制
+1. **Windows 演示环境固定为降级态**：Windows 平台无 AF_PACKET 实时抓包，且演示模式开启，`/dashboards/realtime-status` 返回 `degraded`（`non_linux_platform / demo_mode / no_live_task`），因此浏览器 E2E 只验证到 `degraded` 及失败/恢复态；`live` 分支由单测覆盖，未在真实 Linux 抓包环境实机验证。
+2. **WS 推送与轮询叠加**：`stats.tick`（约 5 秒）与查询失效机制会让实时窗口出现约 2–3 秒间隔的额外请求；非实时窗口也可能被 WS 事件提前刷新，但轮询兜底仍为 30 秒。
+3. **隐藏暂停/减少动效/退避仅单测覆盖**：浏览器内未逐项切换 `prefers-reduced-motion` 或页面隐藏状态验证；这些分支由新增及既有单测覆盖。
+4. **重启后的数据变化**：恢复测试中后端重启会重新执行演示种子，KPI 数值由 1 回到 0；属隔离后端生命周期行为，不是前端数据残留。
+5. **清理**：本轮隔离目录 `output/capture/t62-tmp`、临时后台进程与端口均已清理；保留 `output/capture/t62-*.png` 17 张；正式 `data/ndr.db` 与 `admin` 状态未改动。
+
+---
+
+## 11. T63 前端健壮性与共享 EChart 修复（2026-12-15）
+
+### 11.1 改动要点
+- **共享 `EChart` 根治 `removeChild` 崩溃**：`frontend/src/charts/EChart.tsx` 为 ECharts 保留专用宿主 div，loading 骨架与空态改由独立绝对定位覆盖层渲染（不再与 React 子节点共用同一容器）；`chart.dispose()` 只在组件卸载或显式 `theme` prop 变化时调用，loading/empty/chart 状态切换不再销毁/清空 React 管理的 DOM。`ScreenChart` 的 key 包装保留为额外保险。
+- **`PageErrorBoundary` 重试与路由复位**：新增 `resetKey` 变化自动清错并重挂载 (`renderKey`)，重试按钮真正重挂载子树；`showDetails` 错误详情默认仅开发环境显示并支持折叠，生产环境不泄露异常细节；`AppLayout` 以路由位置作为 `resetKey`。
+- **数组/字符串字段系统加固**：新增 `frontend/src/lib/arrays.ts`（`asArray` / `asRecord` / `asText` / `asStringArray` / `asNumber`），并应用到 `DataTable`（过滤 null 行与安全 columns/pageSizes）、`Chips`（IocChip 空白/缺失值）、`Timeline`、`CodeBlock`（非字符串 code）、`RealtimeStatusBar`（reasons 缺失）、`DashboardPage`、`IdsRulesTab`（pattern / pattern_type）、`SandboxTab`（embedded.hashes 等 IOC 与 timeline）、`LookupTab`、`IocTab`、`TlsTab`、`TasksTab`、`FirewallsTab`、`VendorsTab`（supported_actions / capabilities 归一化、空能力回落完整默认动作集）、`vendorUtils` 等。
+
+### 11.2 自动化验证（工作目录 `frontend`）
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**46 个测试文件 / 384 个用例全部通过**（较 T62 基线 38/359 新增 8 个测试文件、25 个用例：`lib/arrays` 5、`PageErrorBoundary` 5、`EChart` 4、`domainRobustness` 4、`IdsRulesTab` 2、`SandboxTab` 1、`ResponseTabs.robustness` 2、`RealtimeStatusBar.reasons` 1，另有 `TasksTab` 删除流程 1、`vendorUtils` 1） |
+| `rm -rf dist && npm run build` | exit 0（2666 modules）；`index-D5ui_FJ4.css 94.05 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-DwOhmUmk.js 1,823.26 kB`；仅 chunk 体积提示 |
+
+### 11.3 隔离真实后端浏览器验证（Windows 演示种子，1440×900）
+- **共享 EChart 空态 ↔ 图表全链路回归**：直接访问 `/dashboard?window=realtime`（控制台总览图表使用共享 `EChart`，不经过 `ScreenChart`）。注入严重告警 A（`POST /api/v1/alerts` → 201 id=22）后图表出现（2 个 canvas），无错误边界与未捕获错误；等待 60 秒窗口过期，页面切到空态（`当前时间窗内暂无告警或事件` / `暂无数据`），无错误边界；再次注入严重告警 B（201 id=23）后图表重新渲染并显示告警 B，`hasEmpty=false`、无错误边界、`window.__t63errs=[]`、`docW=innerW=1440`。修复前相同 非空→空→非空 链路曾确定性触发 `Failed to execute 'removeChild' on 'Node'`，现已被共享修复覆盖。截图：`output/capture/t63-echart-empty-to-chart-1440.png`。
+- **关键管理页不再崩溃/无横向溢出**：`/response`（厂商支持矩阵渲染 11 张卡片）、`/detection?tab=ids`（IDS 规则列表 20 行、无 `undefined` 文案）、`/intel?tab=sandbox`（沙箱空态正常）、`/capture` 均无 `page-error-boundary`、`docW=innerW=1440`。截图：`output/capture/t63-detection-ids-1440.png`。
+- **清理**：隔离目录 `output/capture/t63-tmp`、本轮后台后端/vite 进程与 5173/8000 监听均已清理；保留 2 张 `t63-*.png`；未改动正式 `data/ndr.db` 与 `admin`。
+
+### 11.4 残余风险与未验证边界
+1. **恶意字段的浏览器端注入未逐项实机复现**：服务端接口通常返回规范结构，`embedded.hashes`/`supported_actions`/`pattern` 等脏数据/缺字段组合由 Vitest 组件测试覆盖；浏览器 E2E 只验证了真实接口下的空态↔图表与页面加载。
+2. **真实生产错误详情展示**：`PageErrorBoundary` 生产环境隐藏详情/开发环境折叠显示由单元测试覆盖，未在 production build 中人为触发错误验证。
+3. **原线上 `Cannot read properties of undefined (reading 'length')` 触发链**：服务端日志无 5xx，静态加固已覆盖已知 `.length` 风险点（IocChip/Timeline/DataTable/IdsRulesTab/SandboxTab/TlsTab/RealtimeStatusBar/DashboardPage/FirewallsTab/VendorsTab 等），但未取得当时浏览器会话现场，无法断言唯一根因。
+
+---
+
+## 12. T55 真机最终构建 UI 验收（2026-12-15）
+
+> 环境：真实 openEuler 24.03 LTS 主机 `192.0.2.138:9443`（最终构建 `1.0.0.20261215112738.nogit`），无头 Chromium 通过 Playwright 登录临时管理员 `t55_verify`；临时账号与测试数据验收后全部清理，`admin` 未动，审计保留。
+
+### 12.1 新功能与交互验收
+| 场景 | 结果 |
+| --- | --- |
+| AI 服务商出站门控 | 未勾选 `allow_private` 时以本机 AI 服务商地址创建被 **422** 拒绝并提示 SSRF 限制；勾选 `allow_private` 后创建本机 OpenAI 兼容 mock 服务商 201、测试连接 200（17.3ms）、设为默认成功 |
+| 告警/事件 AI 研判入口 | `/alerts/6` 详情「AI 研判」跳转 `/ai?tab=insights` 并预填 `alert_triage/alert/6`，需手动确认后生成；`/events/1` 同样预填 `incident_triage/incident/1`，无自动提交 |
+| 真实研判与降级 | 通过 mock 服务商生成真实洞察（`is_fallback=false`, verdict `suspicious`, confidence `0.82`）；删除服务商/洞察后展示模型配置引导并生成本地规则降级洞察（`is_fallback=true`, provider `fallback`） |
+| 静默时段 | 编辑器保存 `enabled=true, 18:06–20:06, Asia/Shanghai, allow_priority=high`，刷新后保持；`normal` 广播状态 `suppressed/quiet_hours`，`high` 广播状态 `pending`；测试后精确恢复原设置 |
+| 路由静默 | 静默开始/结束渲染为 `input[type=time]`，时区与优先级选项可用 |
+| 本地语音 | 面板枚举 3 个浏览器音色；选择音色、语速 1.3、音量 0.5 刷新后保持（`localStorage`）；试听不发服务端 TTS 请求；禁用 `speechSynthesis` 时显示「当前浏览器不支持语音合成（speechSynthesis），自动朗读与试听已禁用；播报仍可手动标记已读。」 |
+| 主机监控降级 | `/system/host` 显示「部分主机监控指标不可用（降级运行）」及温度/风扇传感器提示，不伪装正常 |
+| 探针部署指南 | `/distributed` 打开「部署指南」Drawer，读取真实 `/api/v1/distributed/probe-deploy-info`，展示版本、当前中心、x86_64/aarch64 切换、解包/安装命令、`--ca-cert`/`--insecure`、要求与复制按钮 |
+
+### 12.2 最终构建回归与截图
+- 最终构建 Playwright 回归 6 个页面：`/dashboard`、`/distributed`、`/system/host`、`/capture`、`/logs`、`/ai?tab=providers`，全部 `has_build=true`、`console_errors=[]`、`page_errors=[]`、无「实时连接已断开，正在重连…」横幅；总览页实时连接状态为实时。
+- 截图 20 张（`output/capture/`）：
+  - 交互流程 14 张（清单共 14 个文件名）：`t55-alert-ai-triage-1920.png`、`t55-event-ai-prefill-1920.png`、`t55-ai-prefill-1920.png`、`t55-ai-triage-result-1920.png`、`t55-ai-guide-setup-1920.png`、`t55-ai-guide-fallback-1920.png`、`t55-ai-providers-1920.png`、`t55-quiet-hours-editor-1920.png`、`t55-quiet-hours-persisted-1920.png`、`t55-routes-quiet-1920.png`、`t55-local-voice-panel-1920.png`、`t55-local-voice-unsupported-1920.png`、`t55-host-monitor-1920.png`（以及 `t55-probe-deploy-guide-1920.png`）。
+  - 最终构建 6 页：`t55-final-dashboard-1920.png`、`t55-final-host-1920.png`、`t55-final-capture-1920.png`、`t55-final-logs-1920.png`、`t55-final-ai-1920.png`、`t55-final-deploy-1920.png`。
+
+### 12.3 未验证边界
+- 本机 mock 服务商验证了真实 AI 调用链与降级/清理路径，但真实第三方远程 AI 服务仍未联调。
+- 静默时段/广播抑制通过 API 状态与 UI 持久化验证，未接入真实企业微信/飞书/钉钉/SMTP 通道；浏览器本地语音仅验证面板、持久化与禁用提示，未验证真实声卡音频输出与所有浏览器音色兼容性。
+- 全站各业务页面逐项 CRUD/表单自动化浏览器交互、真实防火墙 live 外呼、真实 aarch64/Docker 与多探针并发/断网续传仍未实机验证。
+- 截图/临时结果文件（`t55_*`）已清理；仅保留 `t55-*.png` 与文档证据。
+
+---
+
+## 13. T65 流量趋势文字重叠修复、全站文字重叠排查与 T63 错误边界复核（2026-12-15）
+
+### 13.1 根因与改动
+1. **流量趋势双轴文字重叠（用户反馈）**：`OverviewPage` 的 `trafficOption` 中右轴 `yAxis[1].name = '会话'` 默认绘制在右上角（`nameLocation: 'end'`），与右上角 `legend` 的「会话数」文字重叠（`grid.top` 仅 30）。修复：抽出 `frontend/src/pages/screen/overviewTrafficOption.ts`（`buildTrafficTrendOption`），移除双轴 `name`/`nameTextStyle`（单位由「流量 Mbps」「会话数」图例承载），`legend` 固定在 `top: 0 / right: 8`，`grid.top: 34 / right: 16 / bottom: 0 / containLabel: true`，legend 与 series 名称严格一致；`OverviewPage` 用 `useMemo` 调用。新增 `overviewTrafficOption.test.ts` 6 个用例（无轴名校验、legend 与 grid 间距、图例系列一一对应、tooltip 含单位、空时间线/零窗口无 NaN、realtime 与 30d 标签格式）。
+2. **共享 EChart 空态底层占位图与 Overlay 视觉重叠（全站排查中发现）**：T63 之后 `EChart` 使用常驻宿主，loading/empty 时仍会 `setOption` 渲染 canvas。ECharts 5.6 对空数据饼图默认绘制灰白占位圆环与中心「0 告警」（`emptyCircleStyle`），而空态覆盖层背景透明，因此在 `/screen/overview?window=realtime` 无告警时，底层占位环/文字与 `EmptyState` 图标及「时间窗内暂无告警」重叠（修复前截图对比与 DOM 验证确认）。修复：`frontend/src/charts/EChart.tsx` 宿主 className 改为 `cn('absolute inset-0', (loading || empty) && 'invisible')`，保持挂载与 sizing 不变，进入图表态恢复可见。`EChart.test.tsx` 增加 empty/loading 宿主不可见、图表态恢复可见的断言。该修复同时覆盖 dashboard、asset detail、AI usage、system host、host monitor 等所有共享 EChart 消费者的空态/加载态。
+3. **T63 错误边界修复复核**：`PageErrorBoundary` 的 `resetKey`/`renderKey` 重挂载与错误详情折叠、`EChart` 的独立覆盖层/常驻宿主修复均在当前源码与构建中；本轮未再出现 `removeChild` 或 `reading 'length'` 错误边界。
+4. **T65 后续补充修复（主机监控 1440 布局/趋势图右缘）**：`frontend/src/pages/system/HostTab.tsx` 与 `HostMonitorPage.tsx` 的 KPI 行由 6 列固定改为 `grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6`（1440 下为 3 列、1366/1920 同理按断点自适应，消除「系统负载」值文本被裁切）；`frontend/src/pages/system/hostMonitorCharts.ts` 将 `BASE_GRID`/网格配置 `right` 调整为 `34`（`left:6, top:28~30, bottom:2, containLabel:true`），为最右端 x 轴时间标签预留半宽；`hostMonitorUtils.test.ts` 对 CPU/内存、网络、磁盘 IO 三个趋势图新增 `expect(opt.grid.right).toBeGreaterThanOrEqual(32)` 断言。修改后前端门禁 `tsc` exit 0、Vitest 47 文件 / 390 用例通过、生产构建通过（dist 产物见 13.3）。
+
+### 13.2 全站文字重叠排查覆盖与例外
+- **检测方法**：Playwright 注入扫描脚本，遍历可见文本节点（`NodeFilter.SHOW_TEXT`），用 `Range.getClientRects()` 取每行文本矩形，按所有 overflow 祖先与视口裁剪，排除同元素/父子包含、隐藏/aria-hidden、`content-visibility: hidden`、闭合 `<details>` 非 summary 内容与闭合对话框；两矩形交集 > 2px 且重叠面积比 ≥ 8% 或面积 > 12px² 记为候选，逐项人工复核截图。
+- **路由矩阵**：26 个路由 × 4 主题（玄青曜黑/皓月霜白/鎏金玄夜/青岚碧影）× 3 视口（1366×768、1440×900、1920×1080）= **312 次**，结果 `overlaps=0`、`boundary=0`、`docW=innerW`（无横向溢出）。覆盖 `/dashboard`、`/capture`、`/detection`、`/intel`、`/events`、`/alerts`、`/search`、`/assets`、`/ai`、`/reports`、`/response`、`/notifications`、`/logs`、`/distributed`、`/network`、`/system`、`/system/host`、`/system/users`、`/system/audit`、`/about`、`/account/security`、`/account/appearance`、`/screen/overview?window=24h`、`/screen/topology?window=24h`、`/screen/geo?window=24h`、`/screen/attack-chain?window=30d`。
+- **详情页补充**：`/alerts/25` 与 `/events/1` 在 1366×768 / 1440×900 / 1920×1080 三视口扫描均 `overlaps=0`、`boundary=false`、`docW=innerW`；`/assets/5` 在 1440×900 截图与扫描 `overlaps=0`。
+- **弹窗/抽屉矩阵**：19 类场景 × 6 组合（1440 四主题 + 1366/1920 玄青曜黑）= **114 次**，全部成功找到弹层、`overlaps=0`、无 pageerror。场景：采集任务创建、TLS 密钥库、TLS key-log 导入、IDS 规则创建、响应设备创建、响应策略创建、本地语音、静默时段抽屉、通知路由创建、AI 洞察创建、AI 服务商创建、探针部署指南抽屉、用户创建、令牌签发、日志源创建、网络路由创建、GeoIP 升级源新增、大屏实时状态浮层、告警详情抽屉。说明：`alerts-drawer` 在 1366×768 点击表格行会进入 `/alerts/{id}` 整页详情（响应式行为），已用深链 `?drawer=alert:25` 单独验证该抽屉 `overlaps=0`。
+- **ECharts canvas 内文字**：逐项核对 `overviewTrafficOption`、Dashboard `TrendChart`/`SeverityDonut`、AI 用量页双柱图、系统主机历史图、主机实时监控图、拓扑/地理/攻击链配置与截图（1440 玄青曜黑 + overview 四主题/三视口/多时间窗）。流量趋势卡片 KPI（总流量/会话总数）、副标题、图例、双轴刻度、单位、时间窗徽标在 1366/1440/1920、四主题与 realtime/1h/6h/24h/7d/30d 下均无重叠、无越界裁切；其余图表图例均位于 grid 上方且无轴 `name` 冲突。
+- **设计例外与登记（非重叠）**：(a) 表格单元格、告警标题、事件标题等使用 `truncate/ellipsis` 的单行省略属有意设计（悬停/详情可看全文），不计为重叠；(b) ~~1440 宽度下系统设置「主机监控」KPI「系统负载」裁切~~ → **已修复**（T65 后续补充修复 #4：KPI 行改为 `grid-cols-2 md:grid-cols-3 2xl:grid-cols-6`，1440 下 3 列不再裁切）；(c) ~~主机实时监控趋势图最右端 x 轴时间标签尾部裁切~~ → **已修复**（T65 后续补充修复 #4：`hostMonitorCharts.ts` `right: 34` + 测试断言 `grid.right >= 32`）；(d) ECharts canvas 内文本无法用 DOM 扫描器覆盖，本轮以配置审查 + 放大截图人工复核为准，详见 13.6 未验证边界。
+
+### 13.3 自动化门禁（工作目录 `frontend`）
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**47 个测试文件 / 390 个用例全部通过**（T63 基线 46/384；新增 `overviewTrafficOption.test.ts` 6 个用例，`EChart.test.tsx` 原有用例补充 invisible 断言；无 skip/xfail） |
+| `rm -rf dist && npm run build` | exit 0（2667 modules）；`index-CuZ1C53V.css 94.08 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-bQJB1hld.js 1,823.27 kB`（T65 最终构建，含主机监控后续修复）；仅 chunk 体积提示 |
+
+### 13.4 隔离真实后端浏览器 E2E 与 T63 复核
+- **环境**：临时目录 `output/capture/t65-tmp/data` 下独立 SQLite（`NDR_DATA_DIR` / `NDR_DATABASE_URL`、`NDR_SEED_DEMO=true`、`NDR_ENV=development`、`NDR_DEMO_MODE=true`、`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`、`PYTHONDONTWRITEBYTECODE=1`），仅对隔离库管理员置 `must_change_password=0`；隔离后端 `127.0.0.1:8000`（uvicorn）与前端 `127.0.0.1:5173`（vite）。正式 `data/ndr.db` 与 `admin` 未触碰。
+- **全路由浏览器遍历**：1440×900 玄青曜黑依次访问 26 个路由，逐路由监听 `pageerror` 与 `console.error`：全部 `boundary=false`、`docW=innerW=1440`、`errs=[]`，无错误边界、无未捕获异常、无控制台错误；`/alerts/25`、`/events/1` 同法扫描无边界/无溢出。
+- **大屏核心交互**：`/screen/overview?window=realtime` 切换 1h/6h/24h/7d/30d/realtime 全部无错误边界、无溢出；实时状态浮层打开正常（`降级`，420×492 位于视口内）；四主题（玄青曜黑/皓月霜白/鎏金玄夜/青岚碧影）在 24h 下均正确切换 `data-theme`、三张图表 canvas 正常、无错误。
+- **共享 EChart / 错误边界空↔图回归**：`/screen/overview?window=realtime` 初始无告警（`echart-empty=1`、`时间窗内暂无告警`、告警等级分布宿主 `invisible=true`）；`POST /api/v1/alerts`（201，id=22）后 5 秒内图表出现（empty=0、宿主可见、`cw=257`、1 个 canvas）；在隔离库将测试告警 `first_seen/created_at/last_seen` 拨回 5 分钟前模拟 60 秒窗口过期，5 秒后页面回到空态（empty=1、宿主 `invisible=true`、告警总数 0）；再注入告警（201，id=25）后图表恢复（empty=0、宿主可见），全程无 `page-error-boundary`、无 `removeChild`、无 pageerror/console.error、无横向溢出（`docW=innerW=1440`）。与 T63 在 `/dashboard` 的回归结论一致，本轮修复在共享 `EChart` 层保持有效。
+- **构建验证说明**：浏览器 E2E 运行于 Vite 开发服务（与生产构建同一套源码）；`tsc`、全量 Vitest 与 `index-bQJB1hld.js` 生产构建均已通过（旧 `index-BHvj03vA.js` 已从 `dist/assets` 删除）。生产 `dist/` 由 T64 发布包直接携带并在实机 9443 上验证，详见 `docs/DEPLOYMENT_VERIFICATION.md` 的 T64 记录。
+
+### 13.5 本轮截图（`output/capture/`，共 29 张，均为 `t65-*.png`）
+- **流量趋势修复与四主题/视口**：`t65-overview-24h-1440-{xuanqing,haoyue,liujin,qinglan}.png`、`t65-overview-24h-1366.png`、`t65-overview-24h-1920.png`、`t65-overview-30d-1440.png`。
+- **空态/图表/实时状态**：`t65-overview-realtime-empty-1440-xuanqing.png`（空态底层占位环已隐藏）、`t65-overview-realtime-chart-1440-xuanqing.png`、`t65-overview-realtime-detail-1440-xuanqing.png`。
+- **全站与图表**：`t65-dashboard-1440.png`、`t65-dashboard-trend-1440.png`、`t65-asset-5-1440.png`、`t65-ai-usage-charts-1440.png`、`t65-system-host-charts-1440.png`、`t65-hostmonitor-charts-1440.png`、`t65-topology-1440.png`、`t65-geo-1440.png`、`t65-attack-chain-1440.png`、`t65-alert-detail-1440.png`、`t65-event-detail-1440.png`。
+- **弹窗/抽屉代表截图（1440 玄青曜黑）**：`t65-dialog-capture-tls-import-1440-xuanqing.png`、`t65-dialog-detection-ids-create-1440-xuanqing.png`、`t65-dialog-response-fw-create-1440-xuanqing.png`、`t65-dialog-notif-quiet-1440-xuanqing.png`、`t65-dialog-distributed-guide-1440-xuanqing.png`、`t65-dialog-alerts-drawer-1440-xuanqing.png`、`t65-dialog-users-token-1440-xuanqing.png`、`t65-dialog-ai-provider-create-1440-xuanqing.png`。
+
+### 13.6 未验证边界与清理
+- **未验证边界**：(1) ECharts canvas 内部文字以配置审查与截图人工复核，未对 canvas 像素做 OCR 级自动重叠检测；tooltip/下拉展开后的瞬态浮层未纳入全量自动扫描；(2) 弹窗矩阵覆盖 19 类主要弹层，未覆盖全部二级确认框、行内编辑态与空态/错误态的任意组合；(3) 生产 `dist` 通过 nginx 反代的真实部署未在本轮验证（后续 t64 打包/部署任务）；(4) 1366×768 下 `alerts` 点击行进入整页详情属响应式行为，已额外扫描详情页，非缺陷；(5) 深色/浅色主题动效与 hover 态未逐帧对比。
+- **清理**：临时目录 `output/capture/t65-tmp`、隔离后端/前端后台作业与 5173/8000 监听均已清理；仅保留 `output/capture/t65-*.png` 29 张；正式 `data/ndr.db` 与 `admin` 未改动。
+
+## 14. T78 大屏与控制台总览默认实时窗口（2026-12-15）
+
+### 14.1 改动摘要
+- **默认窗口改为实时**：`resolveScreenWindow` 与 `useScreenWindow` 缺省回退由 `24h` 改为 `realtime`；`useScreenWindow('realtime')` 在默认窗口时从 URL 移除 `window`，显式历史窗口（`1h/6h/24h/7d/30d`）仍写入 `?window=...`，刷新保持。非法/未知窗口值（如 `?window=15m`）回退为实时窗口，URL 保留原值（当前实现）。
+- **API 客户端默认值**：`src/frontend/src/api/ops/dashboards.ts` 的 `overview/traffic/threats/geo` 默认 `window='realtime'`，`topology/attackChains` 使用 `params.window ?? 'realtime'`；显式传入的窗口不变。
+- **五个页面接入**：`OverviewPage`、`TopologyPage`、`GeoPage`、`AttackChainPage` 与 `DashboardPage` 均使用 `useScreenWindow('realtime')`；`AttackChainPage` 由原来的 30d 改为默认实时。
+- **非实时窗口不再被 3s 轮询**：大屏页的实时轮询 helper 在非 `realtime` 窗口返回 `false`；`/dashboard` 历史窗口恢复 30s 轮询；`realtime-status` 常驻区仍按约 3s 独立轮询。
+- **WS 推送失效按窗口门控**：`useScreenLive` 新增可选 `window`，仅在 `realtime` 时对 WS 事件执行 600ms 合并失效（非实时仍调用 `onEvent`，合并期内切到非实时会取消待执行失效）；`DashboardPage` 对 `['screen','dashboard']` 的 900ms 合并失效仅在实时窗口执行，`REALTIME_STATUS_QUERY_KEY` 仍始终失效。原有大屏 15s 软刷新逻辑保持不变。
+- **文档同步**：`src/docs/UI_QA.md` §10.1 与 §10.4 更新为 T78 起默认实时（并保留 T62 当时默认 24h 的历史说明）；`src/docs/DESIGN_SYSTEM.md` §7.1 路由示例与「大屏约束」同步为 `window=realtime` 默认、历史窗口仍可显式使用。
+
+### 14.2 自动化门禁（工作目录 `src/frontend`）
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**49 个测试文件 / 397 个用例全部通过**（约 18.78s；无 skip/xfail）。新增 `pages/screen/useScreenLiveWindow.test.tsx` 4 例（realtime 失效并触发 onEvent、24h/30d 不失效、合并期切 24h 取消失效、未传 window 旧行为保留）与 `pages/screen/dashboardsDefaults.test.ts`（6 个 dashboards 方法默认 `window=realtime`、显式窗口优先）；更新 `realtime.test.ts`（默认 realtime 与非法值回退 21 例）与 `components/ScreenRealtimeUi.test.tsx`（默认实时/历史窗口 URL 写入与移除 9 例）。 |
+| `rm -rf dist && npm run build` | exit 0（2667 modules，仅 chunk 体积提示）；`dist/assets/index-CuZ1C53V.css 94.08 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-h-f6WRl4.js 1,823.56 kB`。 |
+
+### 14.3 隔离真实后端浏览器 E2E
+- **环境**：临时目录 `output/capture/t78-tmp/data` 下独立 SQLite（`NDR_DATA_DIR` / `NDR_DATABASE_URL`、`NDR_SEED_DEMO=true`、`NDR_ENV=development`、`NDR_DEMO_MODE=true`、`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`、`PYTHONDONTWRITEBYTECODE=1`），仅对隔离库管理员置 `must_change_password=0`；隔离后端 `127.0.0.1:8000`（uvicorn）与前端 `127.0.0.1:5173`（vite）；Playwright + Chrome，1440×900 玄青曜黑；正式 `data/ndr.db` 与 `admin` 未触碰。
+- **默认路由（无 `?window`）**：`/screen/overview`、`/screen/topology`、`/screen/geo`、`/screen/attack-chain`、`/dashboard` 五条路由均 `rtPressed=true`、`boundary=false`、`docW=innerW=1440`，`dashboards` 请求仅 `window=realtime`；7.2s 采样内 primary 请求数分别为 5/4/5/4/5（3s 轮询叠加 WS 推送失效），`realtime-status` 4–5 次；全程 `errors=[]`。
+- **切换 24h（等待 2.2s 后点击，观察 9s）**：
+  - `/screen/overview`：点击后 18ms 有一条点击瞬间在途的 `window=realtime` 轮询返回，60ms 发出切换请求 `window=24h`；此后 9s 内无新的 overview/traffic 请求（`late_primary_requests=0`）；`realtime-status` 仍约每 3s 轮询（3 次）。刷新后 URL 保持 `/screen/overview?window=24h`、`pressed24=true`、所有 primary 请求为 `window=24h`。
+  - `/dashboard`：点击后 63ms 发出 `overview?window=24h`，此后 9s 内无额外 overview 请求（`late_primary_requests=0`）；`realtime-status` 3 次（常驻区独立轮询）。刷新后 URL 保持 `/dashboard?window=24h`、`pressed24=true`、仅 `window=24h` 请求。
+  - 结论：切换后不再存在约 3s 的主数据轮询；观测到的 3s 请求仅属于独立的 `realtime-status` 状态区。额外 3 次重复切换探针（`ws_probe.py`/`ws_probe3.py`）同样在点击后仅出现约 68–75ms 的一次 overview+traffic（24h），9s 内无额外 primary；WS `stats.tick` 帧约每 5s 到达且不再触发非实时查询失效。
+- **非法窗口回退**：`?window=15m` 在 overview 与 dashboard 均 `rtPressed=true`、所有 dashboards 请求为 `window=realtime`、URL 保留 `?window=15m`、无错误（当前实现，未做重定向改写）。
+- **矩阵**：4 主题（玄青曜黑/皓月霜白/鎏金玄夜/青岚碧影）× 3 视口（1366×768、1440×900、1920×1080）× 5 路由 = **60 格**全部 `MATRIX_OK`；`matrix_count=60, matrix_overflow=0, matrix_boundary=0, matrix_rt_not_true=0, matrix_wait=0, errors=[]`。首轮唯一偶发慢格（liujin 1920 topology 7s 等不到实时更新文案）复测通过：`wait=null`、`elapsed_ms=1055`、`rtPressed=true`、`docW=innerW=1920`、`windows=['realtime']`、`boundary=false`、`errors=[]`。
+- **已目视截图**：`t78-overview-default-realtime-1440-xuanqing.png`、`t78-dashboard-default-realtime-1440-xuanqing.png`、`t78-attack-chain-default-realtime-1440-xuanqing.png`、`t78-overview-24h-reloaded-1440-xuanqing.png`（24h 徽标选中、24h 快照）、`t78-dashboard-24h-reloaded-1440-xuanqing.png`、`t78-topology-liujin-1920-retry.png` 均正常。
+
+### 14.4 本轮截图（`output/capture/`，`t78-*.png` 共 18 张）
+- **默认实时**：`t78-overview-default-realtime-1440-xuanqing.png`、`t78-topology-default-realtime-1440-xuanqing.png`、`t78-geo-default-realtime-1440-xuanqing.png`、`t78-attack-chain-default-realtime-1440-xuanqing.png`、`t78-dashboard-default-realtime-1440-xuanqing.png`、`t78-dashboard-default-realtime-1920-xuanqing.png`。
+- **窗口切换与回退**：`t78-overview-15m-fallback-realtime-1440-xuanqing.png`、`t78-overview-24h-1440-xuanqing.png`、`t78-overview-24h-reloaded-1440-xuanqing.png`、`t78-dashboard-24h-1440-xuanqing.png`、`t78-dashboard-24h-reloaded-1440-xuanqing.png`。
+- **主题与视口矩阵**：`t78-overview-xuanqing-1440.png`、`t78-overview-haoyue-1440.png`、`t78-overview-liujin-1440.png`、`t78-overview-qinglan-1440.png`、`t78-overview-xuanqing-1366.png`、`t78-overview-xuanqing-1920.png`、`t78-topology-liujin-1920-retry.png`。
+
+### 14.5 未验证边界与清理
+- **未验证边界**：(1) 隔离环境为 Windows + `NDR_DEMO_MODE=true`，`/dashboards/realtime-status` 必然为 `degraded`（`non_linux_platform`/`demo_mode`/`no_live_task`），`live` 状态分支仅由 Vitest 覆盖；(2) 历史窗口下大屏 `ScreenLayout` 既有 15s 软刷新未在 9s 观察窗内单独计数（仅确认无 3s 轮询、无 primary 请求）；(3) 生产 nginx 反代部署与实机包升级不在本轮范围（由发布/部署任务覆盖）；(4) 60 格矩阵为单次扫描 + 慢格复测，不构成高频多次压力结论。
+- **清理**：临时目录 `output/capture/t78-tmp`、隔离后端/前端后台作业与 5173/8000 监听均已清理；仅保留 `output/capture/t78-*.png` 18 张；正式 `data/ndr.db` 与 `admin` 未改动；测试脚本于 `PYTHONDONTWRITEBYTECODE=1` 环境运行，无新增 pyc。
+
+---
+
+## 15. T70 环境门控引导：系统设置锁定/409 友好化与响应处置 live 门控（2026-12-16）
+
+### 15.1 改动摘要
+- **类型与 API 消费**：`types/api.ts` 增加 `EnvGate`，`SettingListResponse.env_gates`、`SettingItem.env_gate`、`SystemFeatures.env_gates`；`SystemSettingsTab` 消费 `/system/settings` 的 `env_gates`，响应处置页面通过只读 `/system/info` 的 `features.env_gates` 判断门控生效态。
+- **共享引导组件**：新增 `frontend/src/pages/system/EnvGateGuide.tsx`（工具函数 + `useEnvGates` + `EnvGateGuidePanel`），统一渲染环境变量/设置项/双门控状态标签、启用步骤、可复制命令（`CopyButton`，不含任何凭据）、刷新按钮与系统设置分类链接。
+  - env 未启用（或门控数据未知）：显示完整环境变量启用步骤与 `echo 'NDR_*_ENABLED=true' >> /opt/sulan-ndr/ndr.env` / `sudo ndrctl restart` 命令；未知门控显示「读取中」不冒充已启用。
+  - env 已启用、设置项未开启（pending）：仅提示「环境变量已启用，还需开启设置项：<setting_key>」，只显示去系统设置开启并保存的步骤，不再显示写环境变量命令/`howto`，避免误导。
+  - 服务端 409（`LIVE_MODE_DISABLED` / `HOST_OPS_DISABLED`）：优先按完整启用指引展示（不被本地缓存中的旧 `env_enabled=true` 覆盖），以 `role=alert` 呈现服务端错误码/消息，并带刷新与设置链接。
+- **系统设置**：`SystemSettingsTab.tsx` 分类支持 `?category=response|host` 深链；受门控键在 `env_enabled=false` 或门控数据缺失时锁定（`disabled` + `环境门控 · 未启用` 标签 + `aria-describedby` 说明），锁定键不进入 dirty 与保存 payload；仅修改其他设置可正常保存且不触发 409。env 已启用/设置未开启时键可编辑，保存后转「双门控已生效」；env 已启用但设置未开启时行内提示「双门控待生效」。收到 `409 LIVE_MODE_DISABLED`/`HOST_OPS_DISABLED` 时显示 `settings-env-gate-409` 友好面板、不显示原始「保存失败：」横幅、保留未保存草稿、重取 settings 与 system info 刷新门控；非门控错误仍显示普通保存失败横幅。
+- **响应处置（Firewalls/Vendors/Actions/Policies）**：
+  - `FirewallsTab.tsx`：页面顶部与新建/编辑弹窗内按 `liveResponseEffective(gates)` 显示引导或「双门控已生效」提示；`live` 模式选项在门控未生效时禁用并标注「需先启用双门控」，强行切到 live 时显示阻断说明并禁用保存；模拟设备与 `simulated` 模式保持可用；409 转为 `firewalls-env-gate-409` 面板并保留表单；修复两处 JSX 字面量 `$` 花括号渲染缺陷。
+  - `VendorsTab.tsx`：门控未生效时展示 `vendors-env-gate-guide`，生效后展示「实时联动双门控已生效」提示；修复计数 JSX 字面量缺陷。
+  - `ActionsTab.tsx`：新建动作弹窗中 live 响应设备/绑定实时设备的策略选项在门控未生效时禁用并标注，host 动作（隔离/恢复主机）在 `host_ops_enabled` 未生效时禁用；强制切换后显示阻断说明并禁用提交；审批弹窗对 live/host 动作显示对应门控引导或已生效警示；409 转为友好面板并保留目标值/表单；修复策略绑定实时设备的检测：后端策略行仅返回 `device_id`（无 `firewall_device_id`），前端统一按 `policy.firewall_device_id ?? policy.device_id` 查找设备。
+  - `PoliciesTab.tsx`：策略绑定 live 设备且非演练/绑定 host 动作时按对应门控禁用选项并显示阻断说明与引导；保存 409 转为 `policies-env-gate-409` 友好面板并保留名称/表单。
+- **可访问性**：`components/ui/Form.tsx` 的 `Switch` 透传 `aria-describedby`，锁定项说明与开关建立关联。
+
+### 15.2 新增/更新测试与门禁（工作目录 `src/frontend`）
+- 新增：`pages/system/EnvGateGuide.test.tsx`（11 例：工具函数、未启用三步引导与命令、409 alert、未知门控读取中、已生效标签、pending 只提示设置项且无命令、409 优先完整指引）、`pages/system/SystemSettingsTab.envGates.test.tsx`（6 例：锁定不 dirty 且仅保存其他键、env 开启后可编辑并刷新解锁、409 友好引导保留草稿并重取门控、已生效无锁定指引、非门控错误仍普通横幅、门控数据缺失保守锁定）、`pages/response/ResponseGates.test.tsx`（7 例：Vendors/Firewalls/Actions/Policies 在 env 关闭下的禁用与引导、门控生效时 live 可用、409 友好引导保留表单/目标值/名称）。
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**52 个测试文件 / 422 个用例全部通过**（约 18.16s；无 skip/xfail） |
+| `rm -rf dist && npm run build` | exit 0（2668 modules，仅 chunk 体积提示）；`dist/assets/index-DP4RmJvK.css 94.37 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-B9Cl7Gh8.js 1,842.83 kB` |
+
+### 15.3 隔离真实后端浏览器 E2E
+- **环境**：临时目录 `output/capture/t70-tmp/data` 下独立 SQLite（`NDR_DATA_DIR` / `NDR_DATABASE_URL`、`NDR_SEED_DEMO=true`、`NDR_ENV=development`、`NDR_DEMO_MODE=true`、`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`、`PYTHONDONTWRITEBYTECODE=1`），仅对隔离库管理员置 `must_change_password=0`；隔离后端 `127.0.0.1:8000`（uvicorn）与前端 `127.0.0.1:5173`（vite），Playwright + Chrome，1440×900 玄青曜黑；正式 `data/ndr.db` 与 `admin` 未触碰。
+- **隔离库测试数据**：仅向隔离库注入 live 防火墙 id=90（「T70 实时防火墙」，`huawei_usg`/`mode=live`）与绑定它的策略 id=90（「T70 实时策略」，`device_id=90`）；种子设备 id=1 为 simulated，种子策略 id=1/2 绑定 id=1。
+- **env 关闭轮（`e2e_off.py`）**：45 项检查全部通过（`DONE total=45 failed=0`），浏览器 pageerror/console error 均为 0。覆盖：设置页门控行锁定、开关禁用、`aria-describedby`、引导步骤/命令、点击锁定开关不变更；仅修改 `response.require_approval` 保存 PUT 200 且请求体不含锁定键；host 分类门控同样锁定；防火墙页 live 选项禁用与弹窗阻断说明、模拟模式可用；厂商页引导与计数正常；动作/策略弹窗 live 设备与 host 动作禁用说明、强制选择后阻断并禁用提交；直接调用后端 `PUT /system/settings` 保存 `response.live_enabled=true` 返回 409 `LIVE_MODE_DISABLED`。
+- **主题×视口矩阵（env 关闭）**：4 主题（玄青曜黑/皓月霜白/鎏金玄夜/青岚碧影）× 3 视口（1366×768、1440×900、1920×1080）× 5 路由（`/system?tab=settings&category=response`、`/response?tab=firewalls|vendors|actions|policies`）= **60 格**，全部无错误边界、`docW<=innerW+1`、0 pageerror、0 console error（`DONE count=60 failed=0`）。
+- **env 开启轮（`e2e_on.py`，仅 `NDR_RESPONSE_LIVE_ENABLED=true`，host 环境变量仍关闭）**：32 项检查全部通过（`DONE total=32 failed=0`，pageerror/console error 0）。设置页门控解锁、标签「双门控待生效」、行内可保存提示、pending 引导仅提示还需开启 `response.live_enabled` 且无写环境变量命令；开启 `response.live_enabled` PUT 200 后显示「双门控已生效」、服务端 effective=true；`host.ops_enabled` 仍锁定；防火墙页无锁定引导、live 选项可用、弹窗显示双门控已生效且可提交；厂商页显示实时联动双门控已生效；动作/策略弹窗 live 设备与绑定实时设备的策略可用且不被阻断，host 隔离动作仍禁用并显示主机门控引导；随后将 `response.live_enabled` 关回 false（200，回到双门控待生效）供 stale 测试。
+- **陈旧门控 409 真实 UI（`e2e_stale409.py`）**：14 项检查全部通过（`DONE total=14 failed=0`）。流程：env 开启且设置未开启时页面上先打开 `response.live_enabled` 草稿（已修改 1 项）→ 外部将隔离后端重启为 env 关闭；为模拟缓存/网络滞后，测试用 Playwright `page.route` 将期间页面发出的 `GET /system/settings` 固定返回重启前快照（其余请求包括 PUT 均直连真实后端）→ 页面点击保存，真实 `PUT /system/settings` 返回 **409** → 页面以 `settings-env-gate-409` `role=alert` 显示「服务端返回门控未启用（LIVE_MODE_DISABLED）」及完整环境变量启用步骤/命令，无「保存失败：」提示，原开关草稿（`aria-checked=true`）保留 → 放开设置 GET 并点击引导中的「刷新门控状态」，页面重取到 env 关闭状态，行变为「环境门控 · 未启用」且开关禁用，草稿值仍保留但不再可提交；无 pageerror、无 ErrorBoundary、无横向溢出（`docW=innerW=1440`）。控制台仅出现本次人为重启期间后端不可用与 409 的浏览器网络资源日志（2 条 500 与 1 条 409），非前端未捕获错误。
+
+### 15.4 本轮截图（`output/capture/t70-*.png`，共 27 张）
+- **env 关闭**：`t70-settings-env-off-response-1440-xuanqing.png`、`t70-settings-env-off-host-1440-xuanqing.png`、`t70-firewalls-env-off-modal-1440-xuanqing.png`、`t70-vendors-env-off-1440-xuanqing.png`、`t70-actions-env-off-modal-1440-xuanqing.png`、`t70-actions-env-off-host-blocked-1440-xuanqing.png`、`t70-policies-env-off-modal-1440-xuanqing.png`、`t70-policies-env-off-host-blocked-1440-xuanqing.png`。
+- **env 开启**：`t70-settings-env-on-pending-1440-xuanqing.png`（pending 引导/双门控待生效）、`t70-settings-env-on-effective-1440-xuanqing.png`、`t70-firewalls-env-on-1440-xuanqing.png`、`t70-firewalls-env-on-modal-1440-xuanqing.png`、`t70-vendors-env-on-1440-xuanqing.png`、`t70-actions-env-on-modal-1440-xuanqing.png`、`t70-policies-env-on-modal-1440-xuanqing.png`。
+- **主题×视口矩阵**：`t70-settings-env-off-1366-xuanqing.png`、`t70-firewalls-env-off-1366-xuanqing.png`、`t70-vendors-env-off-1366-xuanqing.png`、`t70-actions-env-off-1366-xuanqing.png`、`t70-policies-env-off-1366-xuanqing.png`、`t70-settings-env-off-{haoyue,liujin,qinglan}-1440.png`、`t70-{firewalls,actions,policies}-env-off-1440-xuanqing.png`。
+- **陈旧门控 409**：`t70-settings-env-off-stale-409-1440-xuanqing.png`。
+
+### 15.5 未验证边界与清理
+- **未验证边界**：(1) 隔离后端为 Windows 本地演示环境，真实防火墙设备在 live 模式下未外联测试，仅验证门控解锁、选项可用、保存阻断/引导与 dry-run/模拟路径；(2) 陈旧 409 场景通过 Playwright 路由冻结 `GET /system/settings` 模拟网络/缓存滞后，真实后端 409 与后续刷新锁定均为真实响应；真实环境中 React Query 重取可能更早刷新门控使页面直接锁定而不发起 409；(3) 仅在 1440×900 玄青曜黑下执行完整交互 E2E，其余主题/视口以 60 格矩阵（无边界/无横向溢出/无 console 错误）覆盖；(4) 生产构建仅完成本地 `npm run build`，未在本任务重新部署到实机或验证 nginx 生产反代（交由发布部署流程）。
+- **清理**：临时目录 `output/capture/t70-tmp`（含隔离库、脚本、随机口令文件、结果 JSON）与隔离后端/前端后台作业及 5173/8000 监听均已清理；仅保留 `output/capture/t70-*.png` 27 张；未修改后端代码、`data/ndr.db` 与正式 `admin`。
+---
+
+## 16. T71 正式版（release）隐藏演示入口与内置升级源展示（2026-12-16）
+
+### 16.1 改动摘要
+- **版本判定**：新增 `frontend/src/lib/edition.ts`（`normalizeEdition` / `buildEditionFromEnv` / `resolveEdition` / `editionFromSystemInfo` / `useEditionStore` / `loadEdition` / `useIsReleaseEdition` / `editionLabel`）。构建默认 `PROD → release`（`VITE_EDITION` 优先），`main.tsx` 在 `createRoot` 前异步读取公共 `/version`（缺失时回退 `/health`）的 `edition`，加载失败保留构建默认；`types/api.ts` 增量声明 `HealthStatus.edition`、`VersionInfo.edition`、`SystemInfo.edition`、`app.edition`、`SystemFeatures.demo_features`。
+- **登录与关于**：`LoginPage.tsx` 仅在非 release 时请求 `/health` 并显示演示环境/初始账号提示，release 下不请求 `/health`、不显示初始密码文件提示；`AboutPage.tsx` 以服务端 edition 优先（回退构建/客户端），release 隐藏 `demo_mode`/`simulated_capture` 功能行与「模拟」徽标，版本信息增加「正式版（release）/ 标准版」，安全边界改为正式文案（静态分析/受控沙箱，不执行真实样本）。
+- **系统设置与 GeoIP**：`SystemSettingsTab.tsx` 在 release 下从分类列表过滤 `demo` 分类，`?category=demo` 回退到「站点与品牌」；`GeoipTab.tsx` 在 release 下不请求演示数据（`demoQ` 禁用、列表参数剥离 `is_demo`、保存不带 `is_demo`）、隐藏「演示数据记录」卡片/演示筛选/演示开关/演示标签，保持 3 列 KPI 布局。
+- **采集/日志/沙箱/分布式/大屏**：`CapturePage.tsx`、`captureHealth.ts`、`CaptureHealthPanel.tsx`、`TasksTab.tsx`、`PcapsTab.tsx`、`FlowsTab.tsx` 在 release 隐藏演示模式横幅、演示任务/演示种子/演示选项与文案，健康状态 `demo` 显示为「内置回放」，判定规则与处置指引不再出现「演示/模拟」；`CaptureHealthPanel.tsx` 新增 `displayHealthNote(note, release)` 对后端旧版 `PCAP 回放/演示模式` 健康说明做等价清洗（standard 原样）。`LogsSourcesTab.tsx`、`SandboxTab.tsx`、`DistributedPage.tsx`、`NodesTab.tsx` 隐藏演示日志源/演示节点/演示 Tag/演示筛选与模拟引擎选项（沙箱 `simulated` 在 release 显示「兼容分析引擎」，结果说明为降级分析引擎）；`GeoPage.tsx`、`OverviewPage.tsx` 在 release 隐藏演示 GeoIP 标记与演示数据源标签。
+- **内置升级源**：`types/ops.ts` 增量声明 `UpgradeSource.is_builtin/builtin_key/source_kind/target_kind/display_name/adapter` 与 `UpgradeSummary.builtin_source_count/custom_source_count`；`SignatureUpgradeTab.tsx` 内置源显示「内置源」标签、无删除按钮且删除函数拒绝内置源；编辑弹窗标题「编辑内置升级源 · <名称>」，仅 `enabled` / `auto_update` / `interval_minutes` 可编辑，名称/类型/URL/镜像/鉴权/TLS/代理字段禁用并给出锁定说明，保存 payload 仅提交允许字段；汇总 Banner 对内置源就绪态显示「内置升级源已就绪」，不再显示「未配置可用的升级源」提醒。
+- **保留语义**：防火墙模拟模式（simulated）、主机运维非 Linux 降级（simulated:true/executed:false）、模拟演练/审批流程等合法「模拟」语义保持不变。
+
+### 16.2 新增/更新测试与门禁（工作目录 `src/frontend`）
+- 新增：`lib/edition.test.ts`（9 例：edition 归一/构建默认/服务端优先回退/加载顺序与失败降级）、`pages/capture/captureRelease.test.tsx`（release 原因/指引清洗、`CaptureHealthPanel` release 无演示/模拟、`displayHealthNote` 清洗）、`pages/intel/SandboxTab.release.test.tsx`（2 例：无模拟引擎选项与模拟标签、降级结果说明）、`pages/detection/SignatureUpgradeTab.builtin.test.tsx`（2 例：内置源就绪 Banner/无删除/编辑弹窗锁定字段且仅提交允许字段）。
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**56 个测试文件 / 439 个用例全部通过**（无 skip/xfail） |
+| `rm -rf dist && npm run build` | exit 0（2669 modules，仅 chunk 体积提示）；`dist/assets/index-DP4RmJvK.css 94.37 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-CJbAQavb.js 1,850.23 kB` |
+
+### 16.3 隔离 release 真实后端浏览器 E2E（`output/capture/t71-tmp/e2e_release.py`，结果 `e2e-release-result.json`）
+- **环境**：临时目录 `output/capture/t71-tmp/data` 独立 SQLite（`NDR_DATA_DIR` / `NDR_DATABASE_URL`、`NDR_EDITION=release`、`NDR_SEED_DEMO=false`、`NDR_DEMO_MODE=false`、`NDR_ENV=development`、`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`、`PYTHONDONTWRITEBYTECODE=1`），隔离库管理员 `must_change_password=0`；隔离后端 `127.0.0.1:8000`（uvicorn）与 `127.0.0.1:4173`（`vite preview` 服务本轮 `npm run build` 产物 `index-CJbAQavb.js`）；Playwright + Chrome；正式 `data/ndr.db` 与正式 `admin` 未触碰。
+- **未登录登录页（`login.release`）**：8 项全部通过——无「演示环境/初始账号」、无 `NDR_INITIAL_ADMIN_PASSWORD`/`initial_admin_password`、无「演示模式」、登录表单存在、无横向溢出、无错误边界、无 `/demo` API 请求、未请求 `/health`。登录页矩阵 4 主题 × 3 视口（1366×768/1440×900/1920×1080）12 格无溢出/无错误边界/无演示文案/无 console 错误。
+- **已登录路由检查（13 项全部 `pass=true`，`errors=[]`，`demo_requests=[]`）**：
+  - `/about`：无「演示模式/模拟采集/合成模拟数据」，含「正式版（release）」与正式安全边界文案。
+  - `/system?tab=settings&category=response` 与 `?category=demo`：无「演示模式」，无任何含「演示」的分类 tab（`?category=demo` 回退列出「站点与品牌」等分类）。
+  - `/system?tab=geoip`：无「演示数据记录/标记为演示数据/按演示数据筛选/演示数据」，显示「归属地记录」；仅内置离线库（`0/0` 生效记录）。
+  - `/capture`：无「演示模式/演示任务/演示种子/演示」，含「采集与解析」；打开「创建采集任务」弹窗无 `#ct-mode option[value=demo]` 且弹窗无「演示」；后端旧 `PCAP 回放/演示模式` 健康说明已清洗为 `PCAP 回放`。
+  - `/logs?tab=sources`：无演示文案；「新建日志源」弹窗无 `option[value=demo]`。
+  - `/intel?tab=sandbox`：无「演示/模拟引擎/仅用于流程演示」，`option[value=simulated]` 数量 0、`aria-label` 含「是否模拟」数量 0，`simulated` 记录显示为兼容分析引擎。
+  - `/distributed`：无「演示节点/演示数据」；`/screen/geo?window=realtime`、`/screen/overview?window=realtime`、`/dashboard`：无演示数据/演示模式/演示种子文案；`/screen/geo` 不再标注演示 GeoIP。
+  - `/detection?tab=upgrade`：`ready_banner=true`（当前隔离库内置源已配置，显示「升级通道就绪 ready / 已配置可用的升级源」；「内置升级源已就绪」仅在无可用源但有内置源时出现），无「未配置可用的升级源/演示」；`内置源` 行 2 条、来源表「删除」按钮 0 个；编辑首条内置源弹窗标题「编辑内置升级源 · ET Open 公开威胁规则库（IPS）」，`lock_note=1`，`name/url/kind/mirror/auth/proxy` 全部 disabled、`interval` 可编辑。
+- **主题×视口矩阵**：`/login`（12 格）+ `/about`、`/capture`、`/detection?tab=upgrade`、`/screen/overview?window=realtime`（4 路由 × 4 主题 × 3 视口 = 48 格）共 **60 格**，`matrix.total=60, failed=[], errors=[]`；每格断言无横向溢出、无错误边界、无演示文案、无 `/demo`/`is_demo` API 请求。
+- **脚本时序加固**：`wait_settled` 改为等待 `document.body.innerText` 可见文本（先等 SessionBootstrap「正在验证会话…」消失）再校验目标文本，并捕获等待异常交由断言记录；避免硬导航时的瞬时 splash 造成误报。
+
+### 16.4 本轮截图（`output/capture/t71-*.png`，共 19 张）
+- **登录页**：`t71-login-release-1440-xuanqing.png`、`t71-login-release-1440-haoyue.png`、`t71-login-release-1440-liujin.png`、`t71-login-release-1440-qinglan.png`、`t71-login-release-1366-xuanqing.png`、`t71-login-release-1920-xuanqing.png`。
+- **已登录页面**：`t71-about-release-1440-xuanqing.png`、`t71-settings-release-1440-xuanqing.png`、`t71-geoip-release-1440-xuanqing.png`、`t71-capture-release-1440-xuanqing.png`、`t71-capture-create-release-1440-xuanqing.png`、`t71-logs-release-1440-xuanqing.png`、`t71-sandbox-release-1440-xuanqing.png`、`t71-distributed-release-1440-xuanqing.png`、`t71-screen-geo-release-1440-xuanqing.png`、`t71-screen-overview-release-1440-xuanqing.png`、`t71-dashboard-release-1440-xuanqing.png`、`t71-signature-builtin-1440-xuanqing.png`、`t71-signature-builtin-edit-1440-xuanqing.png`。
+
+### 16.5 未验证边界与清理
+- **未验证边界**：(1) 真实后端浏览器 E2E 仅运行 `NDR_EDITION=release`；`standard` 形态由既有单测（默认 edition store = standard）与新增单测覆盖，未另起 standard 后端做浏览器 E2E；(2) 正式形态下 `/health` 仍可能返回带有「演示模式」字样的降级说明（后端行为，不在本轮范围），前端由 `displayHealthNote` 在展示层清洗（单测 + 实机 `/capture` 验证）；(3) 仅 1440×900 玄青曜黑执行完整交互 E2E（含弹窗/编辑），其余主题/视口由 60 格矩阵覆盖（无错误边界/无横向溢出/无演示文案）；(4) 未在生产 nginx 实机重新部署；未重新打包发布包（由后续发布任务执行）；(5) 升级源网络拉取/内置源 409 行为未在本轮 E2E 中触发（前端禁用/锁定与 payload 由单测和真实后端编辑弹窗检查覆盖，删除按钮不渲染）。
+- **清理**：临时目录 `output/capture/t71-tmp`（含隔离 SQLite、随机口令文件、脚本、日志、结果 JSON）与本轮隔离后端/预览后台作业及 8000/4173 监听已清理；仅保留 `output/capture/t71-*.png` 19 张；后端代码、构建/部署脚本、`data/` 与正式 `admin` 未触碰。
++
+
+## 17. T76 系统内离线整机升级页（2026-12-16）
+
+### 17.1 改动摘要
+- **路由与入口**：新增 `/system/upgrade`（`UpgradePage`，`minRole=viewer`，platform 组，图标 `ArrowUpCircle`）；侧栏平台运维组自动出现「系统升级」，`SystemPage` 顶部与 `AboutPage` 顶部新增「系统升级」按钮；`routes.test.ts` 同步（consoleNavRoutes 21、hidden 5、allRoutes 30、有序 `EXPECTED_PATHS` 含 `/system/upgrade`）。
+- **页面能力**：
+  - 顶部显示当前版本/构建/edition/架构；`supported=false` 时不渲染上传表单，显示原因标签与 CLI 指引（`buildCliGuidance` 按 `not_linux` / `not_installed` / `helper_not_installed` / `helper_inactive` / `layout_invalid` 给出 `sudo ndrctl upgrade --bundle`、`sha256sum`、`install.sh`、`systemctl` 等只读命令，带 `CopyButton`），升级历史仍向管理员展示。
+  - 支持时：ZIP 选择 + 文件信息 + 大小/条目数前端校验（`validateZipFile`，限制取 status.limits 并带默认 500 MiB / 1 GiB / 20000 条目）；SHA256 可手填或上传 `.sha256` / `SHA256SUMS`（`resolveShaText` 解析 64 位 hex、按 ZIP 文件名匹配），同时用 Web Crypto 分片计算所选 ZIP 的实际 SHA256（`sha256.ts`，`computeFileSha256` 支持进度与 `AbortSignal`，`sha256Hex` 与 `digestBytes` 分片结果一致），展示匹配/不匹配；不匹配在本地阻止提交并提示「已选文件已保留」，不替代服务端校验。
+  - 提交经过 `useConfirmedAction`（action `system.offline_upgrade`、target `system`）：首次 428 自动签发确认令牌并重试同一 `File`，请求头携带 `X-Confirm-Token`；确认弹窗（`ConfirmDialog`）标题「确认执行离线整机升级？」，展示文件名、SHA 前后缀、风险提示与令牌剩余秒数；失败不丢失已选文件，可重试；`describeSubmitError` 将 SHA256_MISMATCH / VERSION_TOO_OLD / PACKAGE_INVALID / UPGRADE_IN_PROGRESS / OFFLINE_UPGRADE_UNSUPPORTED / PAYLOAD_TOO_LARGE 等转为中文可操作文案。
+  - 成功提交（202）进入进度卡：阶段、进度条、消息、from→to 版本、已用时间；`useUpgradeJob` 在作业活跃时每 2s 轮询 `GET /system/upgrade/offline/jobs/{id}`，页面隐藏暂停、单次串行不重叠、卸载/切换 abort；服务重启窗口（503/网络失败）退避重试并显示「服务正在重启，等待恢复后继续…」（约 10 分钟上限），恢复后继续到终态并刷新 status / version / jobs；`succeeded` 显示「升级成功，系统已切换到新版本」与新版本（提示可刷新/重新登录），`failed` 展示错误，`rolled_back` 展示「升级失败，已自动回滚」与原版本，管理员可折叠查看 `log_tail`（「查看升级日志摘要（管理员） · N 行」）。
+  - 升级历史表（分页、刷新、状态/版本/构建/时间/文件名/SHA256 短截/操作）与详情 Modal（含错误与日志）；viewer 不显示上传表单，提示需管理员；状态文案/色调走语义 token（失败为 cinnabar），沿用 `prefers-reduced-motion`，四主题兼容。
+- **API / 类型 / 共享组件**：`api/ops/system.ts` 新增 `offlineUpgradeStatus`、`submitOfflineUpgrade`（multipart：`file`、可选 `sha256` 或 `sha256_file`、确认令牌头）、`offlineUpgradeJobs`、`offlineUpgradeJob`；`types/system.ts` 新增 `OfflineUpgradeCurrent/Package/Limits/Job/JobTarget/JobCurrent/Status/SubmitResponse/JobList`；`types/api.ts` 的 `ConfirmAction` 增加 `'system.offline_upgrade'`。`components/ui/Banner.tsx` 新增 `title` prop（升级页标题式警示/提示）；`components/domain/SectionCard.tsx` 透传 `data-testid`；状态标签通过 `span[data-testid="upgrade-job-status"]` 包裹 `Tag`（`Tag` 组件未改）。
+- **拆分模块**：`pages/system/UpgradePage.tsx`（页面与轮询整合）、`sha256.ts`、`upgradeUtils.ts`、`upgradePolling.ts`；UpgradePage 约 1410 行。
+
+### 17.2 新增/更新测试与门禁（工作目录 `src/frontend`）
+- 新增：`pages/system/sha256.test.ts`（9 例：标准向量、分片一致、digestBytes、空 Blob、分片进度、中止/中途 abort）、`upgradeUtils.test.ts`（10 例：摘要归一与匹配、单行/SHA256SUMS 解析、错误文案、读文件、短 SHA、ZIP 校验、状态元数据、各 reason CLI 指引、耗时与错误详情格式化）、`upgradePolling.test.ts`（9 例：重启失败判定/退避、轮询间隔、活跃 2s→终态停止、隐藏暂停与恢复、503 退避恢复回调、403 停止重试、卸载 abort 在途、空 jobId 不请求）、`UpgradePage.test.tsx`（10 例：viewer 只读、unsupported 无上传与 CLI 指引、428 确认流程、成功后结果、SHA 不匹配阻止、SUMS+422 保留文件、失败日志展开、回滚结果、重启 503 等待恢复、历史详情、非法 ZIP 与重试）；`routes.test.ts` 同步路由清单。
+- 门禁结果：
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**60 个测试文件 / 477 个用例全部通过**（无 skip/xfail） |
+| `rm -rf dist && npm run build` | exit 0（2673 modules，仅 chunk 体积提示）；`dist/assets/index-C-sDVWBK.css 94.45 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-DF49P9e7.js 1,902.28 kB` |
+
+### 17.3 隔离 release 真实后端浏览器 E2E（`output/capture/t76-tmp/e2e.py`，结果 `e2e-result.json`）
+- **环境**：临时目录 `output/capture/t76-tmp/data`、独立 SQLite `ndr.db`（`NDR_EDITION=release`、`NDR_SEED_DEMO=false`、`NDR_DEMO_MODE=false`、`NDR_ENV=development`、`NDR_INITIAL_ADMIN_PASSWORD=<隔离测试口令>`、`PYTHONDONTWRITEBYTECODE=1`），隔离库管理员 `must_change_password=0`；隔离后端 127.0.0.1:8000（uvicorn）与 127.0.0.1:4173（`vite preview` 服务本轮 `dist` 的 `index-DF49P9e7.js`）；Playwright + Chrome；隔离口令仅写入 `t76-tmp/.admin_pw`（0600，不打印/不进日志），正式 `data/ndr.db` 与正式 admin 未触碰。
+- **真实后端验证**：`/version` 与 `/health` 返回 `edition=release`；`GET /system/upgrade/offline/status` 返回 `supported=false`、`reason=not_linux`、Windows guidance、`current=1.0.0/dev/release/x86_64`、`limits={max_zip_bytes:536870912, max_uncompressed_bytes:1073741824, max_entries:20000}`、`deployment=unknown`；`/system/upgrade/offline/jobs` 真实返回空分页；确认令牌由真实后端 `/system/confirmations` 签发（428 → 令牌 → 带 `X-Confirm-Token` 重试）。
+- **结果**：`checks_total=46, checks_pass=46`；`matrix_total=12, matrix_pass=12`；`pageerrors=[]`；控制台仅有预期失败状态资源日志（428 / 409 / 422 / 503），无未捕获异常。覆盖：
+  - release 登录页无演示提示/无错误；`/system` 侧栏出现 `/system/upgrade` 链接与「系统升级」入口；`/about` 有「系统升级」按钮与「正式版（release）」。
+  - 真实 unsupported 页：原因标签「非 Linux 平台 / Windows」与指引、CLI 命令（`sudo ndrctl upgrade --bundle`、`sha256sum`）、无上传控件、顶部版本、无错误。
+  - 路由拦截模拟 supported：表单与 limits 可见；选择 ZIP 后实际 SHA256 计算完成且与输入匹配；确认弹窗出现「确认执行离线整机升级？」「确认令牌有效」与文件名；首次上传返回 428、确认后带 `X-Confirm-Token` 重试（2 次提交）；进度 35%→72%→succeeded「目标版本：2.0.0」；终态后轮询停止；1920 无横向溢出；历史详情含旧作业错误与日志；SHA 不匹配时按钮禁用且不发起上传。
+  - 路由拦截模拟重启：连续 503 后显示「服务正在重启，等待恢复后继续」「约 10 分钟」，恢复后 202/succeeded 且 banner 消失、轮询次数 ≥3；模拟 failed 显示错误与 `log_tail`（health check timeout 45s、restored backup）；模拟 rolled_back 显示「升级失败，已自动回滚」「原版本 1.0.0」。
+  - 路由拦截模拟冲突：首次 409 `UPGRADE_IN_PROGRESS` 文案含「已有升级作业正在进行中」「upg-active-999999999999」并保留已选文件；再次提交 422 `SHA256_MISMATCH` 文案含「SHA256 校验不匹配」「已选文件已保留」并保留文件。
+  - 矩阵 12 格（4 主题 × 3 视口 × real unsupported + mocked supported）：无错误边界、无横向溢出、无 pageerror。
+
+### 17.4 本轮截图（`output/capture/t76-*.png`，共 17 张，已用拼图目视抽查）
+- `t76-unsupported-real-1440-xuanqing.png`、`t76-unsupported-real-1366.png`、`t76-unsupported-real-1920.png`、`t76-unsupported-real-1440-haoyue.png`、`t76-unsupported-real-1440-liujin.png`、`t76-unsupported-real-1440-qinglan.png`
+- `t76-supported-form-1440-xuanqing.png`、`t76-confirm-dialog-1440-xuanqing.png`、`t76-progress-installing-1440-xuanqing.png`、`t76-result-succeeded-1440-xuanqing.png`、`t76-result-succeeded-1920-xuanqing.png`、`t76-history-detail-1440-xuanqing.png`、`t76-restart-waiting-1440-xuanqing.png`、`t76-result-failed-1440-xuanqing.png`、`t76-result-rolledback-1440-xuanqing.png`、`t76-hash-mismatch-1440-xuanqing.png`、`t76-conflict-409-1440-xuanqing.png`
+
+### 17.5 未验证边界与清理
+- **未验证边界**：(1) 真实 Linux 主机 + root 升级助手执行站内整机升级（停服务、原子切换、回滚、重启恢复）未在 Windows 开发机实机执行；本轮真实后端只验证 `supported=false` 的 not_linux 形态、状态/历史查询与确认令牌签发，supported/queued/运行中/成功/失败/回滚/重启恢复/409/422 路径通过 Playwright 路由拦截按 T74 契约模拟响应并用真实确认令牌走确认流程；(2) viewer/只读视角、403/隐藏入口由组件单测覆盖，未另起 viewer 浏览器会话；(3) 大文件 WebCrypto 分片与进度仅单测（E2E ZIP 829B）；(4) 1920 成功结果仅校验无横向溢出，完整交互与主题矩阵截图覆盖 1440/1366/1920；(5) 未在生产 nginx 实机部署、未重新打包发布包（由后续发布任务执行）；(6) E2E 期间后端重启的 503/428/409/422 资源日志属于预期错误路径。
+- **清理**：临时目录 `output/capture/t76-tmp`（含隔离 SQLite、临时口令文件、脚本、日志、测试 ZIP、结果 JSON）、本轮隔离后端/预览后台作业与 8000/4173 监听已清理；仅保留 `output/capture/t76-*.png` 17 张；本轮未改后端/部署构建脚本，`data/` 与正式 admin 未触碰，无本轮新增 pyc。
+
+## 18. T80 IOC 情报源页面（内置源展示、同步/测试与自定义源管理，2026-12-16）
+
+### 18.1 改动摘要
+- **入口与页签**：`src/frontend/src/pages/intel/IntelPage.tsx` 在「IOC 库」之后新增「IOC 情报源」页签（`value='feeds'`，`Rss` 图标，`useTabParam` 同步 URL `/intel?tab=feeds`），说明文案补充批量订阅的情报源；挂载 `IocFeedsTab`。`IocTab` 增加来源筛选联动：`IOC_DEFAULTS.source=''`，URL `/intel?tab=iocs&source=feed` 自动作为 `listIocs` 的 `source` 查询参数，显示「来源筛选 · feed（批量订阅入库）」标签并可一键清除（`清除来源筛选`）。
+- **API 与类型**：`src/frontend/src/api/ops/intel.ts` 新增 `listIocSources`、`createIocSource`、`updateIocSource`、`deleteIocSource`、`testIocSource`、`syncIocSource`（均 `POST /intel/ioc-sources/{id}/test|sync`）、`syncAllIocSources`（`POST /intel/ioc-sources/sync-all`，支持 `due_only`）；`src/frontend/src/types/ops.ts` 新增 `IocSourceKind`、`IocSourceSyncStatus`、`IocSourceSyncCounts`、`IocSource`、`IocSourceListResponse`、`IocSourceTestResult`、`IocSourceSyncResult`、`IocSourceSyncAllItem`、`IocSourceSyncAllResult`。字段与 T79 契约对齐（builtin_key/builtin/kind、last_sync_*、last_sync_counts、next_due_at、last_error 等）。
+- **IOC 订阅源页面**：新增 `pages/intel/IocFeedsTab.tsx` 与纯函数模块 `pages/intel/feedsUtils.ts`（排序、格式/等级/TLP 文案、间隔显示、统计 0 与缺失区分、标签解析、URL/表单校验、`parser_config` JSON 校验、`buildFeedPayload`、凭据脱敏、同步结果摘要、同步警告文案）。
+  - 顶部说明「内置 IOC 订阅源（批量入库）」与「情报源配置（IntelProvider 按指标实时查询）」的区别；`auto_sync_enabled=false`（如 `NDR_INTEL_FEED_AUTO=0`）时显示调度关闭提示；统计卡显示总数、已启用、自动同步、最近同步失败（加载/错误为「—」）。
+  - 列表内置源置顶（`sortFeedSources`）、「内置」徽标、中文名称/说明、格式、威胁类型/等级/置信度/TLP、标签、订阅地址/主页外链（仅 http(s)，`noopener noreferrer`）、许可证/归属、同步间隔、最近同步（相对/绝对时间与状态）、下次同步、HTTP 状态与耗时、上次同步统计 10 项（缺失为「—」，真实 0 显示 0）、脱敏后的 `last_error`。内置源不显示删除按钮，显示「内置源不可删除」；自定义源显示删除按钮。管理员可用卡片内开关切换启用/自动同步（真实 PATCH），查看只读「测试」「立即同步」「编辑」「删除」；viewer/非管理员不渲染任何写操作与开关（只显示只读提示），但保留「查看入库 IOC」跳转。
+  - 新建/编辑弹窗：自定义源字段包含名称、格式（lines/hosts/ips/domains/urls）、URL（http/https 校验与服务端出站提示）、间隔（5–10080 分钟）、启用/自动同步、威胁类型/等级/置信度/TLP、标签、许可证、主页、归属、说明、解析器配置 JSON 对象；编辑内置源时 URL/格式禁用并提示锁定，提交载荷仅包含运营字段（不发送 `url`/`format`/`kind`/`builtin_key`）；校验错误就地显示并保留输入，422 `fieldErrors` 回填字段，失败不清空表单。
+  - 测试调用 `POST /test` 只读探测并展示结果摘要（HTTP、解析/非法行/跳过/注释/重复、耗时、脱敏 message/error_code），不写入 IOC；同步调用 `POST /sync`，进行中按钮 loading 且防重复，409 `SYNC_IN_PROGRESS` 转为行内友好提示并恢复按钮；成功后展示「立即同步完成，IOC 库已刷新」与统计，刷新 `ioc-sources`/`iocs`/`stats` 查询，并可通过「查看入库 IOC」跳转 `/intel?tab=iocs&source=feed`；「同步全部启用源」展示逐项成功/失败汇总并脱敏失败原因，失败显示页面错误。删除自定义源经 `ConfirmDialog` 二次确认后调用 DELETE 并刷新。
+  - 空值安全：`items` 为 null/undefined、`last_sync_counts` 缺失或混入异常值均不崩溃；loading 显示骨架，列表请求失败显示 `OpsErrorBanner` 与重试；全部使用语义 token，无 `dangerouslySetInnerHTML`，无外部 CDN。
+
+### 18.2 新增测试与门禁（工作目录 `src/frontend`）
+- 新增：`pages/intel/feedsUtils.test.ts`（7 例：内置排序与空值、状态/间隔/格式/0 与缺失、URL/标签/parser JSON、内置载荷剔除锁定字段与自定义载荷、表单校验与 sourceToFeedForm、错误脱敏含 Bearer/Basic、同步结果摘要成功/失败）、`pages/intel/IocFeedsTab.test.tsx`（11 例：内置置顶徽标无删除与 last_error 脱敏、viewer 只读隐藏写控件、管理员启停/自动同步 PATCH 与刷新、编辑内置锁定与载荷、新建校验/422 保留输入/成功载荷、测试与同步结果/刷新/跳转、409 友好提示、同步全部汇总与页面错误、删除二次确认、auto_sync 关闭与空态、loading 骨架与错误横幅）、`pages/intel/IocTab.source.test.tsx`（2 例：source=feed 参数、来源标签与清除、无 source 不显示）。
+- 全量门禁：
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | exit 0 |
+| `npx vitest run` | exit 0；**63 个测试文件 / 497 个用例全部通过**（无 skip/xfail） |
+| `rm -rf dist && npm run build` | exit 0（2675 modules，仅 chunk 体积提示）；`dist/assets/index-Dnmq5ZNP.css 94.78 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-CUAAQQPE.js 1,942.26 kB` |
+
+### 18.3 隔离 release 真实后端浏览器 E2E（`output/capture/t80-tmp/e2e.py`，结果 `e2e-result.json`）
+- **环境**：临时目录 `output/capture/t80-tmp/data`、独立 SQLite `ndr.db`；隔离后端 127.0.0.1:8000（uvicorn，直接托管本轮 `src/frontend/dist`，本轮构建 JS `index-CUAAQQPE.js`），env：`NDR_DATA_DIR`、`NDR_DATABASE_URL=sqlite:///.../t80-tmp/data/ndr.db`、`NDR_ENV=production`、`NDR_EDITION=release`、`NDR_DEMO_MODE=false`、`NDR_SEED_DEMO=false`、`NDR_INTEL_FEED_AUTO=0`、`PYTHONDONTWRITEBYTECODE=1`。初始管理员口令由后端生成于隔离目录 `data/initial_admin_password.txt`（不打印、不入报告），隔离库管理员 `must_change_password=0`；临时 viewer `t80_viewer` 仅存在于隔离库，口令运行时随机生成；正式 `data/ndr.db` 与正式 admin 未触碰。因 `NDR_INTEL_FEED_AUTO=0`，页面显示调度关闭提示条（`feeds-auto-sync-off`），后台自动同步未在 E2E 中执行。
+- **真实后端验证（非 mock）**：启动后播种 3 个内置源（API id/名称：1 ShadowWhisperer Malware Domains、2 Phishing.Database Active Phishing IPs、3 Emerging Threats Compromised IPs）；页签 URL 同步且 `aria-selected=true`；内置源按 1/2/3 置顶、内置徽标、中文说明、格式/主页/许可证/归属与「内置源不可删除」、无删除按钮；统计总数 3；开关均有 aria-label；1440 无横向溢出/无 console error、无错误边界。真实 PATCH 启停内置源 1 与自动同步内置源 2 返回 200 且状态翻转/恢复；编辑内置源时 URL 与格式禁用，提交 PATCH 载荷仅含运营字段（不含 url/format/kind/builtin_key），间隔 720→「12 小时」，再真实保存恢复 360。真实 POST 新建自定义源（前置前端 URL 校验拦住 `ftp://` 并保留输入）返回 201，自定义源排序/标签/删除按钮正确；真实 PATCH 编辑自定义源名称/间隔/URL 返回 200 并刷新。真实测试与立即同步访问 `https://example.com/t80-ioc-feed.txt`：真实后端出站获取返回 `HTTP 404`、`ok=false`、`error_code=http_status`；页面分别展示「未通过（只读探测，未写入 IOC）」与「立即同步失败」、失败原因与卡内同步失败状态。经 ConfirmDialog 真实 DELETE 返回 204，卡片移除、列表剩 3 个内置源。viewer 独立浏览器会话：只读提示条、无任何 switch/写按钮/删除、保留「查看入库 IOC」、无 console error。点击「查看入库 IOC」真实导航到 `/intel?tab=iocs&source=feed`，显示来源筛选标签「feed（批量订阅入库）」；隔离库尚无真实同步入库的 IOC，列表为空态。
+- **受控模拟（Playwright 路由拦截，非后端真实结果，已明确标注）**：成功同步 UI（POST /ioc-sources/{id}/sync 200，解析 3/新增 2/更新 1，展示「立即同步完成，IOC 库已刷新」）；409 `SYNC_IN_PROGRESS`（行内提示「该订阅源正在同步中，请稍后重试。」并恢复按钮）；同步全部（混合结果：成功 1/失败 1，失败原因 `HTTP 404 token=***` 已脱敏，toast/汇总正常）。因 409 模拟响应，Chrome 仅产生 1 条预期资源 console.error `409 (Conflict)`，无 pageerror。
+- **矩阵与结果**：4 主题（xuanqing/haoyue/liujin/qinglan）× 3 视口（1366×768/1440×900/1920×1080）= 12 格，全部无横向溢出、无控制台错误、无错误边界、页签激活、3 个内置源卡片可见；`checks_total=45, checks_passed=45`、`matrix.total=12, failed=[]`。减少动效在各页面上下文中设为 `reduceMotion=true`。
+
+### 18.4 本轮截图（`output/capture/t80-*.png`，共 16 张，已用拼图目视抽查）
+- `t80-feeds-admin-1440-xuanqing.png`、`t80-feeds-edit-builtin-1440-xuanqing.png`、`t80-feeds-create-custom-1440-xuanqing.png`、`t80-feeds-test-failure-1440-xuanqing.png`、`t80-feeds-sync-failure-1440-xuanqing.png`、`t80-feeds-sync-success-mock-1440-xuanqing.png`、`t80-feeds-sync-409-mock-1440-xuanqing.png`、`t80-feeds-sync-all-mock-1440-xuanqing.png`、`t80-feeds-viewer-readonly-1440-xuanqing.png`、`t80-feeds-ioc-source-filter-1440-xuanqing.png`
+- 主题/视口：`t80-feeds-xuanqing-1366.png`、`t80-feeds-xuanqing-1440.png`、`t80-feeds-xuanqing-1920.png`、`t80-feeds-haoyue-1440.png`、`t80-feeds-liujin-1440.png`、`t80-feeds-qinglan-1440.png`
+
+### 18.5 未验证边界与清理
+- **未验证边界**：(1) 真实公网同步成功并把 IOC 写入本地库的完整链路未验证——真实出站只验证了 `example.com` 404 失败路径，成功同步与「同步全部」混合结果通过路由拦截按 T79 契约模拟；因此「同步成功后 IOC 库出现新增/停用条目」仅由单元测试（刷新查询/跳转）与真实来源标签/空态验证，未做真实入库后的 IOC 列表核对；(2) 内置源「测试/立即同步」未在 E2E 触发（避免真实拉取大型公网列表）；(3) 后台自动调度同步（`NDR_INTEL_FEED_AUTO` 默认开启）未在 E2E 验证，本轮以 `NDR_INTEL_FEED_AUTO=0` 确定性运行并验证了调度关闭提示；(4) 四主题×三视口矩阵验证布局/激活/无错误，完整交互流程仅在 1440×900 玄青曜黑下执行，其他主题为同页面只读展示；(5) 生产 nginx 托管未验证，本轮由后端同源静态托管最新构建产物；(6) 删除了本次自定义源后隔离库恢复为 3 个内置源，内置源测试与同步未产生数据。
+- **清理**：隔离后端后台作业、`output/capture/t80-tmp`（含隔离 SQLite、初始口令文件、临时 viewer、E2E 脚本与结果 JSON）已删除；8000 无监听；`output/capture/t80-*.png` 16 张保留；本轮未改后端/部署/构建脚本，正式 `data/ndr.db` 与 admin 未触碰，无本轮新增 pyc。
+
+
+---
+
+## 19. T72 最终发布实机 UI 验收（新主机 203.0.113.10，2026-12-16）
+
+### 19.1 环境与脚本
+- 目标：`https://203.0.113.10:9443/`（openEuler 24.03 LTS-SP4 x86_64，T72 最终构建 `1.0.0.20261216033959.nogit`，edition=release）；真实后端、真实 HTTPS 与最终发布 `dist`（`index-CUAAQQPE.js` 1,942,256 B、`index-Dnmq5ZNP.css` 94,777 B）。
+- 登录账号：临时管理员 `t72_verify`（验收后已删除并清理其 refresh_tokens/ws_tickets/api_tokens，保留审计；`admin` 未改动）。口令仅在运行内存通过环境变量传入，不写脚本/文档/日志。
+- 工具：Python playwright + Chromium headless（1920×1080 基准，1366/1440 视口矩阵）；脚本 `t72_ui_full.py` 从 `Temp` 运行后删除；结果 JSON 记录 `checks=38, failed=0, screens=31`；截图输出 `output/capture/t72-*.png`。
+### 19.2 覆盖检查（38 项全部通过）
+- **登录与实时通道**：登录成功进入控制台，总览顶栏/状态条显示实时通道；`websocket_connected`、`no_reconnect_banner`；无“实时连接已断开，正在重连…”。
+- **环境门控**：`/system?tab=settings&category=response`、`category=host` 显示锁定引导（`settings-env-gate-guide-response_live_enabled` / `settings-env-gate-guide-host_ops_enabled`）与说明；受门控项 `setting-row-*` 锁定/不可编辑并显示 `setting-gate-note-*`，锁定项不进入保存草稿；API 直接 `PUT` 开启返回 409 `LIVE_MODE_DISABLED`/`HOST_OPS_DISABLED` 且 details 完整，UI 无未捕获错误。
+- **内置特征库升级源 `/detection?tab=upgrade`**：2 条内置源带「内置源」标签、无删除按钮；编辑内置弹窗 `source-builtin-lock-note` 与核心字段禁用（name/url/kind/mirror/auth/proxy）；可修改启用/自动更新/间隔；“测试”对 URLhaus 返回连接正常 toast；点击“立即升级”打开弹窗；ET Open 真实公网升级/回滚在主机完成（见 QA_REPORT §17）。
+- **IOC 情报源 `/intel?tab=feeds`**：3 个内置源卡片（1 ShadowWhisperer、2 Phishing.Database、3 Emerging Threats）带内置徽标、无删除按钮并显示内置源不可删除；`feed-enabled-*`/`feed-auto-*` 开关；Emerging Threats“测试”返回解析 200 与 1787 条唯一 IOC；“立即同步”未对大型真实源触发；无控制台错误。
+- **release 隐藏演示**：`/system/info` `demo_mode=false`、`demo_features=false`；`/capture` 新建采集任务弹窗 `#ct-mode` 仅 `live`/`replay`，无 `demo` 选项；日志源/沙箱/GeoIP/分布式/大屏无演示入口。
+- **系统升级页 `/system/upgrade`**：真实支持状态（`supported=true`，当前版本/构建/edition=release/架构 x86_64、limits 正常）；上传正式 `sulan-ndr-1.0.0-offline-all.zip` 显示文件信息与本地 SHA 计算，期望 SHA 粘贴/匹配后提交按钮可用；SHA 不匹配提示且不可提交；提交触发 428 → 自动申请确认令牌 → 确认弹窗显示文件名/短 SHA/影响说明/令牌剩余有效时间；点击确认后真实升级作业进入进度卡片，状态经历 queued→validating→upgrading→restarting→succeeded；服务重启期间显示重启横幅并自动恢复轮询；成功后显示“升级成功，系统已切换到新版本”并可刷新；详情日志折叠可见；历史记录可查看。不支持状态通过 Playwright 路由拦截模拟（明确标注为模拟）覆盖 `upgrade-unsupported` 与 CLI 指引，不冒充真实证据。
+- **AI/2FA/静默时段/语音/探针/大屏/关于**：AI 无远程 provider 时展示降级/本地规则引擎；2FA 页面可进入且 status.available；通知路由静默时段抽屉可打开并保存；本地语音面板音色/语速/音量；分布式探针页部署指南显示 `.zip` 与 `python3 -m zipfile -e`；实时大屏各路由正常；关于页显示 release 正式版与「系统升级」入口。
+- **主题与视口矩阵**：4 主题（xuanqing/haoyue/liujin/qinglan）应用并刷新后持久化；1366×768、1440×900、1920×1080 下总览/升级页等无横向溢出、无错误边界；各页面无 console error、无 pageerror。
+- **预期错误路径说明**：真实提交升级先返回 428（确认令牌）、重启期间请求短暂失败/断连、409/422 校验拦截属于设计内预期；E2E 仅将未捕获 pageerror 与未预期 console error 计为失败；页面失败文案脱敏（不显示 token/口令/URL userinfo）。
+### 19.3 截图（`output/capture/t72-*.png`，UI 31 次截图/30 个唯一文件，另有升级流程 12 张）
+截图覆盖：登录/总览实时通道；`/system?tab=settings&category=response|host` 门控锁定与引导；特征库升级内置源列表/内置编辑锁定/测试/升级弹窗；IOC 情报源 3 内置源/测试结果；采集弹窗无 demo；系统升级页支持状态、文件已选、SHA 匹配、确认弹窗、升级进度/重启提示/成功结果/日志详情、不支持模拟；2FA、静默时段、语音、探针部署指南、大屏、关于；4 主题与 3 视口矩阵（1366/1440/1920）。
+### 19.4 未验证边界与清理
+- **未验证边界**：未在 Firefox/Safari 验证；大文件（GB 级）浏览器上传与 WebCrypto 分片进度仅由单测/组件测试覆盖（真实升级使用 82 MB 离线包）；全页面逐项 CRUD/表单自动化未覆盖；viewer 角色的浏览器视角未在主机单独验证（由组件单测与后端权限测试覆盖）；探针/多节点/断网续传可视化实机未验证；IM/SMTP 通知投递未实机验证；公网安全组未在主机内验证。
+- **清理**：临时管理员 `t72_verify` 及 refresh_tokens/ws_tickets/api_tokens 已删除（审计保留）；临时脚本/日志/JSON 与旧试验截图前缀已清理；仅保留最终 `output/capture/t72-*.png`；未修改 `admin` 口令与 `must_change_password=0`。
+---
+
+## 20. T4 在线升级前端：Gitee Releases 检查更新、管理员确认与升级进度（2026-12-16）
+
+### 20.1 改动摘要
+- **范围**：仅前端（`src/frontend/**`）与本文档；复用既有离线升级页 `/system/upgrade`（`UpgradePage`），在状态区之后新增「在线升级 Gitee Releases」`SectionCard`，原有 ZIP + SHA256 离线上传、作业进度、升级历史与 CLI 指引保持不变；未改后端、部署脚本或 CI。
+- **API / 类型**：
+  - `src/frontend/src/types/api.ts`：`ConfirmAction` 追加 `'system.online_upgrade'`。
+  - `src/frontend/src/types/system.ts`：新增 `OnlineUpgradeSource / OnlineUpgradeSignature / OnlineUpgradeLatestAsset / OnlineUpgradeLatest / OnlineUpgradeLimits / OnlineUpgradeCheckResult / OnlineUpgradeStatus / OnlineUpgradeSubmitResponse`（字段均可选，空值安全）。
+  - `src/frontend/src/api/ops/system.ts`：新增 `onlineUpgradeStatus({signal})` → `GET /api/v1/system/upgrade/online/status`、`onlineUpgradeCheck({signal})` → `POST /api/v1/system/upgrade/online/check`、`onlineUpgradeSubmit(confirmToken?, {signal})` → `POST /api/v1/system/upgrade/online/upgrade`（带 `X-Confirm-Token` 当令牌存在）。
+- **工具模块 `pages/system/upgradeUtils.ts`**：`ONLINE_UPGRADE_REASON_LABELS`（`not_linux / not_installed / helper_not_installed / helper_inactive / layout_invalid / public_key_unavailable / invalid_url / ssrf_blocked / outbound_blocked / signature_missing / signature_format_invalid / invalid_signature / manifest_invalid / manifest_assets_invalid / manifest_product_mismatch / edition_not_release / arch_unsupported / arch_mismatch / update_source_unreachable / release_api_invalid / release_response_too_large / release_asset_missing / manifest_asset_missing / too_many_redirects / download_timeout / already_latest / version_downgrade / build_downgrade / sha256_mismatch / size_mismatch / asset_too_large / upgrade_in_progress / online_upgrade_in_progress` 等中文标签）、`onlineUpgradeReasonLabel`、`onlineSignatureMeta`（valid→「Ed25519 签名校验通过」/ invalid→失败 cinnabar / unavailable→「签名校验不可用（缺受信公钥）」/ unchecked→「尚未校验」）、`describeOnlineUpgradeError(err, 'check'|'upgrade')` 与 `mapOnlineUpgradeError`（网络、429、5xx、CONFIRMATION_REQUIRED、OFFLINE_UPGRADE_UNSUPPORTED、UPGRADE_IN_PROGRESS（含 active_job_id / online_upgrade_in_progress 区分）、CONFLICT already_latest、SIGNATURE_INVALID、CHECKSUM_MISMATCH、PACKAGE_INVALID / PRODUCT_MISMATCH / ARCH_MISMATCH / EDITION_INVALID / VERSION_TOO_OLD / PAYLOAD_TOO_LARGE / VALIDATION_ERROR 中文可操作文案）。
+- **页面 `pages/system/UpgradePage.tsx`**：
+  - 查询：`ONLINE_STATUS_QUERY_KEY=['ops','system','upgrade','online','status']`，`useQuery` 调 `onlineUpgradeStatus`（`staleTime 10s`，窗口获焦刷新），「刷新状态」同时刷新离线状态、在线状态、作业与历史。
+  - 在线升级区展示：加载骨架（`online-upgrade-loading`，不渲染假数据）→ 状态错误 Banner + 重试（`online-status-error`）→ 不可用卡片（`online-upgrade-unavailable`，原因标签 + 原始 reason 码 + guidance；缺公钥 `public_key_unavailable` 追加 fail-closed 说明）→ 正常内容（`online-upgrade-content`）：当前版本/构建、版本类型/架构、更新源 URL（`online-source-url`）+ repository + 默认源/环境变量覆盖 Tag、上次检查时间、Ed25519 签名校验状态 Tag + 算法 + 是否配置公钥 + 密钥指纹（`online-signature-status` / `online-signature-message`）。
+  - 检查结果：`ok=false` 显示 `online-check-failure` Banner（中文原因 + reason 码 + message）并禁用立即升级；未检查（`online-not-checked`）提示先检查；发现新版本（`online-update-available`）显示目标版本/构建/edition、发布标签、发布说明（优先 `latest.release_notes`/`latest.body`，更新源未提供时展示「更新源未提供发布说明（仅提供签名清单与发布资产）。」而非伪造字段），`online-latest-detail` 展示最新版本、版本类型/产品、清单摘要（product/version/build/edition/资产数）、升级包资产（`online-asset-name` 名称/架构/大小/SHA-256）；已最新显示 `online-up-to-date`。检查失败（网络/429/5xx/422 SSRF）显示 `online-check-error` 中文文案 + 重试按钮 `online-check-retry`（失败不改写既有状态）。
+  - 管理员操作：`online-upgrade-actions` 内「检查更新」（`online-upgrade-check-btn`，调 `onlineUpgradeCheck`，成功后失效在线状态/离线状态/历史查询）与「立即升级」（`online-upgrade-now-btn`，仅当 available + 有可用更新 + 检查未失败 + 无活跃作业 + 非提交中时可点，否则显示 `online-upgrade-blocked-note` 说明具体原因）。
+  - 确认流程：`useConfirmedAction<[], OnlineUpgradeSubmitResponse>({action:'system.online_upgrade', target:'system', purpose:'ui:system.online_upgrade'})`；首次 POST 无令牌被真实后端 428 拦截 → 自动向 `POST /api/v1/system/confirmations` 申请令牌 → ConfirmDialog「确认执行在线自动升级？」（target「版本 X · 构建 Y · tag」、4 条影响说明：实时复查+签名校验+下载、核对清单 SHA-256/大小/版本/构建号/架构/产品名、root 升级助手停服/备份/原子替换/重启/失败回滚、服务短暂中断勿重复提交；令牌剩余秒数/过期重新获取；`online-upgrade-confirm-body`）→ 确认后携带真实令牌重试 → 202 进入既有进度卡；错误经 `mapOnlineUpgradeError` 转为中文显示于 `online-upgrade-error` Banner，`UPGRADE_IN_PROGRESS` 若带 `active_job_id` 则自动接管进度。
+  - 进度复用：提交成功 202 `{job_id, origin:'online', ...}` 后设置 `trackedJobId` 并复用既有 `useUpgradeJob` 轮询 `GET /api/v1/system/upgrade/offline/jobs/{job_id}`（活跃 2s、终态停止、服务重启 503/网络失败按 2s→4s→8s→16s→30s 退避并显示重启横幅、约 10 分钟宽限），成功/失败/回滚/日志摘要/历史详情全部沿用既有渲染；作业卡展示在线升级包信息。
+  - 权限：viewer 不渲染「检查更新/立即升级/上传」写入口，显示 `online-upgrade-admin-required` 只读 Banner（说明所有写请求仍由服务端按管理员校验并拦截）；仍可查看当前版本、更新源与签名状态。四主题沿用语义 token，`min-w-0` 与换行避免横向溢出。
+  - 顶部 PageHeader 描述更新为离线/在线双语。
+
+### 20.2 新增/更新测试与门禁（工作目录 `src/frontend`）
+- 更新 `pages/system/UpgradePage.test.tsx`：`vi.mock('@/api/ops/system')` 补齐三个在线 API mock；`beforeEach` 默认返回「无可用更新」在线状态；新增 describe「在线升级（Gitee Releases）」19 例（合计 29 例）：
+  1. 管理员检查更新：显示新版本/目标版本/发布标签/发布说明 fallback/签名通过及指纹/资产名/清单摘要，并启用「立即升级」。
+  2. 已是最新：显示 `online-up-to-date`，立即升级禁用并给出阻止原因。
+  3. `ok=false` 签名无效（`invalid_signature`）：展示检查未通过与中文原因，立即升级禁用。
+  4. 检查错误映射：网络失败、429、503、422 `ssrf_blocked`，均显示中文文案与重试按钮。
+  5. 428 二次确认：`issueConfirmation` 入参 `action='system.online_upgrade'`、`target='system'`、`purpose='ui:system.online_upgrade'`；首次 `onlineUpgradeSubmit(undefined)`、确认后 `onlineUpgradeSubmit('tok-online')`；弹窗 target 文案含「版本 1.1.0 · 构建 20261216.2 · v1.1.0」；202 后进入既有进度卡并展示成功结果。
+  6. 9 种升级错误中文映射：SIGNATURE_INVALID、CHECKSUM_MISMATCH、VERSION_TOO_OLD、ARCH_MISMATCH、UPGRADE_IN_PROGRESS（带 active_job_id 自动接管）、CONFLICT already_latest、429、503、VALIDATION_ERROR（ssrf_blocked）。
+  7. 重启恢复：作业轮询先 503 触发重启横幅，约 2 秒退避后恢复成功、横幅消失且轮询 ≥2 次。
+  8. 不可用缺公钥 fail-closed：`available=false reason=public_key_unavailable` 显示缺公钥/fail-closed 说明，空值字段安全显示「—」。
+  9. 加载态骨架不闪假数据；在线状态接口失败显示错误与重试。
+  10. viewer 只读：显示「仅管理员」只读 Banner，无在线操作按钮，不调用任何在线写 API。
+- 门禁结果（本机 `pnpm` 不在 PATH，等价使用 `node node_modules\<tool>\...`）：
+
+| 命令 | 结果 |
+| --- | --- |
+| `node node_modules\typescript\bin\tsc --noEmit` | exit 0 |
+| `node node_modules\vitest\vitest.mjs run src/pages/system/UpgradePage.test.tsx` | exit 0；29 passed |
+| `node node_modules\vitest\vitest.mjs run` | exit 0；**63 个测试文件 / 516 个用例全部通过**（20.66s） |
+| `node node_modules\vite\bin\vite.js build` | exit 0（10.35s，仅 chunk 体积提示）；`dist/assets/index-Dnmq5ZNP.css 94.78 kB`、`query-BpV0BKXD.js 93.96 kB`、`react-B-YUM0Wi.js 208.65 kB`、`echarts-BzuAhy5J.js 770.32 kB`、`index-xG3Jliex.js 1,961.90 kB` |
+
+### 20.3 隔离 release 真实后端浏览器 E2E（临时脚本 `output/capture/topen-tmp/e2e.py`，运行后已删除）
+- **环境**：临时目录 `output/capture/topen-tmp/data`、独立 SQLite、`NDR_ENV=production`、`NDR_EDITION=release`、`NDR_SEED_DEMO=false`、`NDR_DEMO_MODE=false`、随机端口、随机隔离管理员口令（仅内存，不写入日志/文档）、隔离库管理员 `must_change_password=0`；隔离后端托管本轮 `src/frontend/dist`（`index-xG3Jliex.js`/`index-Dnmq5ZNP.css`）；Playwright + Chromium 1223；隔离用户 `viewer_e2e`（viewer）经真实后端创建；正式 `data/ndr.db` 与正式 admin 未触碰。
+- **真实后端验证（非模拟）**：
+  - admin `GET /api/v1/system/upgrade/online/status` 200：`available=false`、`reason=not_linux`、`signature.status=unavailable`、`source.url=https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest`、`source.default=true`、`source.repository=Mr_Zhang1023/sulan-ndr`、`update_available=false`（Windows 开发机预期形态）。
+  - viewer `GET status` 200；viewer `POST /online/check` 403 `FORBIDDEN`、`POST /online/upgrade` 403 `FORBIDDEN`（服务端权限拦截）。
+  - admin `POST /online/upgrade` 无令牌 → 428 `CONFIRMATION_REQUIRED`（`reason=missing`）；`POST /api/v1/system/confirmations` → 201 `action=system.online_upgrade`、`target=system`、`purpose=ui:system.online_upgrade`、`expires_in_seconds=120`；带真实令牌 `POST /online/upgrade` → 409 `OFFLINE_UPGRADE_UNSUPPORTED`（`reason=not_linux`）；复用同一令牌 → 428（`reason=used`），验证一次性消费。
+  - 真实 UI 状态（截图 `topen-online-real-status-1440.png`）：`online-upgrade-unavailable` 显示「在线升级当前不可用…not_linux」、更新源 URL 正常、「立即升级」禁用、离线不支持 CLI 区块可见。
+- **Playwright 路由拦截模拟（非真实证据，明确标注「模拟」）**：仅模拟 `GET /online/status`、`POST /online/check`、带令牌的 `POST /online/upgrade` 202 与 `GET /offline/jobs/{id}` 轮询；**不带令牌的首次升级请求放行真实后端返回 428**，UI 自动发起的 `POST /api/v1/system/confirmations` 走真实后端并签发真实令牌（记录 `issued_action/target/purpose` 一致），确认弹窗点击后请求头 `X-Confirm-Token` 与真实签发令牌逐字节相等（`token_matched_real_issued=true`）。
+  - 检查更新：点击后展示「发现新版本 v1.1.0」「目标版本：1.1.0 · 构建 20261216.2 · 版本类型：正式版（release）」「发布标签：v1.1.0」、发布说明 fallback 文案、签名「Ed25519 签名校验通过」+ 指纹、资产 `sulan-ndr-1.1.0-linux-x86_64.zip`、清单摘要 `product=Sulan NDR · version=1.1.0 · build=20261216.2 · edition=release`。
+  - 确认与进度：确认弹窗「确认执行在线自动升级？」展示完整影响说明与「确认令牌有效，剩余 120 秒」；确认后 202 → 作业轮询 5 次（1 次 queued → 2 次 503 触发重启横幅「服务正在重启，等待恢复后继续…」「第 1 次」「下次等待 2 秒」「约 10 分钟」→ 1 次 upgrading → 1 次 succeeded），成功结果 `upgrade-result-succeeded` 出现且重启横幅消失。
+  - 错误态：`ok=false` 签名无效（`invalid_signature`）显示「更新检查未通过…invalid_signature…」且立即升级禁用；网络 `route.abort` 显示「无法连接后端服务，请检查网络或服务状态后重试」，点击「重试检查」后恢复成功。
+  - viewer 视角（1366，模拟 available+有更新+离线 supported）：`online-upgrade-admin-required` 可见且含「仅管理员」，`online-upgrade-actions/check/now` 计数 0，离线 `upgrade-admin-required` 可见且上传表单计数 0；除 `/api/v1/auth/*`（login/ws-ticket 正常 POST）外无写请求（`write_requests_from_viewer_page=[]`，共 36 个请求），viewer console error 为空。
+- **矩阵**：4 主题（xuanqing / haoyue / liujin / qinglan）× 3 视口（1366×768 / 1440×900 / 1920×1080）共 12 组，`docScrollWidth==clientWidth`、`offenders=[]`，无横向溢出。
+- **错误白名单**：`page_errors=[]`；`console_errors_all` 仅 4 条预期资源失败（428×1、503×2、`net::ERR_FAILED`×1），`console_errors_unexpected=[]`。
+- **结果**：`ok=true`，真实后端检查、模拟分支、矩阵、viewer 全部通过。
+
+### 20.4 本轮截图（`output/capture/topen-*.png`，共 19 张，已目视复核关键 4 张）
+- 状态与流程：`topen-online-real-status-1440.png`、`topen-online-check-update-1440.png`、`topen-online-confirm-1440.png`、`topen-online-restarting-1440.png`、`topen-online-succeeded-1440.png`、`topen-online-error-signature-1440.png`、`topen-online-viewer-1366.png`
+- 四主题 × 三视口矩阵（12 张）：`topen-online-matrix-{xuanqing,haoyue,liujin,qinglan}-{1366,1440,1920}.png`
+
+### 20.5 未验证边界与清理
+- **未验证边界**：(1) 真实 Linux 主机 + root 升级助手执行在线升级（Gitee Releases 实时检查、下载真实资产、验签、原子替换、重启恢复）未在 Windows 开发机实机执行；本轮真实后端只验证 release 形态下的 status/权限/确认令牌签发与消费、409 not_linux 拒绝，检查/升级/作业响应按 T2 契约通过 Playwright 路由拦截**模拟**（确认令牌与 428 走真实后端），真实公网 Gitee Releases 检查未从 UI 触发；(2) viewer 写权限拦截由真实后端 403 + 浏览器只读视角双覆盖，但真实 Linux supported 形态下的 viewer 点击未实机验证（前端已不渲染写按钮）；(3) 升级作业重启恢复的浏览器 503 为路由模拟，真实服务重启窗口仅由单测/E2E 轮询逻辑与既有 t76/T72 离线升级实机证据覆盖；(4) 未重新打包发布包（由后续发布任务执行）。
+- **清理**：临时目录 `output/capture/topen-tmp`（含隔离 SQLite、脚本、日志）、隔离后端进程与临时 listener 已清理；仅保留 `output/capture/topen-*.png` 19 张；未改后端/部署/CI，正式 `data/` 与正式 admin 未触碰。

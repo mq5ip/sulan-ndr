@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# 部署验证用 mock hostname。
+if [ "${1:-}" = "-I" ]; then echo "192.0.2.10"; exit 0; fi
+echo "sulan-ndr-verify"
+exit 0

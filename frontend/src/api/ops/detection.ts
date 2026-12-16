@@ -1,0 +1,78 @@
+import { api } from '@/api/client';
+import type { Page } from '@/types/api';
+import type {
+  AvSignature,
+  DetectionSummary,
+  EngineListResponse,
+  FileScanResult,
+  IdsRule,
+  RescanRequest,
+  RuleExportResponse,
+  RuleImportResult,
+} from '@/types/ops';
+
+type Params = Record<string, string | number | boolean | null | undefined>;
+
+export const detectionApi = {
+  summary(): Promise<DetectionSummary> {
+    return api.get<DetectionSummary>('/detection/summary');
+  },
+  engines(): Promise<EngineListResponse> {
+    return api.get<EngineListResponse>('/detection/engines');
+  },
+  updateEngine(name: string, body: { enabled?: boolean }): Promise<unknown> {
+    return api.patch(`/detection/engines/${encodeURIComponent(name)}`, body);
+  },
+  rescan(body: RescanRequest): Promise<unknown> {
+    return api.post('/detection/rescan', body);
+  },
+  scanFile(fileId: number | string): Promise<FileScanResult> {
+    return api.post<FileScanResult>(`/detection/files/${encodeURIComponent(String(fileId))}/scan`, {});
+  },
+
+  // ---- IDS 规则 ----
+  listIdsRules(params: Params = {}): Promise<Page<IdsRule>> {
+    return api.get<Page<IdsRule>>('/detection/ids-rules', params);
+  },
+  getIdsRule(id: number): Promise<IdsRule> {
+    return api.get<IdsRule>(`/detection/ids-rules/${id}`);
+  },
+  createIdsRule(body: Record<string, unknown>): Promise<IdsRule> {
+    return api.post<IdsRule>('/detection/ids-rules', body);
+  },
+  updateIdsRule(id: number, body: Record<string, unknown>): Promise<IdsRule> {
+    return api.patch<IdsRule>(`/detection/ids-rules/${id}`, body);
+  },
+  deleteIdsRule(id: number): Promise<void> {
+    return api.delete<void>(`/detection/ids-rules/${id}`);
+  },
+  importIdsRules(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
+    return api.post<RuleImportResult>('/detection/ids-rules/import', body);
+  },
+  exportIdsRules(): Promise<RuleExportResponse> {
+    return api.get<RuleExportResponse>('/detection/ids-rules/export', { format: 'json' });
+  },
+
+  // ---- AV 特征 ----
+  listAvSignatures(params: Params = {}): Promise<Page<AvSignature>> {
+    return api.get<Page<AvSignature>>('/detection/av-signatures', params);
+  },
+  getAvSignature(id: number): Promise<AvSignature> {
+    return api.get<AvSignature>(`/detection/av-signatures/${id}`);
+  },
+  createAvSignature(body: Record<string, unknown>): Promise<AvSignature> {
+    return api.post<AvSignature>('/detection/av-signatures', body);
+  },
+  updateAvSignature(id: number, body: Record<string, unknown>): Promise<AvSignature> {
+    return api.patch<AvSignature>(`/detection/av-signatures/${id}`, body);
+  },
+  deleteAvSignature(id: number): Promise<void> {
+    return api.delete<void>(`/detection/av-signatures/${id}`);
+  },
+  importAvSignatures(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
+    return api.post<RuleImportResult>('/detection/av-signatures/import', body);
+  },
+  exportAvSignatures(): Promise<RuleExportResponse> {
+    return api.get<RuleExportResponse>('/detection/av-signatures/export', { format: 'json' });
+  },
+};

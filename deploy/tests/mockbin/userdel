@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# 部署验证用 mock userdel。
+set -u
+echo "[mock userdel] $*" >> "${MOCK_LOG:-/dev/null}"
+name=""
+for a in "$@"; do case "$a" in -*) ;; *) name="$a" ;; esac; done
+[ -n "$name" ] && rm -f "${MOCK_STATE_DIR:?}/user_$name"
+exit 0
