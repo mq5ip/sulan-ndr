@@ -129,6 +129,13 @@ def test_empty_db_all_endpoints_200(client, viewer_headers):
     assert g["points"] == [] and g["arcs"] == [] and g["countries"] == []
     assert g["geo_source"] == "none" and g["degraded"] is True
     assert g["internal_assets"]["total"] == 0
+    # Additive diagnostics: the offline GeoIP dataset is available even when
+    # the window has no traffic at all.
+    assert g["geoip"]["available"] is True
+    assert g["geoip"]["source"] in ("builtin", "upgrade")
+    assert int(g["geoip"]["record_count"]) > 0
+    assert g["has_traffic"] is False and g["has_public_traffic"] is False
+    assert g["public_ip_count"] == 0 and g["unmatched_public"] == 0
 
     ac = client.get(f"{API}/attack-chains", headers=viewer_headers).json()
     assert ac["chains"] == [] and ac["total"] == 0 and ac["degraded"] is False
@@ -471,6 +478,24 @@ def test_geo_demo_db_and_lan(client, db_session, viewer_headers):
     assert c2["US"]["bytes"] == 1800 and c2["US"]["flows"] == 3
     assert "XX" not in c2
     assert len(g2["arcs"]) == 1
+    assert g2["geoip"]["available"] is True
+    assert g2["has_traffic"] is True and g2["has_public_traffic"] is True
+    assert g2["public_ip_count"] == 3
+
+
+def test_geo_internal_only_traffic_is_not_reported_as_geoip_missing(client, db_session, viewer_headers):
+    """GeoIP is installed; an internal-only window must not look like missing data."""
+    now = utcnow()
+    _mk_flow(db_session, "10.9.0.1", "10.9.0.2", dst_port=445, bytes_total=2048,
+             start_time=now - timedelta(minutes=5))
+    r = client.get(f"{API}/geo", params={"window": "24h"}, headers=viewer_headers)
+    assert r.status_code == 200, r.text
+    g = r.json()
+    assert g["points"] and all(p["is_internal"] for p in g["points"])
+    assert g["geo_source"] == "none" and g["degraded"] is True
+    assert g["geoip"]["available"] is True
+    assert g["has_traffic"] is True and g["has_public_traffic"] is False
+    assert g["public_ip_count"] == 0 and g["unmatched_public"] == 0
 
 
 # ---------------------------------------------------------------------------

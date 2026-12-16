@@ -435,7 +435,7 @@ export default function GeoipTab() {
   return (
     <div className="flex flex-col gap-4" data-testid="system-geoip-tab">
       <div className={`grid grid-cols-2 gap-3 ${isReleaseEdition ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}`}>
-        <StatCard label="归属地记录" value={formatNumber(total)} unit="条" icon={<Globe2 size={18} />} tone="cyan" loading={listQ.isLoading} />
+        <StatCard label="手工/导入记录" value={formatNumber(total)} unit="条" icon={<Globe2 size={18} />} tone="cyan" hint="仅本地数据库中的覆盖记录；内置/升级数据集单独生效" loading={listQ.isLoading} />
         {!isReleaseEdition ? (
           <StatCard label="演示数据记录" value={formatNumber(demoTotal)} unit="条" tone="gold" hint="标记为演示的合成归属数据" loading={demoQ.isLoading} />
         ) : null}
@@ -502,8 +502,8 @@ export default function GeoipTab() {
       {!isAdmin ? <Banner tone="readonly">只读账号可查询与查看归属地记录；新增、编辑、删除、导入、导出与重建索引需要管理员权限。</Banner> : null}
 
       <SectionCard
-        title="归属地记录"
-        description="本地 GeoIP 网段库；可通过 CSV / JSON 批量导入或手工维护"
+        title="手工/导入归属地记录"
+        description="仅保存手工新增或导入的覆盖记录（可留空）；内置或联网升级 GeoIP 数据集在上方展示并自动生效，不写入本表"
         padding="none"
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -577,8 +577,8 @@ export default function GeoipTab() {
               onPageChange: list.setPage,
               onPageSizeChange: list.setPageSize,
             }}
-            emptyTitle="暂无归属地记录"
-            emptyDescription="可通过「新增记录」或「导入」维护本地 GeoIP 网段库。"
+            emptyTitle="暂无手工/导入归属地记录"
+            emptyDescription="内置或联网升级 GeoIP 数据集仍会正常生效并用于地理态势落点；本表仅用于手工覆盖特定网段。可在上方查看当前生效数据集，或通过「新增记录」「导入」维护覆盖记录。"
             emptyAction={isAdmin ? <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新增记录</Button> : undefined}
           />
         )}

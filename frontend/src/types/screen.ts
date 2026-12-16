@@ -292,12 +292,26 @@ export interface GeoCountry {
 
 export type GeoSource = 'db' | 'demo_seed' | 'none' | string;
 
+export interface GeoipDatasetInfo {
+  available?: boolean;
+  source?: 'builtin' | 'upgrade' | string | null;
+  version?: string | null;
+  record_count?: number | null;
+  source_name?: string | null;
+  updated_at?: string | null;
+}
+
 export interface GeoResponse extends DashboardMeta {
   points: GeoPoint[];
   arcs: GeoArc[];
   countries: GeoCountry[];
   internal_assets?: { with_location?: number; total?: number } | null;
   geo_source?: GeoSource;
+  geoip?: GeoipDatasetInfo | null;
+  has_traffic?: boolean;
+  has_public_traffic?: boolean;
+  public_ip_count?: number;
+  unmatched_public?: number;
 }
 
 // ---------- GET /dashboards/attack-chains ----------

@@ -1516,6 +1516,40 @@ def get_status() -> dict[str, Any]:
     }
 
 
+def effective_dataset_meta() -> dict[str, Any]:
+    """Lightweight summary of the GeoIP dataset that lookups will actually use.
+
+    Unlike *get_status* this never parses the upgraded dataset and only loads
+    the built-in dataset when its file exists (the lookup index is cached after
+    the first load).  Dashboards use it to distinguish "GeoIP data is missing"
+    from "GeoIP data is ready but the selected window has no public traffic".
+    """
+    current_meta = _section_meta(_current_dir())
+    if current_meta is not None:
+        try:
+            count: int | None = int(current_meta.get("record_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        return {
+            "available": True,
+            "source": "upgrade",
+            "version": str(current_meta.get("version") or "upgrade"),
+            "record_count": count,
+            "source_name": current_meta.get("source_name") or "upgrade",
+            "updated_at": current_meta.get("updated_at"),
+        }
+    builtin = _builtin_summary()
+    available = bool(builtin.get("record_count"))
+    return {
+        "available": available,
+        "source": "builtin" if available else None,
+        "version": builtin.get("version"),
+        "record_count": builtin.get("record_count") or 0,
+        "source_name": "DB-IP Lite" if available else None,
+        "updated_at": builtin.get("updated_at"),
+    }
+
+
 def _audit_result(
     action: str,
     resource_type: str,

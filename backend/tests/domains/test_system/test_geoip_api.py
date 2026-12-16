@@ -558,6 +558,10 @@ def test_upgrade_lifecycle_atomic_rotation_failures_and_rollback(client, admin_h
         assert status["builtin"]["record_count"] == 711_225
         assert status["last_status"] == "success" and status["last_error"] is None
         assert status["last_check_at"] and status["last_update_at"]
+        meta = geoip_data.effective_dataset_meta()
+        assert meta["available"] is True and meta["source"] == "upgrade"
+        assert meta["version"] == "2026-11" and meta["record_count"] == 2
+        assert meta["source_name"] == "mock-v1"
 
         hit = _lookup(client, viewer_headers, "8.8.8.8")
         assert hit["matched"] is True and hit["source"] == "upgrade"

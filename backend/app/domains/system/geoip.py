@@ -442,6 +442,22 @@ def lookup_ip(db: Session, ip_value: str) -> dict[str, Any]:
     return _empty_lookup(str(addr))
 
 
+def dataset_summary() -> dict[str, Any]:
+    """Summary of the currently effective offline/upgraded GeoIP dataset."""
+    try:
+        return geoip_data.effective_dataset_meta()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("GeoIP dataset summary failed: %s", exc)
+        return {
+            "available": False,
+            "source": None,
+            "version": None,
+            "record_count": 0,
+            "source_name": None,
+            "updated_at": None,
+        }
+
+
 # ---------------------------------------------------------------------------
 # Import / export
 # ---------------------------------------------------------------------------

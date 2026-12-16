@@ -1174,6 +1174,7 @@ def geo(
         any_non_demo = False
         any_demo = False
         unmatched_public = 0
+        public_ips = 0
         for ip in ip_bytes.keys():
             internal = _is_internal_ip(ip, asset_internal.get(ip))
             if internal:
@@ -1188,6 +1189,7 @@ def geo(
                     "as_org": None,
                 }
                 continue
+            public_ips += 1
             try:
                 g = geoip.lookup_ip(db, ip)
             except Exception:
@@ -1309,6 +1311,11 @@ def geo(
         else:
             geo_source = "none"
         degraded = geo_source == "none" or unmatched_public > 0
+        try:
+            geoip_dataset = geoip.dataset_summary()
+        except Exception:  # pragma: no cover - defensive
+            logger.exception("geo: dataset summary failed")
+            geoip_dataset = {"available": False, "source": None, "version": None, "record_count": 0}
 
         result = {
             "points": points,
@@ -1317,6 +1324,13 @@ def geo(
             "internal_assets": {"with_location": 0, "total": internal_total},
             "degraded": bool(degraded),
             "geo_source": geo_source,
+            # Additive diagnostics: distinguishes "geo data unavailable" from
+            # "geo data ready, but this window has no (public) traffic".
+            "geoip": geoip_dataset,
+            "has_traffic": bool(ip_bytes),
+            "has_public_traffic": public_ips > 0,
+            "public_ip_count": public_ips,
+            "unmatched_public": unmatched_public,
         }
         result.update(_window_meta(win))
         return result

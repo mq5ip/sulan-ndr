@@ -96,6 +96,9 @@ def test_release_hides_demo_settings_and_rejects_writes(release_edition, client,
     for hidden in ("demo.traffic_enabled", "capture.demo_traffic_enabled", "geo.demo_seed_enabled"):
         assert hidden not in keys
     assert "demo" not in body["categories"]
+    # "geo" only contained the demo seed switch; release must not advertise an
+    # empty "地理信息" category in system settings.
+    assert "geo" not in body["categories"]
     assert body["total"] == len(body["items"])
 
     r = client.get("/api/v1/system/settings?category=demo", headers=viewer_headers)
@@ -105,6 +108,9 @@ def test_release_hides_demo_settings_and_rejects_writes(release_edition, client,
     r = client.get("/api/v1/system/settings?category=site", headers=viewer_headers)
     assert r.status_code == 200, r.text
     assert "site.name" in {item["key"] for item in r.json()["items"]}
+
+    r = client.get("/api/v1/system/settings?category=geo", headers=viewer_headers)
+    assert r.status_code == 422
 
     r = client.put(
         "/api/v1/system/settings",

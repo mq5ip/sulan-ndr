@@ -138,7 +138,14 @@ def _release_registry_data():
         return registry, by_key, categories
     vis_registry = tuple(d for d in registry if d.key not in hidden_keys and d.category not in hidden_categories)
     vis_by_key = {d.key: d for d in vis_registry}
-    vis_categories = tuple(c for c in categories if c not in hidden_categories)
+    # Hide categories whose only settings were removed in this edition (for
+    # example "geo" in release, where only geo.demo_seed_enabled existed) so
+    # the settings UI never shows an empty category with no rows.
+    vis_categories = tuple(
+        c
+        for c in categories
+        if c not in hidden_categories and any(d.category == c for d in vis_registry)
+    )
     return vis_registry, vis_by_key, vis_categories
 
 

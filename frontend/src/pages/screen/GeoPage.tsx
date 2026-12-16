@@ -21,6 +21,7 @@ import {
 } from './components/ScreenUI';
 import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
 import { screenQueryRefetchInterval } from './realtime';
+import { resolveGeoState } from './geoState';
 import { THREAT_META, normalizeThreatLevel, severityHex, truncateText, type ThreatTone } from './utils';
 import {
   WORLD_GRATICULE,
@@ -126,6 +127,9 @@ export default function GeoPage() {
   const countries = useMemo(() => data?.countries ?? [], [data]);
   const geoSource = data?.geo_source ?? 'none';
   const degraded = Boolean(data?.degraded);
+  const geoip = data?.geoip;
+  const publicPointCount = points.reduce((n, p) => n + (isInternalPoint(p) ? 0 : 1), 0);
+  const { geoipAvailable, geoipMissing, noTraffic, noPublicTraffic, partiallyUnmatched } = resolveGeoState(data, publicPointCount);
 
   const mapPoints = useMemo(
     () => points.filter(isMappablePoint).sort((a, b) => b.flows - a.flows || a.ip.localeCompare(b.ip)),
@@ -245,8 +249,17 @@ export default function GeoPage() {
   const isReleaseEdition = useIsReleaseEdition();
   const rawDemoSource = geoSource === 'demo_seed';
   const isDemo = !isReleaseEdition && rawDemoSource;
-  const sourceLabel = isDemo ? '演示数据' : (isReleaseEdition && rawDemoSource) ? '内置地理库' : geoSource === 'db' ? 'GeoIP 数据库' : '未配置 GeoIP';
-  const sourceTone: 'gold' | 'cyan' = isDemo || geoSource === 'none' ? 'gold' : 'cyan';
+  const datasetLabel = geoip?.source === 'upgrade' ? 'GeoIP 升级数据集' : 'GeoIP 内置库';
+  const sourceLabel = isDemo
+    ? '演示数据'
+    : (isReleaseEdition && rawDemoSource)
+      ? '内置地理库'
+      : geoSource === 'db'
+        ? 'GeoIP 数据库'
+        : geoipAvailable
+          ? datasetLabel
+          : '未配置 GeoIP';
+  const sourceTone: 'gold' | 'cyan' = isDemo || geoipMissing ? 'gold' : 'cyan';
 
   const notes: { tone: 'gold' | 'danger' | 'cyan'; text: string; testId?: string }[] = [];
   if (data) {
@@ -256,14 +269,26 @@ export default function GeoPage() {
         testId: 'geo-demo-note',
         text: '演示数据：当前地图落点与归属来自内置演示 GeoIP 数据集（demo_seed），用于展示地理态势效果，不代表真实 IP 归属。',
       });
-    } else if (geoSource === 'none') {
+    } else if (geoipMissing) {
       notes.push({
         tone: 'gold',
         testId: 'geo-none-note',
         text: 'GeoIP 缺失：未命中 GeoIP 数据库的公网 IP 归属显示为「未知」，不在地图上落点；内网资产不参与地理落点。',
       });
+    } else if (noTraffic) {
+      notes.push({
+        tone: 'gold',
+        testId: 'geo-no-traffic-note',
+        text: `GeoIP 数据集已生效（${geoip?.source === 'upgrade' ? '升级数据集' : '内置离线库'}${geoip?.version ? ' ' + geoip.version : ''}${geoip?.record_count ? '，' + formatNumber(geoip.record_count) + ' 条记录' : ''}）；当前时间窗内暂无流量，因此没有地图落点。捕获到流量后将自动落点，也可切换时间窗查看历史流量。`,
+      });
+    } else if (noPublicTraffic) {
+      notes.push({
+        tone: 'gold',
+        testId: 'geo-no-public-note',
+        text: 'GeoIP 数据集已生效；当前时间窗内仅有内网流量，没有公网 IP 可绘制地理落点，内网资产不参与地理落点。',
+      });
     }
-    if (degraded && geoSource !== 'none') {
+    if (partiallyUnmatched) {
       notes.push({
         tone: 'gold',
         testId: 'geo-degraded-note',
@@ -273,11 +298,20 @@ export default function GeoPage() {
   }
 
   const hasMapData = mapPoints.length > 0 || arcs.length > 0;
-  const emptyMapTitle = geoSource === 'none' ? 'GeoIP 缺失，暂无地图落点' : '暂无可定位的地理数据';
-  const emptyMapDesc =
-    geoSource === 'none'
-      ? '未配置 GeoIP 数据库，公网 IP 归属显示为未知；内网资产不参与地理落点。可在系统设置或数据目录补充 GeoIP 数据后重试。'
-      : '当前时间窗内没有位于公网且已定位的流量。内网资产与未定位公网 IP 不绘制在地图上，可在右侧「未知位置」查看。';
+  const emptyMapTitle = geoipMissing
+    ? 'GeoIP 缺失，暂无地图落点'
+    : noTraffic
+      ? '当前时间窗暂无流量'
+      : noPublicTraffic
+        ? '当前时间窗暂无公网流量'
+        : '暂无可定位的地理数据';
+  const emptyMapDesc = geoipMissing
+    ? '未配置 GeoIP 数据库，公网 IP 归属显示为未知；内网资产不参与地理落点。可在「系统管理 → 系统设置 → GeoIP 管理」补充数据后重试。'
+    : noTraffic
+      ? `GeoIP 数据集已生效${geoip?.version ? '（版本 ' + geoip.version + '）' : ''}，但当前时间窗内没有采集到流量，暂无可绘制的地理落点。可切换时间窗查看历史流量；若实时窗口一直没有流量，请检查采集链路与网卡收包状态。`
+      : noPublicTraffic
+        ? 'GeoIP 数据集已生效；当前时间窗内只有内网流量，内网资产不参与地理落点。出现公网流量后将自动落点。'
+        : '当前时间窗内没有位于公网且已定位的流量。内网资产与未定位公网 IP 不绘制在地图上，可在右侧「未知位置」查看。';
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3" data-testid="geo-page">
@@ -323,7 +357,7 @@ export default function GeoPage() {
                   刷新失败 · 显示缓存
                 </ScreenBadge>
               ) : null}
-              {degraded ? (
+              {partiallyUnmatched ? (
                 <ScreenBadge tone="gold" dot title="GeoIP 数据不完整或存在未定位公网 IP">
                   部分未定位
                 </ScreenBadge>
@@ -689,10 +723,18 @@ export default function GeoPage() {
                 <span className="inline-flex items-center gap-1.5">
                   <span
                     className="h-1.5 w-1.5 rounded-full"
-                    style={{ background: isDemo || geoSource === 'none' ? 'var(--tj-gold-500)' : 'var(--tj-ok)' }}
+                    style={{ background: isDemo || geoipMissing ? 'var(--tj-gold-500)' : 'var(--tj-ok)' }}
                     aria-hidden
                   />
-                  数据源：{isDemo ? '演示 GeoIP 数据集（demo_seed）' : (isReleaseEdition && rawDemoSource) ? '内置离线地理数据集' : geoSource === 'db' ? 'GeoIP 数据库匹配' : '未配置（GeoIP 缺失）'}
+                  数据源：{isDemo
+                    ? '演示 GeoIP 数据集（demo_seed）'
+                    : (isReleaseEdition && rawDemoSource)
+                      ? '内置离线地理数据集'
+                      : geoSource === 'db'
+                        ? `GeoIP 数据库匹配${geoip?.version ? '（' + geoip.version + '）' : ''}`
+                        : geoipAvailable
+                          ? `${geoip?.source === 'upgrade' ? '联网升级数据集' : '内置离线库'}${geoip?.version ? '（' + geoip.version + '）' : ''}${geoip?.record_count ? ' · ' + formatNumber(geoip.record_count) + ' 条' : ''}`
+                          : '未配置（GeoIP 缺失）'}
                 </span>
                 <span>内网资产 {formatNumber(internalCount)} 个不参与落点</span>
                 <span>未定位公网 IP {formatNumber(unknownPoints.length)} 个</span>

@@ -86,8 +86,9 @@ export default function SystemSettingsTab() {
   const qc = useQueryClient();
   const isReleaseEdition = useIsReleaseEdition();
   const [urlCat, setCat] = useUrlParam('category', 'site');
-  // 正式版（release）不提供演示模式分类；直接访问 ?category=demo 时回退到站点与品牌
-  const cat = isReleaseEdition && urlCat === 'demo' ? 'site' : urlCat;
+  // 正式版（release）不提供演示模式分类；geo 分类原先只有演示种子开关，正式版
+  // 同样没有可配置项（GeoIP 管理在独立页签）。直接访问这些分类时回退到站点与品牌。
+  const cat = isReleaseEdition && (urlCat === 'demo' || urlCat === 'geo') ? 'site' : urlCat;
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [raw, setRaw] = useState<Record<string, string>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -100,9 +101,10 @@ export default function SystemSettingsTab() {
     staleTime: 15_000,
   });
   const items: SettingRow[] = (q.data?.items ?? []) as SettingRow[];
-  const categories: string[] = (Array.isArray(q.data?.categories) ? q.data.categories : Object.keys(CATEGORY_LABEL)).filter(
-    (c) => !isReleaseEdition || c !== 'demo',
-  );
+  const categories: string[] = (Array.isArray(q.data?.categories)
+    ? q.data.categories
+    : Object.keys(CATEGORY_LABEL).filter((c) => !isReleaseEdition || (c !== 'demo' && c !== 'geo'))
+  ).filter((c) => !isReleaseEdition || c !== 'demo');
   const gates = normalizeEnvGates(q.data?.env_gates);
 
   const gateForItem = (it: SettingRow): EnvGate | undefined =>

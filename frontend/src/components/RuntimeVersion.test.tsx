@@ -2,7 +2,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RuntimeVersionLabel, useRuntimeVersion } from './RuntimeVersion';
-import { resolveRuntimeVersion } from '@/lib/version';
+import { APP_VERSION, resolveRuntimeVersion } from '@/lib/version';
 import { systemApi } from '@/api/system';
 import type { VersionInfo } from '@/types/api';
 
@@ -24,7 +24,7 @@ function wrap(client: QueryClient) {
 
 describe('resolveRuntimeVersion', () => {
   it('falls back to APP_VERSION when runtime info is missing or version is empty', () => {
-    expect(resolveRuntimeVersion(null)).toEqual({ version: '1.0.0', build: null, buildLabel: '—', source: 'fallback', gitCommit: null });
+    expect(resolveRuntimeVersion(null)).toEqual({ version: APP_VERSION, build: null, buildLabel: '—', source: 'fallback', gitCommit: null });
     expect(resolveRuntimeVersion(undefined).source).toBe('fallback');
     expect(resolveRuntimeVersion({ version: '   ' }).source).toBe('fallback');
   });
@@ -59,7 +59,7 @@ describe('RuntimeVersionLabel', () => {
     const el = await screen.findByTestId('rv');
     await waitFor(() => expect(el.getAttribute('data-version-source')).toBe('fallback'));
     expect(el.getAttribute('data-build')).toBe('');
-    expect(el.textContent).toContain('v1.0.0');
+    expect(el.textContent).toContain(`v${APP_VERSION}`);
     expect(el.textContent).not.toContain('build');
     expect(el.getAttribute('title')).toContain('/version');
   });
