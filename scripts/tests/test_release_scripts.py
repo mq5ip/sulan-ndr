@@ -366,3 +366,125 @@ def test_scrub_hides_tokens():
     text = "POST https://x?access_token=SECRET123&a=1 Authorization: Bearer SECRET123"
     scrubbed = pub._scrub(text, "SECRET123")
     assert "SECRET123" not in scrubbed
+
+
+def _gitee_ctx() -> dict:
+    return {"tag": "v1.0.0", "version": VERSION, "files": []}
+
+
+def _fake_gitee_check(check_status: int, check_body: bytes):
+    calls = []
+
+    def fake(method, path, token, **kwargs):
+        calls.append((method, path))
+        if "/releases/tags/" in path:
+            return check_status, check_body
+        if path.endswith("/tags"):
+            return 201, b"{}"
+        if path.endswith("/releases"):
+            return 201, b'{"id": 101}'
+        raise AssertionError(f"unexpected gitee call {method} {path}")
+
+    return fake, calls
+
+
+@pytest.mark.parametrize(
+    "check_body",
+    [b"null", b"", b"{}", b"[]", b"not-json", b'{"id": null}', b'{"id": ""}', b'{"id": true}', b'{"id": []}'],
+)
+def test_publish_gitee_200_without_valid_id_treated_as_not_found(monkeypatch, check_body):
+    fake, calls = _fake_gitee_check(200, check_body)
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    url = pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
+    assert url == "https://gitee.com/owner/repo/releases/tag/v1.0.0"
+    assert calls == [
+        ("GET", "/repos/owner/repo/releases/tags/v1.0.0"),
+        ("POST", "/repos/owner/repo/tags"),
+        ("POST", "/repos/owner/repo/releases"),
+    ]
+
+
+@pytest.mark.parametrize("check_body", [b'{"id": 101}', b'{"id": 0}', b'{"id": "rel-1"}'])
+def test_publish_gitee_200_with_valid_id_refuses_existing_release(monkeypatch, check_body):
+    fake, calls = _fake_gitee_check(200, check_body)
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    with pytest.raises(pub.PublishError, match="已存在"):
+        pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
+    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+
+
+def test_publish_gitee_404_continues_and_other_status_fails(monkeypatch):
+    fake, calls = _fake_gitee_check(404, b"{}")
+    monkeypatch.setattr(pub, "_gitee_call", fake)
+    assert pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes").endswith("/releases/tag/v1.0.0")
+    assert [c[0] for c in calls] == ["GET", "POST", "POST"]
+
+    for status in (500, 403, 401):
+        fake, calls = _fake_gitee_check(status, b'{"message": "error"}')
+        monkeypatch.setattr(pub, "_gitee_call", fake)
+        with pytest.raises(pub.PublishError):
+            pub.publish_gitee(_gitee_ctx(), "unit-test-token-gitee", "owner/repo", "notes")
+        assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+
+
+def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_path, monkeypatch, capsys):
+    dirp = make_release_dir(tmp_path)
+    _, pub_path = _sign_release(dirp)
+    monkeypatch.delenv("GITEE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("GITEE_TOKEN", "unit-test-token-gitee")
+    uploaded = []
+    sequence = []
+
+    def fake_http(method, url, *, headers=None, body=None, timeout=60.0):
+        path = url.split("?", 1)[0]
+        sequence.append((method, path))
+        if "/releases/tags/" in path:
+            return 200, b"null", {}
+        if path.endswith("/tags"):
+            return 201, b"{}", {}
+        if path.endswith("/releases"):
+            return 201, b'{"id": 303}', {}
+        if "/attach_files" in path:
+            import re as _re
+
+            match = _re.search(rb'filename="([^"]+)"', body or b"")
+            assert match, "multipart body missing filename"
+            uploaded.append(match.group(1).decode())
+            return 201, json.dumps({"browser_download_url": "https://gitee.com/files/x"}).encode(), {}
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+    monkeypatch.setattr(pub, "_http_request", fake_http)
+    rc = pub.main(["--provider", "gitee", "--dir", str(dirp), "--public-key", str(pub_path)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    assert sequence[0] == ("GET", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/tags/v1.0.0")
+    assert sequence[1][0] == "POST" and sequence[1][1].endswith("/tags")
+    assert sequence[2] == ("POST", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases")
+    assert len(uploaded) == 8
+    assert "update-manifest.json.sig" in uploaded
+    assert "发布完成" in captured.out
+    assert "已存在" not in captured.err
+
+
+def _github_ctx() -> dict:
+    return {"tag": "v1.0.0", "version": VERSION, "files": []}
+
+
+def test_publish_github_200_with_id_refuses_existing_and_body_without_id_fails_closed(monkeypatch):
+    calls = []
+
+    def fake_existing(method, url, token, **kwargs):
+        calls.append((method, url))
+        return 200, b'{"id": 7}'
+
+    monkeypatch.setattr(pub, "_github_call", fake_existing)
+    with pytest.raises(pub.PublishError, match="已存在"):
+        pub.publish_github(_github_ctx(), "unit-test-token-github", "owner/repo", "notes")
+    assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]
+
+    for body in (b"null", b"{}", b"", b"not-json"):
+        calls.clear()
+        monkeypatch.setattr(pub, "_github_call", lambda method, url, token, _body=body, **kw: (calls.append((method, url)) or (200, _body)))
+        with pytest.raises(pub.PublishError, match="缺少有效 id"):
+            pub.publish_github(_github_ctx(), "unit-test-token-github", "owner/repo", "notes")
+        assert calls == [("GET", "/repos/owner/repo/releases/tags/v1.0.0")]

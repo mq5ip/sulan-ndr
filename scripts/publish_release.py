@@ -310,14 +310,36 @@ def _parse_json(raw: bytes) -> Any:
         return None
 
 
+def _valid_release_id(value: Any) -> bool:
+    """Release id must be a non-bool int or a non-empty string."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= 0
+    if isinstance(value, str):
+        return bool(value.strip())
+    return False
+
+
+def _release_from_body(body: bytes) -> dict[str, Any] | None:
+    """Return the parsed release dict only when it carries a valid id."""
+    data = _parse_json(body)
+    if isinstance(data, dict) and _valid_release_id(data.get("id")):
+        return data
+    return None
+
+
 def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str:
     tag = ctx["tag"]
     base = f"/repos/{repo}"
     quoted_tag = urllib.parse.quote(tag, safe="")
     status, body = _gitee_call("GET", f"{base}/releases/tags/{quoted_tag}", token)
     if status == 200:
-        raise PublishError(f"Gitee Release 已存在（{tag}），拒绝覆盖")
-    if status != 404:
+        if _release_from_body(body) is not None:
+            raise PublishError(f"Gitee Release 已存在（{tag}），拒绝覆盖")
+        # Gitee returns HTTP 200 with body `null` when the release does not exist;
+        # only a dict carrying a valid id counts as an existing release.
+    elif status != 404:
         raise _api_error("gitee", "检查 Release", status, body, token)
 
     status, body = _gitee_call("POST", f"{base}/tags", token, payload={"tag_name": tag, "ref": "main", "message": f"Release {tag}"})
@@ -336,7 +358,7 @@ def publish_gitee(ctx: dict[str, Any], token: str, repo: str, notes: str) -> str
     if status not in (200, 201):
         raise _api_error("gitee", "创建 Release", status, body, token)
     release = _parse_json(body)
-    if not isinstance(release, dict) or not isinstance(release.get("id"), (int, str)):
+    if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
         raise PublishError("gitee 创建 Release 响应缺少 id")
     release_id = release["id"]
 
@@ -368,8 +390,10 @@ def publish_github(ctx: dict[str, Any], token: str, repo: str, notes: str) -> st
     quoted_tag = urllib.parse.quote(tag, safe="")
     status, body = _github_call("GET", f"/repos/{repo}/releases/tags/{quoted_tag}", token)
     if status == 200:
-        raise PublishError(f"GitHub Release 已存在（{tag}），拒绝覆盖")
-    if status != 404:
+        if _release_from_body(body) is not None:
+            raise PublishError(f"GitHub Release 已存在（{tag}），拒绝覆盖")
+        raise PublishError(f"GitHub 检查 Release 返回 200 但响应缺少有效 id，拒绝继续以免覆盖已有 Release（{tag}）")
+    elif status != 404:
         raise _api_error("github", "检查 Release", status, body, token)
 
     status, body = _github_call(
@@ -388,7 +412,7 @@ def publish_github(ctx: dict[str, Any], token: str, repo: str, notes: str) -> st
     if status not in (200, 201):
         raise _api_error("github", "创建 Release", status, body, token)
     release = _parse_json(body)
-    if not isinstance(release, dict) or not isinstance(release.get("id"), (int, str)):
+    if not isinstance(release, dict) or not _valid_release_id(release.get("id")):
         raise PublishError("github 创建 Release 响应缺少 id")
     release_id = release["id"]
     html_url = release.get("html_url") if isinstance(release.get("html_url"), str) else f"https://github.com/{repo}/releases/tag/{tag}"
