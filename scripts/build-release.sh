@@ -89,6 +89,10 @@ STAGE_ROOT="$SHIM_DIR/stage"
 mkdir -p "$STAGE_ROOT" "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
+# 清理输出目录中的旧版本 ZIP / 校验清单，避免换版本构建时旧产物混入发布目录
+rm -f "$OUT_DIR"/sulan-ndr-*-linux-*.zip "$OUT_DIR"/sulan-ndr-*-offline-all.zip \
+      "$OUT_DIR"/sulan-probe-*-linux-*.zip "$OUT_DIR"/SHA256SUMS
+
 log_info "溯澜 NDR 离线包构建: version=$VERSION build=$BUILD_ID git=$GIT_COMMIT arch=$ARCH_ARG"
 
 # ---- 构建前统一清理字节码缓存（仓库/后端/前端脚本目录，node_modules 除外）----
