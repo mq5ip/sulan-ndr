@@ -1,19 +1,26 @@
 /* 访问关系图（态势大屏 · TopologyPage 局部样式）
    仅使用主题 token（--tj-*），随 html[data-theme] 自动切换；
-   所有节点 / 连线 / 泳道均在 968 宽的固定画布坐标系内，由外层 transform 缩放。 */
+   所有节点 / 连线 / 泳道均在抽象画布坐标系内，由外层 transform 缩放。 */
 
 .tj-topology-viewport {
   --topo-edge: color-mix(in srgb, var(--tj-cyan-500) 52%, var(--tj-text-3));
   --topo-edge-risky: var(--tj-cinnabar-500);
   --topo-edge-selected: var(--tj-cyan-400);
   --topo-edge-dim: var(--tj-line-2);
+  --topo-rel-inbound: var(--tj-cyan-400);
+  --topo-rel-outbound: var(--tj-sev-medium);
+  --topo-rel-lateral: var(--tj-sev-info);
+  --topo-rel-external: color-mix(in srgb, var(--tj-text-3) 78%, var(--tj-cyan-500));
+  --topo-rel-probe: var(--tj-gold-500);
   --topo-lane-external: var(--tj-sev-info);
   --topo-lane-internal: var(--tj-cyan-500);
   --topo-lane-probe: var(--tj-gold-500);
   outline: none;
   overflow: hidden;
   background:
-    radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--tj-cyan-500) 5%, transparent), transparent 65%),
+    radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--tj-cyan-500) 7%, transparent), transparent 65%),
+    radial-gradient(80% 60% at 0% 100%, color-mix(in srgb, var(--tj-sev-info) 6%, transparent), transparent 70%),
+    radial-gradient(80% 60% at 100% 100%, color-mix(in srgb, var(--tj-gold-500) 5%, transparent), transparent 70%),
     var(--tj-bg-1);
 }
 
@@ -49,7 +56,15 @@
   overflow: visible;
 }
 
-/* ---------- 泳道 ---------- */
+.tj-topology-grid {
+  pointer-events: none;
+}
+.tj-topology-grid-dot {
+  fill: var(--tj-line-2);
+  opacity: 0.42;
+}
+
+/* ---------- 泳道（分区） ---------- */
 .tj-topology-lane {
   --lane-accent: var(--topo-lane-internal);
 }
@@ -57,36 +72,147 @@
 .tj-topology-lane--internal { --lane-accent: var(--topo-lane-internal); }
 .tj-topology-lane--probe { --lane-accent: var(--topo-lane-probe); }
 
+.tj-topology-lane-halo {
+  fill: color-mix(in srgb, var(--lane-accent) 5%, transparent);
+  stroke: color-mix(in srgb, var(--lane-accent) 20%, transparent);
+  stroke-width: 7;
+  pointer-events: none;
+}
 .tj-topology-lane-bg {
-  fill: color-mix(in srgb, var(--lane-accent) 4%, var(--tj-bg-1));
-  stroke: color-mix(in srgb, var(--lane-accent) 26%, var(--tj-line-1));
-  stroke-width: 1;
+  fill: color-mix(in srgb, var(--lane-accent) 5%, var(--tj-bg-1));
+  stroke: color-mix(in srgb, var(--lane-accent) 36%, var(--tj-line-1));
+  stroke-width: 1.2;
 }
 .tj-topology-lane-bar {
   fill: var(--lane-accent);
-  opacity: 0.85;
+  opacity: 0.92;
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--lane-accent) 55%, transparent));
+}
+.tj-topology-lane-corners {
+  fill: none;
+  stroke: var(--lane-accent);
+  stroke-width: 1.6;
+  opacity: 0.72;
+  pointer-events: none;
+}
+.tj-topology-lane-icon-bg {
+  fill: color-mix(in srgb, var(--lane-accent) 16%, var(--tj-bg-2));
+  stroke: color-mix(in srgb, var(--lane-accent) 56%, transparent);
+  stroke-width: 1;
+}
+.tj-topology-lane-glyph {
+  fill: none;
+  stroke: var(--lane-accent);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .tj-topology-lane-title {
   fill: var(--tj-text-1);
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.04em;
 }
 .tj-topology-lane-sub {
   fill: var(--tj-text-4);
-  font-size: 10px;
+  font-size: 9.5px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  letter-spacing: 0.04em;
+}
+.tj-topology-lane-divider {
+  stroke: var(--tj-line-1);
+  stroke-width: 1;
+  stroke-dasharray: 2 5;
+}
+.tj-topology-lane-stats {
+  fill: var(--tj-text-3);
+  font-size: 9.5px;
   font-family: 'JetBrains Mono', Consolas, monospace;
   letter-spacing: 0.01em;
 }
-.tj-topology-lane-alert {
+.tj-topology-lane-alert rect {
+  fill: color-mix(in srgb, var(--tj-cinnabar-500) 16%, var(--tj-bg-1));
+  stroke: color-mix(in srgb, var(--tj-cinnabar-500) 55%, transparent);
+  stroke-width: 1;
+}
+.tj-topology-lane-alert circle {
   fill: var(--tj-cinnabar-500);
-  font-size: 10px;
+  animation: tj-topology-alert-pulse 1.8s ease-in-out infinite;
+}
+.tj-topology-lane-alert text {
+  fill: var(--tj-cinnabar-500);
+  font-size: 9.5px;
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-weight: 600;
 }
 .tj-topology-lane-empty {
   fill: var(--tj-text-4);
   font-size: 11px;
+  letter-spacing: 0.06em;
+}
+
+/* 分区水印 / 装饰（低透明度，不抢连线层级） */
+.tj-topology-zone-deco {
+  fill: none;
+  stroke: var(--lane-accent);
+  stroke-width: 1;
+  opacity: 0.16;
+  pointer-events: none;
+}
+.tj-topology-zone-deco--probe {
+  opacity: 0.2;
+}
+.tj-topology-radar-sweep {
+  fill: color-mix(in srgb, var(--lane-accent) 26%, transparent);
+  stroke: none;
+  animation: tj-topology-radar 7s linear infinite;
+}
+@keyframes tj-topology-radar {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes tj-topology-alert-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+/* ---------- 跨区通道标签（位于两栏之间，说明流量方向与数量） ---------- */
+.tj-topology-channels {
+  pointer-events: none;
+}
+.tj-topology-channel-rail {
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 22%, var(--tj-line-1));
+  stroke-width: 1;
+  stroke-dasharray: 2 6;
+  animation: tj-topology-rail 2.8s linear infinite;
+}
+@keyframes tj-topology-rail {
+  from { stroke-dashoffset: 24; }
+  to { stroke-dashoffset: 0; }
+}
+.tj-topology-channel-pill rect {
+  fill: color-mix(in srgb, var(--tj-bg-0) 82%, transparent);
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 34%, var(--tj-line-2));
+  stroke-width: 1;
+}
+.tj-topology-channel-pill text {
+  fill: var(--tj-text-2);
+  font-size: 9.5px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.tj-topology-channel-pill.is-alert rect {
+  stroke: color-mix(in srgb, var(--tj-cinnabar-500) 62%, transparent);
+  fill: color-mix(in srgb, var(--tj-cinnabar-500) 12%, var(--tj-bg-0));
+}
+.tj-topology-channel-pill.is-alert text {
+  fill: var(--tj-cinnabar-500);
+}
+.tj-topology-channel-empty {
+  fill: var(--tj-text-4);
+  font-size: 9px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
   letter-spacing: 0.04em;
 }
 
@@ -103,20 +229,37 @@
   stroke: var(--topo-edge);
   stroke-linecap: round;
   pointer-events: none;
+  transition: filter 160ms ease;
 }
+.tj-topology-edge-line--inbound { stroke: var(--topo-rel-inbound); }
+.tj-topology-edge-line--outbound { stroke: var(--topo-rel-outbound); }
+.tj-topology-edge-line--lateral { stroke: var(--topo-rel-lateral); }
+.tj-topology-edge-line--external { stroke: var(--topo-rel-external); }
+.tj-topology-edge-line--probe { stroke: var(--topo-rel-probe); }
 .tj-topology-edge-line.is-risky {
   stroke: var(--topo-edge-risky);
 }
 .tj-topology-edge-line.is-selected {
   stroke: var(--topo-edge-selected);
 }
+.tj-topology-edge.is-risky .tj-topology-edge-line {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tj-cinnabar-500) 62%, transparent));
+}
+.tj-topology-edge.is-active .tj-topology-edge-line {
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--tj-cyan-400) 50%, transparent));
+}
 
 .tj-topology-edge-glow {
   fill: none;
   stroke: var(--tj-cinnabar-500);
   stroke-linecap: round;
-  opacity: 0.16;
+  opacity: 0.18;
   pointer-events: none;
+  animation: tj-topology-glow 2.4s ease-in-out infinite alternate;
+}
+@keyframes tj-topology-glow {
+  from { opacity: 0.1; }
+  to { opacity: 0.3; }
 }
 
 /* 流光虚线：仅 activeMotion 且涉警 / 选中时渲染 */
@@ -132,6 +275,37 @@
   from { stroke-dashoffset: 0; }
   to { stroke-dashoffset: -22; }
 }
+
+/* 普通流量的细流光：保持画面有呼吸感，但明显弱于涉警流光 */
+.tj-topology-edge-stream {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 1 13;
+  opacity: 0.72;
+  pointer-events: none;
+  animation: tj-topology-stream 2.8s linear infinite;
+}
+.tj-topology-edge-stream--inbound { stroke: var(--topo-rel-inbound); }
+.tj-topology-edge-stream--outbound { stroke: var(--topo-rel-outbound); }
+.tj-topology-edge-stream--lateral { stroke: var(--topo-rel-lateral); }
+.tj-topology-edge-stream--external { stroke: var(--topo-rel-external); }
+.tj-topology-edge-stream--probe { stroke: var(--topo-rel-probe); }
+@keyframes tj-topology-stream {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -28; }
+}
+
+.tj-topology-edge-origin {
+  pointer-events: none;
+  stroke: var(--tj-bg-1);
+  stroke-width: 1;
+}
+.tj-topology-edge-origin--inbound { fill: var(--topo-rel-inbound); }
+.tj-topology-edge-origin--outbound { fill: var(--topo-rel-outbound); }
+.tj-topology-edge-origin--lateral { fill: var(--topo-rel-lateral); }
+.tj-topology-edge-origin--external { fill: var(--topo-rel-external); }
+.tj-topology-edge-origin--probe { fill: var(--topo-rel-probe); }
+.tj-topology-edge-origin.is-risky { fill: var(--topo-edge-risky); }
 
 .tj-topology-edge-hit {
   fill: none;
@@ -163,6 +337,22 @@
   font-size: 10px;
   font-weight: 600;
 }
+.tj-topology-edge-label--hint rect {
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 34%, var(--tj-line-2));
+  opacity: 0.9;
+}
+.tj-topology-edge-label--hint text {
+  fill: var(--tj-text-2);
+  font-size: 9.5px;
+  font-weight: 500;
+}
+.tj-topology-edge-label--hint.is-risky rect {
+  stroke: color-mix(in srgb, var(--tj-cinnabar-500) 72%, transparent);
+  fill: color-mix(in srgb, var(--tj-cinnabar-500) 10%, var(--tj-bg-0));
+}
+.tj-topology-edge-label--hint.is-risky text {
+  fill: var(--tj-text-1);
+}
 
 /* ---------- 节点卡片（HTML button，保证可点击 / 可聚焦 / 屏幕阅读器可读） ---------- */
 .tj-topology-node {
@@ -171,20 +361,19 @@
   align-items: center;
   gap: 8px;
   margin: 0;
-  padding: 0 9px 0 13px;
+  padding: 0 9px 0 14px;
   overflow: hidden;
   appearance: none;
   text-align: left;
   cursor: pointer;
-  border: 1px solid color-mix(in srgb, var(--topo-accent) 32%, var(--tj-line-1));
-  border-radius: 6px;
-  background: linear-gradient(
-    96deg,
-    color-mix(in srgb, var(--topo-accent) 15%, var(--tj-bg-2)) 0%,
-    var(--tj-bg-2) 62%
-  );
-  box-shadow: 0 1px 0 color-mix(in srgb, var(--tj-bg-0) 38%, transparent);
-  transition: border-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+  border: 1px solid color-mix(in srgb, var(--topo-accent) 34%, var(--tj-line-1));
+  border-radius: 8px;
+  background:
+    linear-gradient(96deg, color-mix(in srgb, var(--topo-accent) 16%, var(--tj-bg-2)) 0%, var(--tj-bg-2) 58%, color-mix(in srgb, var(--tj-bg-2) 86%, transparent) 100%);
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--tj-bg-0) 38%, transparent),
+    0 4px 12px color-mix(in srgb, var(--tj-bg-0) 30%, transparent);
+  transition: border-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease, transform 150ms ease;
 }
 .tj-topology-node::before {
   content: '';
@@ -193,11 +382,25 @@
   top: 0;
   bottom: 0;
   width: 3px;
-  background: var(--topo-accent);
+  background: linear-gradient(180deg, var(--topo-accent), color-mix(in srgb, var(--topo-accent) 40%, transparent));
+}
+.tj-topology-node::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 18px;
+  height: 18px;
+  background: linear-gradient(225deg, color-mix(in srgb, var(--topo-accent) 26%, transparent) 0%, transparent 62%);
+  pointer-events: none;
 }
 .tj-topology-node:hover {
   z-index: 2;
-  border-color: color-mix(in srgb, var(--topo-accent) 72%, var(--tj-line-2));
+  border-color: color-mix(in srgb, var(--topo-accent) 78%, var(--tj-line-2));
+  transform: translateY(-1px);
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--tj-bg-0) 38%, transparent),
+    0 6px 16px color-mix(in srgb, var(--tj-bg-0) 42%, transparent);
 }
 .tj-topology-node:focus-visible {
   z-index: 3;
@@ -209,10 +412,10 @@
   border-color: var(--tj-cyan-400);
   box-shadow:
     0 0 0 1px var(--tj-cyan-400),
-    0 0 18px color-mix(in srgb, var(--tj-cyan-500) 30%, transparent);
+    0 0 22px color-mix(in srgb, var(--tj-cyan-500) 36%, transparent);
   background: linear-gradient(
     96deg,
-    color-mix(in srgb, var(--topo-accent) 24%, var(--tj-bg-3)) 0%,
+    color-mix(in srgb, var(--topo-accent) 26%, var(--tj-bg-3)) 0%,
     var(--tj-bg-3) 66%
   );
 }
@@ -220,7 +423,10 @@
   opacity: 0.24;
 }
 .tj-topology-node.has-risk {
-  border-color: color-mix(in srgb, var(--topo-accent) 56%, var(--tj-line-1));
+  border-color: color-mix(in srgb, var(--topo-accent) 58%, var(--tj-line-1));
+}
+.tj-topology-node.is-active:not(.is-selected) {
+  border-color: color-mix(in srgb, var(--tj-cyan-400) 48%, var(--topo-accent));
 }
 
 .tj-topology-node-icon {
@@ -228,11 +434,13 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
+  width: 26px;
+  height: 26px;
+  border: 1px solid color-mix(in srgb, var(--topo-accent) 32%, transparent);
+  border-radius: 7px;
   color: var(--topo-accent);
-  background: color-mix(in srgb, var(--topo-accent) 13%, transparent);
+  background: color-mix(in srgb, var(--topo-accent) 14%, transparent);
+  box-shadow: inset 0 0 8px color-mix(in srgb, var(--topo-accent) 14%, transparent);
 }
 
 .tj-topology-node-body {
@@ -245,7 +453,7 @@
 .tj-topology-node-title {
   overflow: hidden;
   color: var(--tj-text-1);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   line-height: 1.3;
   white-space: nowrap;
@@ -262,6 +470,8 @@
 }
 
 .tj-topology-node-badge {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
@@ -269,7 +479,7 @@
   height: 18px;
   padding: 0 5px;
   border: 1px solid color-mix(in srgb, var(--topo-accent) 42%, transparent);
-  border-radius: 3px;
+  border-radius: 4px;
   background: color-mix(in srgb, var(--topo-accent) 14%, transparent);
   color: var(--topo-accent);
   font-family: 'JetBrains Mono', Consolas, monospace;
@@ -278,6 +488,8 @@
   line-height: 1;
 }
 .tj-topology-node-score {
+  position: relative;
+  z-index: 1;
   flex: 0 0 auto;
   color: var(--tj-text-3);
   font-family: 'JetBrains Mono', Consolas, monospace;
@@ -293,11 +505,11 @@
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 22px;
+  height: 24px;
   margin: 0;
-  border: 1px dashed color-mix(in srgb, var(--lane-accent) 46%, var(--tj-line-2));
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--lane-accent) 6%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--lane-accent) 50%, var(--tj-line-2));
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--lane-accent) 8%, var(--tj-bg-1));
   color: var(--tj-text-2);
   font-family: 'JetBrains Mono', Consolas, monospace;
   font-size: 10px;
@@ -306,8 +518,8 @@
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 .tj-topology-expand:hover {
-  border-color: color-mix(in srgb, var(--lane-accent) 70%, var(--tj-line-2));
-  background: color-mix(in srgb, var(--lane-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--lane-accent) 74%, var(--tj-line-2));
+  background: color-mix(in srgb, var(--lane-accent) 16%, transparent);
   color: var(--tj-text-1);
 }
 .tj-topology-expand:focus-visible {
@@ -346,6 +558,11 @@
 
 @media (prefers-reduced-motion: reduce) {
   .tj-topology-edge-flow,
+  .tj-topology-edge-stream,
+  .tj-topology-edge-glow,
+  .tj-topology-radar-sweep,
+  .tj-topology-channel-rail,
+  .tj-topology-lane-alert circle,
   .tj-topology-motion__beam {
     animation: none !important;
   }
@@ -356,6 +573,11 @@
   }
 }
 html[data-reduce-motion='true'] .tj-topology-edge-flow,
+html[data-reduce-motion='true'] .tj-topology-edge-stream,
+html[data-reduce-motion='true'] .tj-topology-edge-glow,
+html[data-reduce-motion='true'] .tj-topology-radar-sweep,
+html[data-reduce-motion='true'] .tj-topology-channel-rail,
+html[data-reduce-motion='true'] .tj-topology-lane-alert circle,
 html[data-reduce-motion='true'] .tj-topology-motion__beam {
   animation: none !important;
 }

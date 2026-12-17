@@ -7,7 +7,8 @@ import {
 } from '@/components/ui';
 import { PageHeader, SectionCard } from '@/components/domain';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
-import { useListQuery } from '@/hooks/useListQuery';
+import { useDebouncedValue, useListQuery } from '@/hooks/useListQuery';
+import { listQueryOptions } from '@/lib/queryOptions';
 import { FilterSearchInput, OpsErrorBanner, Dash, useOpsRole } from '@/components/ops/common';
 import { auditApi } from '@/api/ops/users';
 import { errorMessage } from '@/api/client';
@@ -42,8 +43,14 @@ export default function AuditPage() {
     { defaultSort: '-created_at', defaultPageSize: 20, sortFieldMap: { created_at: 'created_at', action: 'action', status_code: 'status_code' } },
   );
   const [showRange, setShowRange] = useState(false);
-  const query = list.query;
-  const auditQuery = useQuery({ queryKey: ['ops', 'audit-logs', query], queryFn: () => auditApi.list(query) });
+  // 搜索输入防抖，避免每次键入都触发请求；筛选其他条件立即生效。
+  const qDebounced = useDebouncedValue(list.filters.q, 350);
+  const query = useMemo(() => ({ ...list.query, q: qDebounced }), [list.query, qDebounced]);
+  const auditQuery = useQuery(listQueryOptions({
+    queryKey: ['ops', 'audit-logs', 'list'],
+    params: query,
+    queryFn: () => auditApi.list(query),
+  }));
   const rows: AuditRow[] = Array.isArray(auditQuery.data?.items) ? auditQuery.data.items : [];
   const total: number = auditQuery.data?.total ?? 0;
   const [selected, setSelected] = useState<AuditRow | null>(null);

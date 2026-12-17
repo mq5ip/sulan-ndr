@@ -749,3 +749,12 @@ def on_startup(app: Any = None) -> None:
         offline_upgrade.OBSERVER_INTERVAL_SECONDS,
         initial_delay=offline_upgrade.OBSERVER_INTERVAL_SECONDS,
     )
+    # Timely update prompt: periodically refresh the signed online-upgrade
+    # status cache (check only; never downloads or installs automatically).
+    if online_upgrade.auto_check_enabled():
+        scheduler.register(
+            online_upgrade.AUTO_CHECK_JOB_NAME,
+            online_upgrade.auto_check_tick,
+            online_upgrade.auto_check_interval_seconds(),
+            initial_delay=online_upgrade.auto_check_initial_delay_seconds(),
+        )

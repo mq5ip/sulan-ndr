@@ -11,6 +11,7 @@ import { AppSidebar } from './app/AppSidebar';
 import { AppTopbar } from './app/AppTopbar';
 import { CommandPalette } from './app/CommandPalette';
 import { AlertCenterDrawer } from './app/AlertCenterDrawer';
+import { UpdateNoticeBanner } from '@/components/UpdateNotice';
 
 /**
  * 控制台主布局：
@@ -96,6 +97,7 @@ export default function AppLayout() {
             <FlaskConical size={12} aria-hidden /> {DEMO_BANNER_TEXT}
           </div>
         )}
+        <UpdateNoticeBanner />
         {wsDown && (
           <div
             role="status"

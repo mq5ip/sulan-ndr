@@ -25,6 +25,8 @@ export const LANE_ORDER: readonly TopologyLaneKey[] = ['external', 'internal', '
 export interface TopologyLaneMeta {
   title: string;
   subtitle: string;
+  /** 英文分区标识，用于画面中的分区编号与副标题 */
+  zoneCode: string;
   emptyText: string;
   accent: string;
 }
@@ -33,36 +35,103 @@ export const LANE_META: Record<TopologyLaneKey, TopologyLaneMeta> = {
   external: {
     title: '外部端点',
     subtitle: '互联网 / 其他网段',
+    zoneCode: 'EXTERNAL',
     emptyText: '当前范围无外部端点',
     accent: 'var(--tj-sev-info)',
   },
   internal: {
     title: '内部资产',
     subtitle: '内网主机与服务',
+    zoneCode: 'INTERNAL',
     emptyText: '当前范围无内部资产',
     accent: 'var(--tj-cyan-500)',
   },
   probe: {
     title: '采集探针',
     subtitle: '全流量观测节点',
+    zoneCode: 'PROBE',
     emptyText: '当前范围无采集探针',
     accent: 'var(--tj-gold-500)',
   },
 };
 
+// ---- 访问关系分类（外→内 / 内→外 / 内→内 / 外→外 / 探针观测）----
+export type TopologyRelationKey = 'inbound' | 'outbound' | 'lateral' | 'external' | 'probe';
+export type TopologyRelationFilter = 'all' | TopologyRelationKey;
+
+export const RELATION_ORDER: readonly TopologyRelationKey[] = [
+  'inbound',
+  'outbound',
+  'lateral',
+  'external',
+  'probe',
+];
+
+export interface RelationMeta {
+  label: string;
+  description: string;
+  accent: string;
+}
+
+export const RELATION_META: Record<TopologyRelationKey, RelationMeta> = {
+  inbound: {
+    label: '外→内',
+    description: '外部端点访问内部资产（入站访问）',
+    accent: 'var(--tj-cyan-500)',
+  },
+  outbound: {
+    label: '内→外',
+    description: '内部资产访问外部端点（出站访问）',
+    accent: 'var(--tj-sev-medium)',
+  },
+  lateral: {
+    label: '内→内',
+    description: '内部资产之间的东西向访问',
+    accent: 'var(--tj-sev-info)',
+  },
+  external: {
+    label: '外→外',
+    description: '外部端点之间的访问',
+    accent: 'var(--tj-text-3)',
+  },
+  probe: {
+    label: '探针观测',
+    description: '采集探针与资产 / 外部端点之间的观测流量',
+    accent: 'var(--tj-gold-500)',
+  },
+};
+
+export const LANE_SHORT_NAME: Record<TopologyLaneKey, string> = {
+  external: '外',
+  internal: '内',
+  probe: '探针',
+};
+
+/** 将一条访问关系的源/目的分区映射到关系类别（方向保留：外→内与内→外不同） */
+export function relationKeyOfLanes(
+  sourceLane: TopologyLaneKey,
+  targetLane: TopologyLaneKey,
+): TopologyRelationKey {
+  if (sourceLane === 'probe' || targetLane === 'probe') return 'probe';
+  if (sourceLane === 'external' && targetLane === 'internal') return 'inbound';
+  if (sourceLane === 'internal' && targetLane === 'external') return 'outbound';
+  if (sourceLane === 'internal' && targetLane === 'internal') return 'lateral';
+  return 'external';
+}
+
 // ---- 画布与泳道几何（抽象布局单位，经由 CSS transform 等比缩放适配容器） ----
 export const GRAPH_PADDING_X = 18;
-export const GRAPH_PADDING_Y = 12;
-export const LANE_WIDTH = 296;
-export const LANE_GAP = 22;
-export const CARD_WIDTH = 240;
-export const CARD_HEIGHT = 48;
-export const ROW_GAP = 8;
-export const LANE_HEADER_HEIGHT = 62;
-export const LANE_BOTTOM_PAD = 12;
-export const LANE_FOOTER_SPACE = 28;
+export const GRAPH_PADDING_Y = 16;
+export const LANE_WIDTH = 292;
+export const LANE_GAP = 96;
+export const CARD_WIDTH = 244;
+export const CARD_HEIGHT = 56;
+export const ROW_GAP = 12;
+export const LANE_HEADER_HEIGHT = 88;
+export const LANE_BOTTOM_PAD = 14;
+export const LANE_FOOTER_SPACE = 30;
 export const GRAPH_WIDTH = GRAPH_PADDING_X * 2 + LANE_WIDTH * 3 + LANE_GAP * 2;
-export const GRAPH_MIN_HEIGHT = 300;
+export const GRAPH_MIN_HEIGHT = 340;
 
 /** 默认每栏最多展示的节点数（超出部分折叠为“展开其余 N 个节点”按钮，不丢数据） */
 export const DEFAULT_LANE_LIMIT: Record<TopologyLaneKey, number> = {
@@ -187,16 +256,23 @@ export interface LayoutEdge {
   sameLane: boolean;
   /** 正交近似之外的平滑三次贝塞尔路径，起点=源节点锚点，终点=目的节点锚点 */
   d: string;
+  /** 起点 / 终点（已含锚点），便于绘制端点光点与方向提示 */
+  sourceX: number;
+  sourceY: number;
+  targetX: number;
+  targetY: number;
   midX: number;
   midY: number;
   strokeWidth: number;
   risky: boolean;
+  relation: TopologyRelationKey;
 }
 
 export interface LayoutLane {
   key: TopologyLaneKey;
   title: string;
   subtitle: string;
+  zoneCode: string;
   emptyText: string;
   accent: string;
   x: number;
@@ -208,6 +284,30 @@ export interface LayoutLane {
   hiddenCount: number;
   /** 本栏（含折叠）告警节点数 */
   alertNodeCount: number;
+  /** 与本栏节点相连的访问关系统计（用于分区头部态势数字） */
+  relationCount: number;
+  alertEdgeCount: number;
+  totalBytes: number;
+  totalFlows: number;
+}
+
+export interface LayoutChannelFlow {
+  relation: TopologyRelationKey;
+  from: TopologyLaneKey;
+  to: TopologyLaneKey;
+  count: number;
+  bytes: number;
+  alerts: number;
+}
+
+/** 相邻分区之间的访问通道（画面上的方向刻度与流量汇总） */
+export interface LayoutChannel {
+  key: string;
+  fromLane: TopologyLaneKey;
+  toLane: TopologyLaneKey;
+  x: number;
+  width: number;
+  flows: LayoutChannelFlow[];
 }
 
 export interface TopologyLayout {
@@ -220,6 +320,7 @@ export interface TopologyLayout {
   nodes: LayoutNode[];
   nodeById: Map<string, LayoutNode>;
   edges: LayoutEdge[];
+  channels: LayoutChannel[];
   totalNodeCount: number;
   hiddenNodeCount: number;
 }
@@ -310,6 +411,63 @@ export function computeTopologyLayout(
   }
   const trafficOf = (id: string) => traffic.get(id) ?? 0;
 
+  const nodeLookup = new Map(uniqueNodes.map((n) => [n.id, n] as const));
+  const laneStats: Record<
+    TopologyLaneKey,
+    { relationCount: number; alertEdgeCount: number; totalBytes: number; totalFlows: number }
+  > = {
+    external: { relationCount: 0, alertEdgeCount: 0, totalBytes: 0, totalFlows: 0 },
+    internal: { relationCount: 0, alertEdgeCount: 0, totalBytes: 0, totalFlows: 0 },
+    probe: { relationCount: 0, alertEdgeCount: 0, totalBytes: 0, totalFlows: 0 },
+  };
+  const channelFlows = new Map<string, Map<string, LayoutChannelFlow>>();
+  const addChannelFlow = (gapKey: string, from: TopologyLaneKey, to: TopologyLaneKey, e: TopologyEdge) => {
+    let byDirection = channelFlows.get(gapKey);
+    if (!byDirection) {
+      byDirection = new Map();
+      channelFlows.set(gapKey, byDirection);
+    }
+    const dirKey = `${from}->${to}`;
+    const prev = byDirection.get(dirKey);
+    const bytes = Number.isFinite(e.bytes) && e.bytes > 0 ? e.bytes : 0;
+    const alerts = e.alert_count > 0 ? e.alert_count : 0;
+    if (prev) {
+      prev.count += 1;
+      prev.bytes += bytes;
+      prev.alerts += alerts;
+    } else {
+      byDirection.set(dirKey, {
+        relation: relationKeyOfLanes(from, to),
+        from,
+        to,
+        count: 1,
+        bytes,
+        alerts,
+      });
+    }
+  };
+  for (const e of uniqueEdges) {
+    const sn = nodeLookup.get(e.source);
+    const tn = nodeLookup.get(e.target);
+    if (!sn || !tn) continue;
+    const sl = laneOfNode(sn);
+    const tl = laneOfNode(tn);
+    const bytes = Number.isFinite(e.bytes) && e.bytes > 0 ? e.bytes : 0;
+    const flows = Number.isFinite(e.flows) && e.flows > 0 ? e.flows : 0;
+    for (const laneKey of new Set<TopologyLaneKey>([sl, tl])) {
+      const st = laneStats[laneKey];
+      st.relationCount += 1;
+      if ((e.alert_count ?? 0) > 0) st.alertEdgeCount += 1;
+      st.totalBytes += bytes;
+      st.totalFlows += flows;
+    }
+    if (sl === 'external' && tl === 'internal') addChannelFlow('external-internal', sl, tl, e);
+    else if (sl === 'internal' && tl === 'external') addChannelFlow('external-internal', sl, tl, e);
+    else if ((sl === 'internal' && tl === 'probe') || (sl === 'probe' && tl === 'internal')) {
+      addChannelFlow('internal-probe', sl, tl, e);
+    }
+  }
+
   const grouped: Record<TopologyLaneKey, TopologyNode[]> = { external: [], internal: [], probe: [] };
   for (const n of uniqueNodes) grouped[laneOfNode(n)].push(n);
   for (const key of LANE_ORDER) {
@@ -390,6 +548,7 @@ export function computeTopologyLayout(
       key,
       title: meta.title,
       subtitle: meta.subtitle,
+      zoneCode: meta.zoneCode,
       emptyText: meta.emptyText,
       accent: meta.accent,
       x,
@@ -400,7 +559,30 @@ export function computeTopologyLayout(
       totalCount: grouped[key].length,
       hiddenCount: grouped[key].length - visible.length,
       alertNodeCount: grouped[key].filter((n) => n.alert_count > 0).length,
+      relationCount: laneStats[key].relationCount,
+      alertEdgeCount: laneStats[key].alertEdgeCount,
+      totalBytes: laneStats[key].totalBytes,
+      totalFlows: laneStats[key].totalFlows,
     });
+  });
+
+  const channelDefs: Array<Pick<LayoutChannel, 'key' | 'fromLane' | 'toLane'>> = [
+    { key: 'external-internal', fromLane: 'external', toLane: 'internal' },
+    { key: 'internal-probe', fromLane: 'internal', toLane: 'probe' },
+  ];
+  const channels: LayoutChannel[] = channelDefs.map((def) => {
+    const fromLane = lanes.find((l) => l.key === def.fromLane);
+    const x = (fromLane?.x ?? 0) + LANE_WIDTH;
+    const byDirection = channelFlows.get(def.key);
+    const flows = byDirection
+      ? [...byDirection.values()].sort(
+          (a, b) =>
+            (a.from === def.fromLane ? -1 : 1) - (b.from === def.fromLane ? -1 : 1) ||
+            b.count - a.count ||
+            b.bytes - a.bytes,
+        )
+      : [];
+    return { ...def, x, width: LANE_GAP, flows };
   });
 
   // ---- 连线锚点分配 ----
@@ -495,7 +677,7 @@ export function computeTopologyLayout(
     let midX: number;
     let midY: number;
     if (re.sameLane) {
-      const bulge = 20 + Math.min(10, strokeWidth * 2.5);
+      const bulge = 24 + Math.min(14, strokeWidth * 3);
       const c1x = s.x + bulge;
       const c2x = t.x + bulge;
       d = `M ${round2(s.x)} ${round2(s.y)} C ${round2(c1x)} ${round2(s.y)}, ${round2(c2x)} ${round2(t.y)}, ${round2(t.x)} ${round2(t.y)}`;
@@ -520,10 +702,15 @@ export function computeTopologyLayout(
       targetLane: re.targetNode.lane,
       sameLane: re.sameLane,
       d,
+      sourceX: s.x,
+      sourceY: s.y,
+      targetX: t.x,
+      targetY: t.y,
       midX,
       midY,
       strokeWidth,
       risky: re.edge.alert_count > 0,
+      relation: relationKeyOfLanes(re.sourceNode.lane, re.targetNode.lane),
     });
   });
 
@@ -535,6 +722,7 @@ export function computeTopologyLayout(
     nodes: layoutNodes,
     nodeById,
     edges: layoutEdges,
+    channels,
     totalNodeCount: uniqueNodes.length,
     hiddenNodeCount: uniqueNodes.length - layoutNodes.length,
   };

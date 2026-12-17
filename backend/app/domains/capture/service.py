@@ -27,6 +27,7 @@ from app.core import (
     utcnow,
 )
 from app.core.settings_service import demo_setting_disabled
+from app.core.db import is_locked_error
 from app.models.alert import Alert
 from app.models.incident import AttackChainNode
 from app.models.traffic import CaptureTask, DnsRecord, Flow, PcapFile, RecoveredFile, TlsSession
@@ -43,6 +44,7 @@ BUSY_DELETE_STATUSES = ("pending", "running", "paused")
 STARTABLE_STATUSES = ("pending", "stopped")
 _LIVE_CHUNK_PACKETS = 200
 _LIVE_FLUSH_SECONDS = 3.0
+_FLUSH_LOCK_ATTEMPTS = 4
 _PCAP_DISK_HYSTERESIS_PERCENT = 5
 _pcap_quota_lock = threading.Lock()
 
@@ -693,8 +695,13 @@ def _process_task(
         pcap_file_id = _ensure_replay_pcap(db, task)
     elif packets and pcap_source:
         try:
-            pcap_file_id = _store_generated_pcap(db, task, packets, kind=pcap_kind or "demo", source=pcap_source)
-        except Exception:
+            with db.begin_nested():
+                pcap_file_id = _store_generated_pcap(db, task, packets, kind=pcap_kind or "demo", source=pcap_source)
+        except Exception as exc:
+            # Lock contention must abort the whole batch so flush() can retry;
+            # any other failure only loses this artifact, never the session.
+            if is_locked_error(exc):
+                raise
             logger.exception("failed to store pcap for task %s", task.id)
             pcap_file_id = None
 
@@ -703,9 +710,12 @@ def _process_task(
     flow_ids: list[int] = []
     for fr in analysis.flows:
         try:
-            fid = _persist_flow(db, task, fr, pcap_file_id=pcap_file_id, probe_id=probe_id)
+            with db.begin_nested():
+                fid = _persist_flow(db, task, fr, pcap_file_id=pcap_file_id, probe_id=probe_id)
             flow_ids.append(fid)
-        except Exception:
+        except Exception as exc:
+            if is_locked_error(exc):
+                raise
             logger.exception("failed to persist flow %s (task %s)", fr.flow_key, task.id)
 
     task.packets_captured = int(task.packets_captured or 0) + int(analysis.packets_total or 0)
@@ -1105,17 +1115,30 @@ def _run_live(task_id: int, handle: _Runner) -> None:
                 chunk = _apply_filters(chunk, bpf_filter)
             if not chunk:
                 return
-            with session_scope() as db:
-                task = db.get(CaptureTask, task_id)
-                if task is None:
-                    return
+            for attempt in range(_FLUSH_LOCK_ATTEMPTS):
                 try:
-                    _process_task(
-                        db, task, packets=chunk, finalize=False, rebase=False,
-                        pcap_source="live", pcap_kind="live",
-                    )
-                except Exception:
+                    with session_scope() as db:
+                        task = db.get(CaptureTask, task_id)
+                        if task is None:
+                            return
+                        _process_task(
+                            db, task, packets=chunk, finalize=False, rebase=False,
+                            pcap_source="live", pcap_kind="live",
+                        )
+                    return
+                except Exception as exc:
+                    # Never let a transient SQLite lock kill the capture runner.
+                    # The transaction has already been rolled back by
+                    # session_scope(), so the whole chunk can be retried safely.
+                    if is_locked_error(exc) and attempt < _FLUSH_LOCK_ATTEMPTS - 1:
+                        logger.warning(
+                            "live capture flush hit database lock, retrying (task=%s, %s/%s)",
+                            task_id, attempt + 1, _FLUSH_LOCK_ATTEMPTS,
+                        )
+                        time.sleep(0.2 * (attempt + 1))
+                        continue
                     logger.exception("live capture flush failed (task=%s)", task_id)
+                    return
 
         def budget_exhausted() -> bool:
             if deadline_mono is not None and time.monotonic() >= deadline_mono:

@@ -213,6 +213,7 @@ def _window_meta(win: dict[str, Any]) -> dict[str, Any]:
 _CACHE: dict[str, tuple[float, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_MAX = 256
+_INFLIGHT: dict[str, dict[str, Any]] = {}
 
 
 def cache_ttl() -> float:
@@ -232,6 +233,40 @@ def clear_cache(prefix: str | None = None) -> None:
         else:
             for key in [k for k in _CACHE if k.startswith(prefix)]:
                 _CACHE.pop(key, None)
+
+
+def _singleflight(key: str, builder: Any) -> Any:
+    """Coalesce concurrent identical rebuilds (stampede protection).
+
+    Sequential requests still call the builder normally (realtime has no TTL
+    cache); only overlapping requests for the same snapshot wait for the
+    in-flight build instead of hammering SQLite with duplicate heavy scans.
+    """
+    with _CACHE_LOCK:
+        slot = _INFLIGHT.get(key)
+        if slot is None:
+            slot = {"event": threading.Event(), "value": None, "error": False}
+            _INFLIGHT[key] = slot
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        finished = slot["event"].wait(timeout=30.0)
+        if finished and not slot["error"]:
+            return copy.deepcopy(slot["value"])
+        return builder()
+    try:
+        value = builder()
+        slot["value"] = copy.deepcopy(value)
+        return value
+    except BaseException:
+        slot["error"] = True
+        raise
+    finally:
+        slot["event"].set()
+        with _CACHE_LOCK:
+            if _INFLIGHT.get(key) is slot:
+                _INFLIGHT.pop(key, None)
 
 
 def _db_stamp(db: Session) -> str:
@@ -293,8 +328,12 @@ def _cached(
     db: Session, endpoint: str, params: dict[str, Any], builder: Any, *, realtime: bool = False
 ) -> Any:
     if realtime:
-        # Realtime snapshots must always be fresh: bypass the TTL cache entirely.
-        return builder()
+        # Realtime snapshots must always be fresh: bypass the TTL cache entirely,
+        # but still coalesce concurrent identical realtime rebuilds.
+        rt_key = "rt:" + endpoint + ":" + json.dumps(
+            {k: params.get(k) for k in ("window", "start", "end")}, sort_keys=True, default=str
+        )
+        return _singleflight(rt_key, builder)
     ttl = cache_ttl()
     if ttl <= 0:
         return builder()
@@ -308,7 +347,7 @@ def _cached(
         hit = _CACHE.get(key)
         if hit is not None and hit[0] > now:
             return copy.deepcopy(hit[1])
-    value = builder()
+    value = _singleflight("cache:" + key, builder)
     with _CACHE_LOCK:
         if len(_CACHE) >= _CACHE_MAX:
             expired = [k for k, v in _CACHE.items() if v[0] <= now]
@@ -1154,46 +1193,68 @@ def geo(
 
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
-        rows = db.execute(
-            select(Flow.src_ip, Flow.dst_ip, Flow.bytes_total).where(
-                Flow.start_time >= start_dt, Flow.start_time < end_dt
+        # Aggregate in SQL instead of pulling every Flow/Alert row into Python:
+        # the 7d/30d window can contain millions of flows and the page is on
+        # the hot path of every screen refresh.
+        flow_rows = db.execute(
+            select(
+                Flow.src_ip,
+                Flow.dst_ip,
+                func.coalesce(func.sum(Flow.bytes_total), 0),
+                func.count(Flow.id),
             )
+            .where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+            .group_by(Flow.src_ip, Flow.dst_ip)
         ).all()
         ip_bytes: dict[str, int] = defaultdict(int)
         ip_flows: dict[str, int] = defaultdict(int)
         pair_bytes: dict[tuple[str, str], int] = defaultdict(int)
         pair_flows: dict[tuple[str, str], int] = defaultdict(int)
-        for r in rows:
-            b = int(r.bytes_total or 0)
-            if r.src_ip:
-                ip_bytes[r.src_ip] += b
-                ip_flows[r.src_ip] += 1
-            if r.dst_ip:
-                ip_bytes[r.dst_ip] += b
-                ip_flows[r.dst_ip] += 1
-            if r.src_ip and r.dst_ip:
-                pair_bytes[(r.src_ip, r.dst_ip)] += b
-                pair_flows[(r.src_ip, r.dst_ip)] += 1
+        for src_ip, dst_ip, total_bytes, flow_count in flow_rows:
+            b = int(total_bytes or 0)
+            n = int(flow_count or 0)
+            if src_ip:
+                ip_bytes[src_ip] += b
+                ip_flows[src_ip] += n
+            if dst_ip:
+                ip_bytes[dst_ip] += b
+                ip_flows[dst_ip] += n
+            if src_ip and dst_ip:
+                key = (src_ip, dst_ip)
+                pair_bytes[key] += b
+                pair_flows[key] += n
 
         alert_rows = db.execute(
-            select(Alert.src_ip, Alert.dst_ip, Alert.severity, Alert.alert_type).where(
-                Alert.first_seen >= start_dt, Alert.first_seen < end_dt
+            select(
+                Alert.src_ip,
+                Alert.dst_ip,
+                Alert.severity,
+                Alert.alert_type,
+                func.count(Alert.id),
             )
+            .where(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+            .group_by(Alert.src_ip, Alert.dst_ip, Alert.severity, Alert.alert_type)
         ).all()
         ip_alert_count: dict[str, int] = defaultdict(int)
         ip_max_sev: dict[str, str | None] = {}
         ip_types: dict[str, Counter] = defaultdict(Counter)
         pair_sev: dict[tuple[str, str], str | None] = {}
-        for r in alert_rows:
-            for ip in (r.src_ip, r.dst_ip):
+        pair_alert_count: dict[tuple[str, str], int] = defaultdict(int)
+        pair_types: dict[tuple[str, str], Counter] = defaultdict(Counter)
+        for src_ip, dst_ip, severity, alert_type, alert_count in alert_rows:
+            cnt = int(alert_count or 0)
+            for ip in (src_ip, dst_ip):
                 if ip:
-                    ip_alert_count[ip] += 1
-                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), r.severity])
-                    if r.alert_type:
-                        ip_types[ip][r.alert_type] += 1
-            if r.src_ip and r.dst_ip:
-                key = (r.src_ip, r.dst_ip)
-                pair_sev[key] = _max_severity([pair_sev.get(key), r.severity])
+                    ip_alert_count[ip] += cnt
+                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), severity])
+                    if alert_type:
+                        ip_types[ip][alert_type] += cnt
+            if src_ip and dst_ip:
+                key = (src_ip, dst_ip)
+                pair_sev[key] = _max_severity([pair_sev.get(key), severity])
+                pair_alert_count[key] += cnt
+                if alert_type:
+                    pair_types[key][alert_type] += cnt
 
         asset_internal: dict[str, bool] = {}
         for a in db.scalars(select(Asset).where(Asset.status != "merged")).all():
@@ -1286,6 +1347,40 @@ def geo(
         points_all.sort(key=lambda p: (-p["bytes"], p["ip"]))
         points = points_all[:MAX_GEO_POINTS]
 
+        def _arc_threat(src_ip: str, dst_ip: str) -> tuple[str | None, int, list[str], str]:
+            """Derive arc threat from pair alerts (either direction) and endpoint alerts.
+
+            Alert direction and flow direction are not guaranteed to match, and
+            many IDS alerts carry only one endpoint. Falling back to the reverse
+            pair and to the endpoint threat levels keeps attack arcs colored as
+            malicious/suspicious instead of looking like normal background flow.
+            """
+            fwd = (src_ip, dst_ip)
+            rev = (dst_ip, src_ip)
+            sev = _max_severity(
+                [
+                    pair_sev.get(fwd),
+                    pair_sev.get(rev),
+                    ip_max_sev.get(src_ip),
+                    ip_max_sev.get(dst_ip),
+                ]
+            )
+            count = int(pair_alert_count.get(fwd, 0) or pair_alert_count.get(rev, 0))
+            types: Counter = Counter()
+            types.update(pair_types.get(fwd, Counter()))
+            types.update(pair_types.get(rev, Counter()))
+            if not types:
+                types.update(ip_types.get(src_ip, Counter()))
+                types.update(ip_types.get(dst_ip, Counter()))
+            rank = SEVERITY_RANK.get((sev or "").lower(), -1)
+            if rank >= HIGH_RANK:
+                level = "malicious"
+            elif rank >= 0:
+                level = "suspicious"
+            else:
+                level = "normal"
+            return sev, count, [t for t, _ in types.most_common(3)], level
+
         arcs_all: list[dict[str, Any]] = []
         for (src_ip, dst_ip), b in pair_bytes.items():
             si = info.get(src_ip)
@@ -1296,6 +1391,7 @@ def geo(
                 continue
             if si["latitude"] is None or si["longitude"] is None or di["latitude"] is None or di["longitude"] is None:
                 continue
+            sev, alert_count, attack_types, threat_level = _arc_threat(src_ip, dst_ip)
             arcs_all.append(
                 {
                     "src_ip": src_ip,
@@ -1308,10 +1404,59 @@ def geo(
                     "dst_country": di["country_code"],
                     "bytes": b,
                     "flows": pair_flows.get((src_ip, dst_ip), 0),
-                    "severity": pair_sev.get((src_ip, dst_ip)),
+                    "severity": sev,
+                    "threat_level": threat_level,
+                    "alert_count": alert_count,
+                    "attack_types": attack_types,
+                    "alert_only": False,
                 }
             )
-        arcs_all.sort(key=lambda a: (-a["bytes"], a["src_ip"], a["dst_ip"]))
+        # Alert pairs with no matching flow row (e.g. one-sided IDS alerts) are
+        # still attack edges worth plotting when both public endpoints and
+        # coordinates are already known from other traffic.
+        seen_pairs = set(pair_bytes.keys())
+        for (src_ip, dst_ip) in pair_alert_count.keys():
+            if (src_ip, dst_ip) in seen_pairs or src_ip == dst_ip:
+                continue
+            si = info.get(src_ip)
+            di = info.get(dst_ip)
+            if si is None or di is None:
+                continue
+            if si["internal"] or di["internal"]:
+                continue
+            if si["latitude"] is None or si["longitude"] is None or di["latitude"] is None or di["longitude"] is None:
+                continue
+            sev, alert_count, attack_types, threat_level = _arc_threat(src_ip, dst_ip)
+            arcs_all.append(
+                {
+                    "src_ip": src_ip,
+                    "dst_ip": dst_ip,
+                    "src_latitude": si["latitude"],
+                    "src_longitude": si["longitude"],
+                    "dst_latitude": di["latitude"],
+                    "dst_longitude": di["longitude"],
+                    "src_country": si["country_code"],
+                    "dst_country": di["country_code"],
+                    "bytes": 0,
+                    "flows": 0,
+                    "severity": sev,
+                    "threat_level": threat_level,
+                    "alert_count": alert_count,
+                    "attack_types": attack_types,
+                    "alert_only": True,
+                }
+            )
+        _arc_level_rank = {"malicious": 3, "suspicious": 2, "normal": 1}
+        arcs_all.sort(
+            key=lambda a: (
+                -_arc_level_rank.get(str(a.get("threat_level")), 0),
+                -SEVERITY_RANK.get((a.get("severity") or "").lower(), -1),
+                -int(a.get("bytes") or 0),
+                -int(a.get("flows") or 0),
+                a["src_ip"],
+                a["dst_ip"],
+            )
+        )
         arcs = arcs_all[:MAX_GEO_ARCS]
 
         # One bucket per ISO country code: the same country can be labelled by

@@ -368,8 +368,11 @@ export function DataTable<T>({
 
   const changePageSize = (size: number) => {
     if (server) {
+      // Server callers reset the page to 1 inside onPageSizeChange; calling
+      // onPageChange(1) in the same tick would race that URL/state update and
+      // drop the new page_size (seen with URL-synced audit pagination).
       if (size !== pageSizeCurrent) serverPagination?.onPageSizeChange?.(size);
-      if (serverPage !== 1) serverPagination?.onPageChange(1);
+      else if (serverPage !== 1) serverPagination?.onPageChange(1);
     } else {
       setPagination({ pageIndex: 0, pageSize: size });
     }

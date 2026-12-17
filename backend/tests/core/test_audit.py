@@ -96,3 +96,29 @@ def test_audit_filters_by_time(client, admin_headers):
     assert r.json()["total"] == 0
     r = client.get("/api/v1/audit-logs?start=not-a-time", headers=admin_headers)
     assert r.status_code == 422
+
+
+def test_audit_logs_are_paginated(client, users, admin_headers):
+    for _ in range(5):
+        assert login(client, users["analyst"].username, TEST_PASSWORD).status_code == 200
+    first = client.get(
+        "/api/v1/audit-logs", headers=admin_headers,
+        params={"action": "auth.login", "page": 1, "page_size": 2, "sort": "-created_at"},
+    )
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["page"] == 1 and body1["page_size"] == 2
+    assert body1["total"] >= 5 and len(body1["items"]) == 2
+    assert body1["pages"] == (body1["total"] + 1) // 2
+    second = client.get(
+        "/api/v1/audit-logs", headers=admin_headers,
+        params={"action": "auth.login", "page": 2, "page_size": 2, "sort": "-created_at"},
+    )
+    body2 = second.json()
+    assert len(body2["items"]) == 2
+    ids1 = {item["id"] for item in body1["items"]}
+    ids2 = {item["id"] for item in body2["items"]}
+    assert ids1.isdisjoint(ids2)
+    # Page size above the documented maximum is rejected rather than returning unbounded rows.
+    too_big = client.get("/api/v1/audit-logs", headers=admin_headers, params={"page_size": 100000})
+    assert too_big.status_code == 422

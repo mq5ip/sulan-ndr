@@ -25,7 +25,8 @@ import { useZoomPan } from './useZoomPan';
 import { screenQueryRefetchInterval } from './realtime';
 import { resolveGeoState } from './geoState';
 import { countryNameZh } from './countryZh';
-import { THREAT_META, normalizeThreatLevel, severityHex, truncateText, type ThreatTone } from './utils';
+import { THREAT_META, normalizeThreatLevel, truncateText, type ThreatTone } from './utils';
+import { arcThreatColor, arcTone, sortArcsByThreat } from './geoArcs';
 import {
   WORLD_GRATICULE,
   WORLD_LAND_PATH,
@@ -35,7 +36,6 @@ import {
   projectLonLat,
 } from './worldMap';
 
-const HEX_CYAN = 'var(--tj-cyan-500)';
 const MAX_DRAW_ARCS = 28;
 
 /** 把浏览器 client 坐标映射到 SVG viewBox 单位（考虑 preserveAspectRatio="xMidYMid meet" 的留白）。 */
@@ -85,14 +85,11 @@ function ccLabel(code?: string | null): string {
   return c && c !== 'XX' && c !== 'LAN' ? c : '??';
 }
 
-function arcColor(a: GeoArc): string {
-  return a.severity ? severityHex(a.severity) : HEX_CYAN;
-}
-
 interface DisplayArc {
   key: string;
   arc: GeoArc;
   color: string;
+  tone: ThreatTone;
 }
 
 function arcKey(a: GeoArc, idx: number): string {
@@ -112,11 +109,6 @@ export function selectedLocationText(p: GeoPoint): string {
   if (!country || ccLabel(p.country_code) === '??') return '未知（GeoIP 未命中）';
   // 城市名保持 GeoIP 原文，不做翻译。
   return p.city ? country + ' · ' + p.city : country;
-}
-
-function arcSeverityRank(sev?: string | null): number {
-  const s = (sev ?? '').toLowerCase();
-  return s === 'critical' ? 4 : s === 'high' ? 3 : s === 'medium' ? 2 : s === 'low' ? 1 : s ? 0.5 : 0;
 }
 
 export default function GeoPage() {
@@ -225,11 +217,21 @@ export default function GeoPage() {
   /** 按严重级 + 会话数排序后的攻击弧线（仅公网↔公网且两端有经纬度） */
   const arcs = useMemo<DisplayArc[]>(() => {
     const raw = (data?.arcs ?? []).filter(hasArcCoords);
-    return raw
-      .map((arc, idx) => ({ key: arcKey(arc, idx), arc, color: arcColor(arc) }))
-      .sort((a, b) => arcSeverityRank(b.arc.severity) - arcSeverityRank(a.arc.severity) || b.arc.flows - a.arc.flows || b.arc.bytes - a.arc.bytes)
-      .slice(0, MAX_DRAW_ARCS);
+    const mapped = raw.map((arc, idx) => ({
+      key: arcKey(arc, idx),
+      arc,
+      color: arcThreatColor(arc),
+      tone: arcTone(arc),
+    }));
+    // 后端已按威胁优先排序；前端再排一次，保证旧缓存/自定义数据也把恶意、可疑弧线放前面。
+    return sortArcsByThreat(mapped).slice(0, MAX_DRAW_ARCS);
   }, [data]);
+  const threatArcCount = useMemo(() => arcs.filter((a) => a.tone !== 'normal').length, [arcs]);
+  /** 聚焦轮播只轮询攻击/可疑弧线；没有威胁弧线时才回退到全部弧线。 */
+  const focusPool = useMemo(() => {
+    const threats = arcs.filter((a) => a.tone !== 'normal');
+    return threats.length > 0 ? threats : arcs;
+  }, [arcs]);
 
   // 实时攻击流轮播：聚焦弧线按固定节奏切换（减少动效 / 仅 1 条 / 用户开始缩放平移后停止，可手动继续）
   useEffect(() => {
@@ -239,10 +241,10 @@ export default function GeoPage() {
   }, [reduced, arcs.length, autoCycle]);
 
   const focusKey = useMemo(() => {
-    if (arcs.length === 0) return null;
+    if (focusPool.length === 0) return null;
     if (pinnedArcKey && arcs.some((a) => a.key === pinnedArcKey)) return pinnedArcKey;
-    return arcs[cycle % arcs.length].key;
-  }, [arcs, cycle, pinnedArcKey]);
+    return focusPool[cycle % focusPool.length].key;
+  }, [focusPool, arcs, cycle, pinnedArcKey]);
 
   const focusArc = useMemo(() => arcs.find((a) => a.key === focusKey) ?? null, [arcs, focusKey]);
 
@@ -367,7 +369,7 @@ export default function GeoPage() {
       <ScreenHeader
         eyebrow="SCREEN · 03 / GEO"
         title="地理态势"
-        description={isReleaseEdition ? '全球攻击来源与落点分布：离线矢量地图渲染攻击弧线与威胁落点，弧线粗细代表会话规模、颜色代表最高告警严重级；GeoIP 缺失会明确标注。' : '全球攻击来源与落点分布：离线矢量地图渲染攻击弧线与威胁落点，弧线粗细代表会话规模、颜色代表最高告警严重级；GeoIP 缺失与演示数据会明确标注。'}
+        description={isReleaseEdition ? '全球攻击来源与落点分布：离线矢量地图渲染攻击弧线与威胁落点；恶意（红）、可疑（金）弧线优先展示并参与聚焦轮播，正常流量仅作淡色背景，弧线粗细代表会话规模；GeoIP 缺失会明确标注。' : '全球攻击来源与落点分布：离线矢量地图渲染攻击弧线与威胁落点；恶意（红）、可疑（金）弧线优先展示并参与聚焦轮播，正常流量仅作淡色背景，弧线粗细代表会话规模；GeoIP 缺失与演示数据会明确标注。'}
       >
         <ScreenBadge tone={sourceTone} dot title="地理数据来源">
           {sourceLabel}
@@ -394,7 +396,7 @@ export default function GeoPage() {
           subtitle={
             loading
               ? undefined
-              : `${formatNumber(mapPoints.length)} 个落点 · ${formatNumber(arcs.length)} 条攻击弧线`
+              : `${formatNumber(mapPoints.length)} 个落点 · ${formatNumber(arcs.length)} 条弧线（攻击/可疑 ${formatNumber(threatArcCount)}）`
           }
           tone={isDemo ? 'gold' : 'cyan'}
           className="col-span-1 xl:col-span-9"
@@ -500,8 +502,8 @@ export default function GeoPage() {
                   {/* 陆地轮廓 */}
                   <path d={WORLD_LAND_PATH} className="tj-geo-land" aria-hidden />
 
-                  {/* 攻击弧线（聚焦弧线最后绘制） */}
-                  {renderArcs.map(({ key, arc, color }) => {
+                  {/* 攻击弧线（聚焦弧线最后绘制；正常流量为淡色背景） */}
+                  {renderArcs.map(({ key, arc, color, tone }) => {
                     const d = arcPath(
                       arc.src_latitude as number,
                       arc.src_longitude as number,
@@ -509,7 +511,8 @@ export default function GeoPage() {
                       arc.dst_longitude as number,
                     );
                     const dst = projectLonLat(arc.dst_longitude as number, arc.dst_latitude as number);
-                    const weight = 0.9 + Math.min(1.6, Math.log10((arc.flows || 1) + 1) * 0.55) + (arc.severity ? 0.3 : 0);
+                    const background = tone === 'normal';
+                    const weight = (background ? 0.6 : 0.9) + Math.min(1.6, Math.log10((arc.flows || 1) + 1) * 0.55) + (arc.severity ? 0.3 : 0) + (arc.alert_only ? 0.2 : 0);
                     const focused = key === focusKey;
                     return (
                       <g
@@ -524,15 +527,15 @@ export default function GeoPage() {
                         }}
                       >
                         <title>
-                          {`${arc.src_ip}（${countryName(arc.src_country)}）→ ${arc.dst_ip}（${countryName(arc.dst_country)}）· 会话 ${formatNumber(arc.flows)} · ${formatBytes(arc.bytes)}`}
+                          {`${THREAT_META[tone].label} · ${arc.src_ip}（${countryName(arc.src_country)}）→ ${arc.dst_ip}（${countryName(arc.dst_country)}）· 会话 ${formatNumber(arc.flows)} · ${formatBytes(arc.bytes)}${arc.alert_count ? ' · 告警 ' + arc.alert_count : ''}`}
                         </title>
                         {focused ? (
                           <path d={d} fill="none" stroke={color} strokeWidth={weight + 3.4} strokeOpacity={0.16} strokeLinecap="round" />
                         ) : null}
-                        <path d={d} className="tj-geo-arc-base" stroke={color} strokeWidth={weight} />
+                        <path d={d} className={cn('tj-geo-arc-base', background && 'tj-geo-arc-base--background')} stroke={color} strokeWidth={weight} />
                         <path
                           d={d}
-                          className={cn('tj-geo-arc', focused && 'tj-geo-arc--focus')}
+                          className={cn('tj-geo-arc', background && 'tj-geo-arc--background', focused && 'tj-geo-arc--focus')}
                           stroke={color}
                           strokeWidth={focused ? weight + 0.9 : weight}
                         />
@@ -650,11 +653,17 @@ export default function GeoPage() {
                     </span>
                   ))}
                   <span className="h-3 w-px bg-line-1" aria-hidden />
-                  <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1.5" data-testid="geo-legend-threat-arc">
                     <svg width="22" height="8" viewBox="0 0 22 8" aria-hidden>
                       <path d="M1 6 Q 11 -1 21 6" fill="none" stroke="var(--tj-cinnabar-500)" strokeWidth="1.4" strokeDasharray="4 3" />
                     </svg>
-                    攻击弧线
+                    攻击/可疑弧线
+                  </span>
+                  <span className="inline-flex items-center gap-1.5" data-testid="geo-legend-normal-arc">
+                    <svg width="22" height="8" viewBox="0 0 22 8" aria-hidden>
+                      <path d="M1 6 Q 11 -1 21 6" fill="none" stroke="var(--tj-cyan-500)" strokeWidth="1" strokeOpacity="0.45" />
+                    </svg>
+                    正常流量
                   </span>
                 </div>
 
@@ -669,8 +678,8 @@ export default function GeoPage() {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-ink-4">
-                        <Radio size={11} className="text-cinnabar-500" aria-hidden />
-                        实时攻击流
+                        <Radio size={11} className={focusArc.tone === 'normal' ? 'text-cyan-400' : 'text-cinnabar-500'} aria-hidden />
+                        {focusArc.tone === 'normal' ? '实时流量' : '实时威胁流'}
                       </span>
                       {pinnedArcKey === focusArc.key ? (
                         <button
@@ -703,7 +712,13 @@ export default function GeoPage() {
                       <span className="min-w-0 flex-1 truncate" title={countryName(focusArc.arc.dst_country)}>
                         {countryName(focusArc.arc.dst_country)}
                       </span>
-                      {focusArc.arc.severity ? <SeverityBadge severity={focusArc.arc.severity} size="sm" className="shrink-0" /> : null}
+                      {focusArc.arc.severity ? (
+                        <SeverityBadge severity={focusArc.arc.severity} size="sm" className="shrink-0" />
+                      ) : (
+                        <span className="shrink-0 rounded-sm px-1.5 py-0.5 text-[10px]" style={{ color: focusArc.color, border: '1px solid color-mix(in srgb, ' + focusArc.color + ' 40%, transparent)' }}>
+                          {THREAT_META[focusArc.tone].label}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 flex items-center gap-1.5 font-mono text-[11px] text-ink-3">
                       <span className="min-w-0 flex-1 truncate" title={focusArc.arc.src_ip}>{focusArc.arc.src_ip}</span>
@@ -717,13 +732,24 @@ export default function GeoPage() {
                       <span>
                         会话 <span className="tj-nums font-mono text-ink-2">{formatNumber(focusArc.arc.flows)}</span>
                       </span>
-                      {focusArc.arc.severity ? null : (
+                      {focusArc.arc.severity || (focusArc.arc.alert_count ?? 0) > 0 ? (
+                        focusArc.arc.alert_count ? (
+                          <span className="ml-auto">
+                            告警 <span className="tj-nums font-mono text-ink-2">{formatNumber(focusArc.arc.alert_count)}</span>
+                          </span>
+                        ) : null
+                      ) : (
                         <span className="ml-auto inline-flex items-center gap-1" style={{ color: focusArc.color }}>
                           <span className="h-1.5 w-1.5 rounded-full" style={{ background: focusArc.color }} aria-hidden />
                           未涉警
                         </span>
                       )}
                     </div>
+                    {(focusArc.arc.attack_types ?? []).length > 0 ? (
+                      <div className="mt-1 truncate text-[10px] text-ink-3" title={(focusArc.arc.attack_types ?? []).join('、')}>
+                        攻击类型：{(focusArc.arc.attack_types ?? []).slice(0, 3).join('、')}
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 

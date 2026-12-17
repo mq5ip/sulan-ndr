@@ -227,10 +227,12 @@ html[data-theme='haoyue'] input[type='datetime-local']::-webkit-calendar-picker-
     0 0 24px -6px color-mix(in srgb, var(--tj-cyan-500) 55%, transparent);
 }
 
-/* 卡片内滚动区域 */
+/* 卡片内滚动区域：默认允许滚动链传递给外层页面。
+   仅当内部滚动容器已经滚到边界时，滚轮应继续滚动外层主内容区；
+   若需要阻止滚动穿透（如模态/抽屉），在具体容器上单独设置 overscroll-behavior。 */
 .tj-scroll {
   overflow: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
 }
 
 /* Radix 动画 */

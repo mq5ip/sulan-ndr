@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import ipaddress
 import json
@@ -111,7 +110,16 @@ DEMO_RANGES: tuple[dict[str, Any], ...] = (
 )
 
 _index_lock = threading.RLock()
-_index_cache: dict[str, Any] = {"fingerprint": None, "networks": []}
+# by_prefix[version][prefixlen][network_int] = record dict; plens[version] is
+# sorted from longest to shortest so lookup is O(number of distinct prefix
+# lengths) instead of scanning every network. "networks" is kept for
+# backwards compatibility with diagnostics/tests that inspect the index.
+_index_cache: dict[str, Any] = {
+    "fingerprint": None,
+    "networks": [],
+    "by_prefix": {4: {}, 6: {}},
+    "plens": {4: [], 6: []},
+}
 
 
 def _v_error(field: str, message: str) -> ValidationAppError:
@@ -325,41 +333,63 @@ def _row_tuple(row: GeoIpRecord) -> tuple[Any, ...]:
     )
 
 
-def _fingerprint(rows: list[GeoIpRecord]) -> str:
-    digest = hashlib.sha1()
-    for row in rows:
-        digest.update(repr(_row_tuple(row)).encode("utf-8"))
-        digest.update(b"|")
-    return digest.hexdigest()
+def _db_fingerprint(db: Session) -> str:
+    """Cheap change token for the geoip_records table.
+
+    Previously every lookup loaded every row and hashed repr(row), so a Geo
+    page with N public IPs paid N full-table scans. This aggregate query is
+    O(1) for empty/small tables and catches inserts/deletes; in-process
+    create/update/delete/import all call invalidate_index() as well."""
+    row = db.execute(
+        select(
+            func.count(GeoIpRecord.id),
+            func.coalesce(func.max(GeoIpRecord.id), 0),
+            func.coalesce(func.max(GeoIpRecord.created_at), ""),
+        )
+    ).one()
+    return f"{int(row[0] or 0)}:{int(row[1] or 0)}:{row[2] or ''}"
 
 
 def invalidate_index() -> None:
     with _index_lock:
         _index_cache["fingerprint"] = None
         _index_cache["networks"] = []
+        _index_cache["by_prefix"] = {4: {}, 6: {}}
+        _index_cache["plens"] = {4: [], 6: []}
 
 
 def reload_index(db: Session) -> int:
     rows = list(db.scalars(select(GeoIpRecord).order_by(GeoIpRecord.id)).all())
     entries: list[tuple[Any, dict[str, Any]]] = []
+    by_prefix: dict[int, dict[int, dict[int, dict[str, Any]]]] = {4: {}, 6: {}}
     for row in rows:
         try:
             network = ipaddress.ip_network(row.cidr, strict=False)
         except ValueError:  # pragma: no cover - invalid rows should not exist
             continue
-        entries.append((network, record_to_dict(row)))
+        rec = record_to_dict(row)
+        entries.append((network, rec))
+        version = network.version
+        plen = network.prefixlen
+        by_prefix[version].setdefault(plen, {})[int(network.network_address)] = rec
     entries.sort(key=lambda item: item[0].prefixlen, reverse=True)
+    plens = {
+        version: sorted(layers.keys(), reverse=True)
+        for version, layers in by_prefix.items()
+    }
+    fingerprint = _db_fingerprint(db)
     with _index_lock:
         _index_cache["networks"] = entries
-        _index_cache["fingerprint"] = _fingerprint(rows)
+        _index_cache["by_prefix"] = by_prefix
+        _index_cache["plens"] = plens
+        _index_cache["fingerprint"] = fingerprint
     return len(rows)
 
 
 def _ensure_index(db: Session) -> None:
-    rows = list(db.scalars(select(GeoIpRecord).order_by(GeoIpRecord.id)).all())
-    digest = _fingerprint(rows)
+    fingerprint = _db_fingerprint(db)
     with _index_lock:
-        if _index_cache["fingerprint"] == digest:
+        if _index_cache["fingerprint"] == fingerprint:
             return
     reload_index(db)
 
@@ -390,29 +420,44 @@ def lookup_ip(db: Session, ip_value: str) -> dict[str, Any]:
     except ValueError:
         raise _v_error("ip", "必须为合法的 IP 地址") from None
     _ensure_index(db)
+    version = addr.version
+    bits = 32 if version == 4 else 128
+    addr_int = int(addr)
     with _index_lock:
-        entries = list(_index_cache["networks"])
-    for network, rec in entries:
-        if network.version != addr.version:
-            continue
-        if addr in network:
-            result = _empty_lookup(str(addr))
-            result["matched"] = True
-            for key in (
-                "country_code",
-                "country_name",
-                "region",
-                "city",
-                "latitude",
-                "longitude",
-                "asn",
-                "as_org",
-                "cidr",
-                "is_demo",
-                "source",
-            ):
-                result[key] = rec.get(key)
-            return result
+        layers = _index_cache["by_prefix"].get(version) or {}
+        plens = _index_cache["plens"].get(version) or []
+        matched_rec = None
+        for plen in plens:
+            mask = ((1 << bits) - 1) ^ ((1 << (bits - plen)) - 1) if plen else 0
+            matched_rec = layers.get(plen, {}).get(addr_int & mask)
+            if matched_rec is not None:
+                break
+    if matched_rec is not None:
+        result = _empty_lookup(str(addr))
+        result["matched"] = True
+        for key in (
+            "country_code",
+            "country_name",
+            "region",
+            "city",
+            "latitude",
+            "longitude",
+            "asn",
+            "as_org",
+            "cidr",
+            "is_demo",
+            "source",
+        ):
+            result[key] = matched_rec.get(key)
+        # A record may carry only a country code (manual/import rows without
+        # coordinates). Fill missing coordinates from the country centroid so
+        # the location still appears on the Geo map instead of being dropped.
+        if result.get("latitude") is None or result.get("longitude") is None:
+            lat, lon = geoip_data.country_centroid(result.get("country_code"))
+            if lat is not None and lon is not None:
+                result["latitude"] = lat
+                result["longitude"] = lon
+        return result
     # No manual/demo database record: fall back to the upgraded dataset and
     # then to the bundled DB-IP Lite dataset (lazy in-memory indexes).
     try:
@@ -694,5 +739,8 @@ def on_startup(app: Any = None) -> None:
         with session_scope() as db:
             ensure_demo_seed(db)
             reload_index(db)
+        # Preload the bundled country dataset in the background so the first
+        # Geo screen open is fast (the 711k-row parse is ~2s otherwise).
+        geoip_data.start_warmup()
     except Exception:  # pragma: no cover - startup must not fail on geo data
         logger.exception("geoip startup seed/reload failed")

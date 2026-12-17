@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -348,6 +349,26 @@ DESCRIPTION = (
 )
 
 
+class ApiGZipMiddleware(GZipMiddleware):
+    """Compress JSON/API responses only; skip bulk binary downloads."""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        skip = (
+            not path.startswith("/api/")
+            or "/pcap" in path
+            or "/reports/" in path and "/download" in path
+            or "/backups/" in path and "/download" in path
+        )
+        if skip:
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 def create_app() -> FastAPI:
     configure_logging(settings.log_level)
     app = FastAPI(
@@ -372,6 +393,7 @@ def create_app() -> FastAPI:
             expose_headers=["X-Request-ID"],
         )
 
+    app.add_middleware(ApiGZipMiddleware, minimum_size=1024, compresslevel=4)
     _install_request_middleware(app)
     register_exception_handlers(app)
 

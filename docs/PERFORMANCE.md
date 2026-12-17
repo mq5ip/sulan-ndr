@@ -47,6 +47,14 @@
 - `list_alerts` / `list_incidents`：过滤、排序、计数与分页全部在 SQL 中完成，避免 Python 全量排序切片。
 - `list_assets`：同页资产共用 `_RiskContext`，批量加载时按资产 IP/ID 约束 alerts/incidents/iocs；JSON 数组 `affected_asset_ids` 仅在大批资产时跳过 LIKE 预过滤，保证不漏匹配；响应键与风险评分规则不变。
 
+### 2.5 并发合并、响应压缩与后台检查（2026-12-17）
+
+- **快照 singleflight**：`dashboards/service.py:_singleflight` 在锁外合并同一缓存键的重叠重建请求：首个请求重建，其余等待并取得 `copy.deepcopy` 副本（互不污染）；leader 异常时等待方回退自行重建；单个等待上限 30s。顺序请求行为不变，realtime 仍绕过 TTL 缓存。
+- **响应压缩范围**：`ApiGZipMiddleware` 仅对 `/api/` 下的 JSON 响应启用 gzip，跳过 PCAP 下载、报告/备份下载路径（`/pcap`、`/reports/.../download`、`/backups/.../download`）以及非 API 静态资源，避免重复压缩大二进制流。
+- **地理弧线威胁优先**：`dashboards/service.py` 的 `/geo` 为弧线增加 `threat_level/alert_count/attack_types/alert_only`；威胁判定合并正向/反向告警对与两端点告警，仅告警无 Flow 的公网对也生成 `bytes=0/flows=0` 弧线，并按 威胁等级 → 严重级 → 流量 排序、截取 `MAX_GEO_ARCS`。
+- **新版本后台检查**：scheduler 任务 `online_upgrade_auto_check` 默认每 6 小时（初始延迟 20s）只读检查 Releases 并刷新进程内检查缓存，失败保留旧快照，绝不自动下载安装；前端轮询 `GET /system/upgrade/online/status` 展示更新提示。
+- **回归测试**：`src/backend/tests/core/test_perf_improvements.py`（singleflight 并发合并/异常回退、gzip 压缩范围、auto_check 开关/夹取/失败保留缓存/注册）与 `tests/soc/test_dashboards.py::test_geo_arcs_prioritize_threat_and_include_alert_only_pairs`。
+
 ## 3. Kafka 决策（与实现一致）
 
 **决策：当前不引入 Kafka，默认部署不新增必需外部依赖。**

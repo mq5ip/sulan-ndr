@@ -6,6 +6,7 @@ PostgreSQL (psycopg driver) without code changes.
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -27,6 +28,19 @@ def _make_engine(url: str):
         kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
         if is_memory:
             kwargs["poolclass"] = StaticPool
+        else:
+            # Under concurrent dashboard polling, a larger pool lets sync
+            # endpoints overlap SQLite WAL reads instead of queueing on the
+            # default 5-connection pool.
+            kwargs["pool_size"] = max(2, int(os.environ.get("NDR_DB_POOL_SIZE", "16") or 16))
+            kwargs["max_overflow"] = max(0, int(os.environ.get("NDR_DB_MAX_OVERFLOW", "16") or 16))
+            kwargs["pool_timeout"] = 30
+            kwargs["pool_recycle"] = 1800
+    else:
+        kwargs["pool_size"] = max(2, int(os.environ.get("NDR_DB_POOL_SIZE", "16") or 16))
+        kwargs["max_overflow"] = max(0, int(os.environ.get("NDR_DB_MAX_OVERFLOW", "16") or 16))
+        kwargs["pool_timeout"] = 30
+        kwargs["pool_recycle"] = 1800
     eng = create_engine(url, **kwargs)
     if is_sqlite:
 
@@ -83,6 +97,16 @@ def session_scope() -> Iterator[Session]:
         raise
     finally:
         db.close()
+
+
+def is_locked_error(exc: BaseException) -> bool:
+    """True when *exc* is SQLite lock contention (database is locked / busy)."""
+    from sqlalchemy.exc import OperationalError
+
+    if not isinstance(exc, OperationalError):
+        return False
+    text = str(getattr(exc, "orig", exc)).lower()
+    return "locked" in text or "busy" in text
 
 
 # Perf indexes declared on models (t3). Existing databases get them via

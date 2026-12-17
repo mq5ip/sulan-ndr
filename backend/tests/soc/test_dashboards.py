@@ -498,6 +498,45 @@ def test_geo_internal_only_traffic_is_not_reported_as_geoip_missing(client, db_s
     assert g["public_ip_count"] == 0 and g["unmatched_public"] == 0
 
 
+def test_geo_arcs_prioritize_threat_and_include_alert_only_pairs(client, db_session, viewer_headers):
+    """Attack/suspicious arcs outrank high-volume normal flows; alert-only public pairs get arcs."""
+    now = utcnow()
+    # 小流量的恶意公网↔公网通信
+    _mk_flow(db_session, "203.0.113.9", "198.51.100.7", dst_port=443, bytes_total=120,
+             start_time=now - timedelta(minutes=8))
+    _mk_alert(db_session, severity="high", status="new", src_ip="203.0.113.9",
+              dst_ip="198.51.100.7", alert_type="c2", first_seen=now - timedelta(minutes=7))
+    # 大流量的正常公网↔公网通信（旧实现按 bytes 排序会把恶意弧线挤出前列）
+    _mk_flow(db_session, "1.1.1.1", "9.9.9.9", dst_port=80, app_protocol="HTTP",
+             bytes_total=9_000_000, start_time=now - timedelta(minutes=6))
+    # 8.8.8.8 先有一条小流量 Flow 以进入地理位置索引，用于验证“仅告警”弧线
+    _mk_flow(db_session, "8.8.8.8", "1.1.1.1", dst_port=443, bytes_total=50,
+             start_time=now - timedelta(minutes=5))
+    # 仅告警、没有 Flow 记录的公网对也要生成弧线
+    _mk_alert(db_session, severity="critical", status="new", src_ip="8.8.8.8",
+              dst_ip="203.0.113.9", alert_type="scan", first_seen=now - timedelta(minutes=5))
+
+    r = client.get(f"{API}/geo", params={"window": "24h"}, headers=viewer_headers)
+    assert r.status_code == 200, r.text
+    arcs = r.json()["arcs"]
+    assert len(arcs) >= 3
+    # 所有恶意/可疑弧线都排在正常流量弧线之前
+    ranks = [3 if a["threat_level"] == "malicious" else 2 if a["threat_level"] == "suspicious" else 1 for a in arcs]
+    assert ranks == sorted(ranks, reverse=True)
+    assert arcs[0]["threat_level"] == "malicious"
+    pair = [a for a in arcs if a["src_ip"] == "203.0.113.9" and a["dst_ip"] == "198.51.100.7" and not a["alert_only"]]
+    assert pair
+    assert pair[0]["threat_level"] == "malicious"
+    assert pair[0]["alert_count"] >= 1
+    assert pair[0]["severity"] in ("high", "critical")
+    assert "c2" in pair[0]["attack_types"]
+    normal = [a for a in arcs if a["src_ip"] == "1.1.1.1" and a["dst_ip"] == "9.9.9.9" and a["alert_only"] is False]
+    assert normal and normal[0]["threat_level"] == "normal"
+    alert_only = [a for a in arcs if a["src_ip"] == "8.8.8.8" and a["dst_ip"] == "203.0.113.9" and a["alert_only"]]
+    assert alert_only and alert_only[0]["bytes"] == 0 and alert_only[0]["flows"] == 0
+    assert alert_only[0]["threat_level"] == "malicious"
+
+
 # ---------------------------------------------------------------------------
 # Attack chains dashboard
 # ---------------------------------------------------------------------------

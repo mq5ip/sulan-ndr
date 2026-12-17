@@ -506,4 +506,68 @@ describe('TopologyPage 分层访问关系图', () => {
     expect(await screen.findByTestId('topology-node-' + INT1)).toBeTruthy();
     expect(screen.getByTestId('topology-legend')).toBeTruthy();
   });
+
+  it('关系筛选按分区方向过滤连线与节点，并可恢复全部；跨区通道展示汇总标签', async () => {
+    await mountReady();
+    const filter = screen.getByTestId('topology-relation-filter');
+    const all = within(filter).getByRole('button', { name: /全部 4/ });
+    expect(all.getAttribute('aria-pressed')).toBe('true');
+    const inbound = within(filter).getByRole('button', { name: /外→内 1/ });
+    const outbound = within(filter).getByRole('button', { name: /内→外 1/ });
+    const lateral = within(filter).getByRole('button', { name: /内→内 1/ });
+    const probe = within(filter).getByRole('button', { name: /探针观测 1/ });
+    const external = within(filter).getByRole('button', { name: /外→外 0/ });
+    expect(inbound.getAttribute('aria-pressed')).toBe('false');
+
+    // 通道汇总标签：外部端点↔内部资产、内部资产↔采集探针
+    const pills = Array.from(document.querySelectorAll('.tj-topology-channel-pill')).map((el) => el.textContent ?? '');
+    expect(pills.some((t) => t.includes('外→内'))).toBe(true);
+    expect(pills.some((t) => t.includes('内→外'))).toBe(true);
+    expect(pills.some((t) => t.includes('内→探针') || t.includes('探针→内'))).toBe(true);
+
+    fireEvent.click(inbound);
+    expect(inbound.getAttribute('aria-pressed')).toBe('true');
+    expect(all.getAttribute('aria-pressed')).toBe('false');
+    expect(document.querySelector('[data-edge-hit="' + K_RISK + '"]')).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_BACK + '"]')).toBeNull();
+    expect(screen.queryByTestId('topology-node-' + EXT2)).toBeNull();
+    expect(screen.queryByTestId('topology-node-' + PROBE1)).toBeNull();
+    expect(screen.getByTestId('topology-node-' + INT1)).toBeTruthy();
+    expect(screen.getByTestId('topology-top-edges-panel').textContent).toContain('203.0.113.9 → 10.10.1.5');
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('2 节点 · 1 条关系');
+
+    fireEvent.click(lateral);
+    expect(document.querySelector('[data-edge-hit="' + K_BACK + '"]')).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_RISK + '"]')).toBeNull();
+    expect(screen.getByTestId('topology-node-' + INT2)).toBeTruthy();
+    expect(screen.queryByTestId('topology-node-' + EXT1)).toBeNull();
+
+    fireEvent.click(probe);
+    expect(hit(edgeKeyOf(BASE_EDGES[2]))).toBeTruthy();
+    expect(screen.getByTestId('topology-node-' + PROBE1)).toBeTruthy();
+    expect(screen.queryByTestId('topology-node-' + INT2)).toBeNull();
+
+    fireEvent.click(external);
+    expect(screen.queryByTestId('topology-node-' + INT1)).toBeNull();
+    expect(document.querySelector('[data-edge-hit]')).toBeNull();
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('0 节点 · 0 条关系');
+    expect(screen.queryByTestId('topology-viewport')).toBeNull();
+    expect(screen.getByText('暂无外→外访问关系')).toBeTruthy();
+
+    fireEvent.click(within(filter).getByRole('button', { name: /全部 4/ }));
+    expect(all.getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_RISK + '"]')).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_BACK + '"]')).toBeTruthy();
+
+    // 选中关系后切换筛选会清空选中，避免残留不可见的详情
+    fireEvent.click(hit(K_BACK));
+    expect(screen.getByTestId('topology-edge-label')).toBeTruthy();
+    fireEvent.click(outbound);
+    expect(screen.queryByTestId('topology-edge-label')).toBeNull();
+    expect(hit(K_DNS)).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_BACK + '"]')).toBeNull();
+    expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy();
+    expect(screen.queryByTestId('topology-node-' + INT1)).toBeNull();
+  });
 });

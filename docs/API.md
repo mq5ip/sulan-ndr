@@ -1290,6 +1290,8 @@ POST /api/v1/ai/providers
 6. 复用 §17.9 校验：`validate_zip_package`（ZIP 结构/路径/符号链接/压缩炸弹/必需文件/`RELEASE.json`/wheelhouse 等）+ `edition=="release"` + 清单与包内 `version`/`build` 一致（否则 422 `PACKAGE_INVALID`，`reason="manifest_mismatch"`）+ 架构一致 + 不降级；失败同样清理。
 7. 写 `upgrade/jobs/<job_id>.json`（含 `origin:"online"`、`sha256_source:null`）与 `upgrade/queue/<job_id>.trigger`，由既有部署侧 root 助手执行；进度查询复用 §17.9。
 
+**后台定时检查（及时提示新版本）**：后端启动时若未显式关闭，会向现有 scheduler 注册周期任务 `online_upgrade_auto_check`，定期只读检查 Releases 并把结果写入与 `POST /system/upgrade/online/check` 相同的进程内缓存，使前端只读 `GET /system/upgrade/online/status` 即可及时发现新版本。环境变量：`NDR_ONLINE_UPGRADE_AUTO_CHECK`（默认开启；`0/false/off/no/disabled` 关闭注册）、`NDR_ONLINE_UPGRADE_CHECK_INTERVAL_SECONDS`（默认 21600 秒 = 6 小时，夹取到 300..604800 秒）、`NDR_ONLINE_UPGRADE_CHECK_INITIAL_DELAY_SECONDS`（默认 20 秒，夹取到 1..604800 秒）。该任务**只检查、绝不下载或安装**，仍走同一更新源/出站安全/Ed25519 验签/清单校验链路；本次检查失败或异常时保留上一次成功快照（不覆盖缓存），且任务本身不抛出异常（返回 `{"ok":false,"reason":"auto_check_failed"}`）。响应键与手动 `check` 一致，不新增字段。
+
 **受信公钥（`trusted_release_key.pub`）与用户步骤**：
 - 位置：`src/backend/app/domains/system/trusted_release_key.pub`（随代码导入，运行时位于 `app/domains/system/trusted_release_key.pub`）。仓库不含任何私钥；**该文件须由用户/发布方在本地生成并写入，未提供或非法时在线升级 fail-closed（`available=false`、`reason="public_key_unavailable"`、`features.online_upgrade=false`，不发起网络请求）**。
 - 支持格式（文本文件 ≤8192 字节；`#` 开头注释行与空行忽略）：① PEM `-----BEGIN PUBLIC KEY-----`（Ed25519 SubjectPublicKeyInfo）；② 64 位十六进制原始 32 字节；③ 原始 32 字节的 base64。`signature.key_fingerprint` 为原始 32 字节公钥的 SHA-256 十六进制。

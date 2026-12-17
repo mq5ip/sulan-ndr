@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Outlet, useLocation } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Maximize2, Minimize2, Radio, RefreshCw, Volume2, VolumeX } from 'lucide-react';
@@ -15,11 +15,20 @@ import { normalizeSeverity, severityLabel } from '@/components/domain/SeverityBa
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { useScreenTts } from '@/pages/screen/hooks';
 import { ScreenRealtimeStatusBar } from '@/pages/screen/components/RealtimeStatusBar';
+import { UpdateNoticeChip } from '@/components/UpdateNotice';
 import '@/pages/screen/screen.css';
 
 /** 软刷新间隔（15s）：失效 ['screen' | 'stats' | 'alerts' | 'incidents' | 'dashboard'] 前缀的查询 */
 export const SCREEN_REFRESH_MS = 15_000;
 export const SCREEN_REFRESH_PREFIXES = ['screen', 'stats', 'alerts', 'incidents', 'dashboard'];
+export const SCREEN_ZOOM_MIN = 1;
+export const SCREEN_ZOOM_MAX = 2.2;
+export const SCREEN_ZOOM_STEP = 0.1;
+
+export function clampScreenZoom(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.round(Math.min(SCREEN_ZOOM_MAX, Math.max(SCREEN_ZOOM_MIN, value)) * 100) / 100;
+}
 
 function useNow(intervalMs = 1000): Date {
   const [now, setNow] = useState(() => new Date());
@@ -99,6 +108,40 @@ export default function ScreenLayout() {
   // 15s 软刷新（页面隐藏时跳过；WS 事件由各页面自行订阅做局部更新）
   const [syncing, setSyncing] = useState(false);
   const [lastSyncAt, setLastSyncAt] = useState<Date | null>(() => new Date());
+
+  // 大屏内容滚轮缩放：以鼠标位置为缩放中心；地图/拓扑/攻击链等已自行处理滚轮的
+  // 区域会 preventDefault 或带 data-zoom-pan-ignore，这里不重复缩放。
+  const [zoom, setZoom] = useState(1);
+  const [zoomOrigin, setZoomOrigin] = useState({ x: 50, y: 50 });
+  const zoomAreaRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setZoom(1);
+    setZoomOrigin({ x: 50, y: 50 });
+  }, [pathname]);
+  useEffect(() => {
+    const el = zoomAreaRef.current;
+    if (!el) return undefined;
+    const onWheel = (e: WheelEvent) => {
+      if (e.defaultPrevented || e.ctrlKey) return;
+      const target = e.target as Element | null;
+      if (target && typeof target.closest === 'function' && target.closest('[data-zoom-pan-ignore], [data-zoom-pan-wheel-ignore]')) {
+        return;
+      }
+      if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const x = rect.width > 0 ? Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100)) : 50;
+      const y = rect.height > 0 ? Math.min(100, Math.max(0, ((e.clientY - rect.top) / rect.height) * 100)) : 50;
+      setZoomOrigin({ x, y });
+      setZoom((z) => clampScreenZoom(z + (e.deltaY < 0 ? SCREEN_ZOOM_STEP : -SCREEN_ZOOM_STEP)));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+  const resetZoom = useCallback(() => {
+    setZoom(1);
+    setZoomOrigin({ x: 50, y: 50 });
+  }, []);
   useEffect(() => {
     let cancelled = false;
     const tick = async () => {
@@ -216,6 +259,7 @@ export default function ScreenLayout() {
                   {alertTotal === null ? '—' : alertTotal.toLocaleString('zh-CN')}
                 </div>
               </div>
+              <UpdateNoticeChip />
               <button
                 type="button"
                 onClick={tts.toggle}
@@ -264,9 +308,17 @@ export default function ScreenLayout() {
             </div>
           </header>
 
-          {/* 内容区：路由切换 200ms 淡入 */}
-          <div key={pathname} className="tj-screen-content relative min-h-0 flex-1 animate-tj-fade-in overflow-hidden px-[clamp(12px,2vw,40px)] py-[clamp(8px,1.5vh,24px)]">
-            <Outlet />
+          {/* 内容区：路由切换 200ms 淡入；鼠标滚轮缩放（地图/拓扑/攻击链保留各自滚轮缩放） */}
+          <div ref={zoomAreaRef} className="tj-screen-zoom-area relative min-h-0 flex-1 overflow-hidden">
+            <div
+              key={pathname}
+              data-testid="screen-zoom-content"
+              data-zoom-level={zoom}
+              className="tj-screen-content absolute inset-0 animate-tj-fade-in overflow-hidden px-[clamp(12px,2vw,40px)] py-[clamp(8px,1.5vh,24px)]"
+              style={zoom !== 1 ? { transform: `scale(${zoom})`, transformOrigin: `${zoomOrigin.x}% ${zoomOrigin.y}%` } : undefined}
+            >
+              <Outlet />
+            </div>
           </div>
 
           {/* 底栏 40px */}
@@ -322,6 +374,17 @@ export default function ScreenLayout() {
                 <span className={cn('h-1.5 w-1.5 rounded-full', demoMode ? 'bg-gold-500' : 'bg-ok')} aria-hidden />
                 {demoMode ? '演示数据' : '实时数据'}
               </span>
+              <span className="text-ink-4" aria-hidden>·</span>
+              <button
+                type="button"
+                onClick={resetZoom}
+                data-testid="screen-zoom-indicator"
+                title="鼠标滚轮可缩放当前大屏内容；点击复位到 100%"
+                aria-label={`大屏缩放 ${Math.round(zoom * 100)}%，点击复位`}
+                className="inline-flex h-6 items-center gap-1 rounded-sm border border-line-1 px-1.5 font-mono text-[11px] tracking-[0.08em] text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 focus-visible:outline-none"
+              >
+                缩放 <span className="tj-nums text-ink-2">{Math.round(zoom * 100)}%</span>
+              </button>
               <span className="text-ink-4" aria-hidden>·</span>
               <span className="text-ink-3" title={`溯澜 NDR 版本 v${APP_VERSION}`}>
                 v{APP_VERSION}

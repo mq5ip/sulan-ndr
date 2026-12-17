@@ -19,8 +19,12 @@ import { ViewportControls } from '../components/ViewportControls';
 import {
   CARD_HEIGHT,
   CARD_WIDTH,
+  LANE_HEADER_HEIGHT,
   LANE_ORDER,
+  LANE_SHORT_NAME,
   LANE_WIDTH,
+  RELATION_ORDER,
+  RELATION_META,
   computeTopologyLayout,
   edgeKeyOf,
   estimateLabelWidth,
@@ -505,7 +509,8 @@ export function TopologyGraph({
   const canZoomOut = view.zoom > TOPOLOGY_MIN_ZOOM + 0.001;
   const canReset = view.dirty || view.zoom !== 1 || view.panX !== 0 || view.panY !== 0;
 
-  const arrowId = (variant: 'normal' | 'risky' | 'selected' | 'dim') => `${idPrefix}-arrow-${variant}`;
+  const arrowId = (variant: 'normal' | 'risky' | 'selected' | 'dim', relation: LayoutEdge['relation']) =>
+    `${idPrefix}-arrow-${variant}-${relation}`;
 
   let edgeChip: ReactNode = null;
   if (selectedEdgeLayout) {
@@ -526,6 +531,49 @@ export function TopologyGraph({
         </text>
       </g>
     );
+  }
+
+  const truncateTip = (value: string, max = 12) =>
+    value.length > max ? `${value.slice(0, max - 1)}…` : value;
+  const edgeHints: ReactNode[] = [];
+  if (focus?.type === 'node') {
+    const connected = layout.edges
+      .filter((le) => activeEdgeKeys.has(le.key))
+      .sort(
+        (a, b) =>
+          (b.risky ? 1 : 0) - (a.risky ? 1 : 0) ||
+          (b.edge.bytes ?? 0) - (a.edge.bytes ?? 0) ||
+          a.key.localeCompare(b.key),
+      )
+      .slice(0, 6);
+    for (const le of connected) {
+      const outgoing = le.source === focus.id;
+      const otherId = outgoing ? le.target : le.source;
+      const other = layout.nodeById.get(otherId);
+      const name = truncateTip(other ? nodeDisplayName(other.node) : otherId);
+      const text = `${outgoing ? '→' : '←'} ${name} ${formatBytes(le.edge.bytes)}`;
+      const width = estimateLabelWidth(text, 9.5) + 16;
+      const cx = Math.min(layout.width - width / 2 - 4, Math.max(width / 2 + 4, le.midX));
+      const x = cx - width / 2;
+      const y = le.midY - 9;
+      edgeHints.push(
+        <g
+          key={le.key}
+          className={cn(
+            'tj-topology-edge-label',
+            'tj-topology-edge-label--hint',
+            le.risky && 'is-risky',
+          )}
+          data-testid={`topology-edge-hint-${le.key}`}
+          aria-hidden="true"
+        >
+          <rect x={x} y={y} width={width} height={18} rx={9} />
+          <text x={cx} y={y + 12.5} textAnchor="middle">
+            {text}
+          </text>
+        </g>,
+      );
+    }
   }
 
   return (
@@ -559,65 +607,245 @@ export function TopologyGraph({
             aria-label="访问关系连线（源 → 目的）"
           >
             <defs>
-              <marker id={arrowId('normal')} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--topo-edge)" />
-              </marker>
-              <marker id={arrowId('risky')} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--topo-edge-risky)" />
-              </marker>
-              <marker id={arrowId('selected')} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--topo-edge-selected)" />
-              </marker>
-              <marker id={arrowId('dim')} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">
-                <path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--topo-edge-dim)" />
-              </marker>
+              <pattern id={`${idPrefix}-grid`} width="24" height="24" patternUnits="userSpaceOnUse">
+                <circle cx="1" cy="1" r="0.9" className="tj-topology-grid-dot" />
+              </pattern>
+              {layout.lanes.map((lane) => (
+                <clipPath key={`clip-${lane.key}`} id={`${idPrefix}-clip-${lane.key}`}>
+                  <rect x={lane.x + 1} y={lane.y + 1} width={lane.width - 2} height={lane.height - 2} rx={14} />
+                </clipPath>
+              ))}
+              {RELATION_ORDER.flatMap((relation) =>
+                (['normal', 'risky', 'selected', 'dim'] as const).map((variant) => (
+                  <marker
+                    key={`${variant}-${relation}`}
+                    id={arrowId(variant, relation)}
+                    viewBox="0 0 10 10"
+                    refX="9"
+                    refY="5"
+                    markerWidth="8"
+                    markerHeight="8"
+                    markerUnits="userSpaceOnUse"
+                    orient="auto"
+                  >
+                    <path
+                      d="M 0 0 L 10 5 L 0 10 Z"
+                      fill={
+                        variant === 'risky'
+                          ? 'var(--topo-edge-risky)'
+                          : variant === 'selected'
+                            ? 'var(--topo-edge-selected)'
+                            : variant === 'dim'
+                              ? 'var(--topo-edge-dim)'
+                              : RELATION_META[relation].accent
+                      }
+                    />
+                  </marker>
+                )),
+              )}
             </defs>
 
+            <rect
+              className="tj-topology-grid"
+              x={0}
+              y={0}
+              width={layout.width}
+              height={layout.height}
+              fill={`url(#${idPrefix}-grid)`}
+              aria-hidden="true"
+            />
+
             <g className="tj-topology-lanes" aria-hidden="true">
-              {layout.lanes.map((lane) => (
-                <g
-                  key={lane.key}
-                  className={`tj-topology-lane tj-topology-lane--${lane.key}`}
-                  data-lane={lane.key}
-                  data-testid={`topology-lane-${lane.key}`}
-                >
-                  <rect
-                    className="tj-topology-lane-bg"
-                    x={lane.x}
-                    y={lane.y}
-                    width={lane.width}
-                    height={lane.height}
-                    rx={10}
-                  />
-                  <rect className="tj-topology-lane-bar" x={lane.x + 16} y={lane.y} width={30} height={3} rx={1.5} />
-                  <text className="tj-topology-lane-title" x={lane.x + 16} y={lane.y + 27}>
-                    {lane.title}
-                  </text>
-                  <text className="tj-topology-lane-sub" x={lane.x + 16} y={lane.y + 44}>
-                    {lane.subtitle} · {lane.nodes.length} / {lane.totalCount} 节点
-                  </text>
-                  {lane.alertNodeCount > 0 ? (
-                    <text
-                      className="tj-topology-lane-alert"
-                      x={lane.x + lane.width - 14}
-                      y={lane.y + 27}
-                      textAnchor="end"
+              {layout.lanes.map((lane) => {
+                const cx = lane.x + lane.width - 6;
+                const cy = lane.y + lane.height - 6;
+                return (
+                  <g
+                    key={lane.key}
+                    className={`tj-topology-lane tj-topology-lane--${lane.key}`}
+                    data-lane={lane.key}
+                    data-testid={`topology-lane-${lane.key}`}
+                  >
+                    <rect
+                      className="tj-topology-lane-halo"
+                      x={lane.x - 4}
+                      y={lane.y - 4}
+                      width={lane.width + 8}
+                      height={lane.height + 8}
+                      rx={18}
+                    />
+                    <rect
+                      className="tj-topology-lane-bg"
+                      x={lane.x}
+                      y={lane.y}
+                      width={lane.width}
+                      height={lane.height}
+                      rx={14}
+                    />
+                    <g
+                      className={`tj-topology-zone-deco tj-topology-zone-deco--${lane.key}`}
+                      clipPath={`url(#${idPrefix}-clip-${lane.key})`}
+                      aria-hidden="true"
                     >
-                      涉警 {lane.alertNodeCount}
-                    </text>
-                  ) : null}
-                  {lane.nodes.length === 0 ? (
-                    <text
-                      className="tj-topology-lane-empty"
-                      x={lane.x + lane.width / 2}
-                      y={lane.y + lane.height / 2}
-                      textAnchor="middle"
+                      {lane.key === 'external' ? (
+                        <>
+                          <circle cx={cx} cy={lane.y + 150} r={96} />
+                          <circle cx={cx} cy={lane.y + 150} r={66} />
+                          <ellipse cx={cx} cy={lane.y + 150} rx={30} ry={96} />
+                          <line x1={cx - 96} y1={lane.y + 150} x2={cx} y2={lane.y + 150} />
+                        </>
+                      ) : lane.key === 'internal' ? (
+                        <>
+                          {Array.from({ length: 8 }).map((_, i) => (
+                            <line
+                              key={`h-${i}`}
+                              x1={lane.x}
+                              x2={lane.x + lane.width}
+                              y1={lane.y + 112 + i * 38}
+                              y2={lane.y + 112 + i * 38}
+                            />
+                          ))}
+                          {Array.from({ length: 5 }).map((_, i) => (
+                            <line
+                              key={`v-${i}`}
+                              x1={lane.x + 24 + i * 61}
+                              x2={lane.x + 24 + i * 61}
+                              y1={lane.y + 88}
+                              y2={lane.y + lane.height}
+                            />
+                          ))}
+                        </>
+                      ) : (
+                        <>
+                          <circle cx={cx} cy={cy} r={186} />
+                          <circle cx={cx} cy={cy} r={142} />
+                          <circle cx={cx} cy={cy} r={98} />
+                          <circle cx={cx} cy={cy} r={54} />
+                          <g
+                            className="tj-topology-radar-sweep"
+                            style={{ transformOrigin: `${cx}px ${cy}px` }}
+                          >
+                            <path
+                              d={`M ${cx} ${cy} L ${cx - 186} ${cy} A 186 186 0 0 1 ${cx - 131.5} ${cy - 131.5} Z`}
+                            />
+                          </g>
+                        </>
+                      )}
+                    </g>
+                    <g className="tj-topology-lane-corners" aria-hidden="true">
+                      <path d={`M ${lane.x} ${lane.y + 18} V ${lane.y + 6} Q ${lane.x} ${lane.y} ${lane.x + 6} ${lane.y} H ${lane.x + 18}`} />
+                      <path d={`M ${lane.x + lane.width - 18} ${lane.y} H ${lane.x + lane.width - 6} Q ${lane.x + lane.width} ${lane.y} ${lane.x + lane.width} ${lane.y + 6} V ${lane.y + 18}`} />
+                      <path d={`M ${lane.x} ${lane.y + lane.height - 18} V ${lane.y + lane.height - 6} Q ${lane.x} ${lane.y + lane.height} ${lane.x + 6} ${lane.y + lane.height} H ${lane.x + 18}`} />
+                      <path d={`M ${lane.x + lane.width - 18} ${lane.y + lane.height} H ${lane.x + lane.width - 6} Q ${lane.x + lane.width} ${lane.y + lane.height} ${lane.x + lane.width} ${lane.y + lane.height - 6} V ${lane.y + lane.height - 18}`} />
+                    </g>
+                    <g
+                      transform={`translate(${lane.x + 31} ${lane.y + 31})`}
+                      className="tj-topology-lane-icon"
+                      aria-hidden="true"
                     >
-                      {lane.emptyText}
+                      <circle r={13} className="tj-topology-lane-icon-bg" />
+                      {lane.key === 'external' ? (
+                        <g className="tj-topology-lane-glyph">
+                          <circle r="6.2" />
+                          <ellipse rx="2.9" ry="6.2" />
+                          <path d="M -6.2 0 H 6.2" />
+                        </g>
+                      ) : lane.key === 'internal' ? (
+                        <g className="tj-topology-lane-glyph">
+                          <rect x="-5.5" y="-5.5" width="11" height="11" rx="2" />
+                          <path d="M -5.5 0 H 5.5 M 0 -5.5 V 5.5" />
+                        </g>
+                      ) : (
+                        <g className="tj-topology-lane-glyph">
+                          <circle r="6.4" />
+                          <circle r="2.4" />
+                          <path d="M 0 -6.4 V -9.2 M 0 6.4 V 9.2 M -6.4 0 H -9.2 M 6.4 0 H 9.2" />
+                        </g>
+                      )}
+                    </g>
+                    <rect className="tj-topology-lane-bar" x={lane.x + 16} y={lane.y} width={46} height={3} rx={1.5} />
+                    <text className="tj-topology-lane-title" x={lane.x + 54} y={lane.y + 28}>
+                      {lane.title}
                     </text>
-                  ) : null}
-                </g>
-              ))}
+                    <text className="tj-topology-lane-sub" x={lane.x + 54} y={lane.y + 45}>
+                      {lane.zoneCode} · {lane.subtitle}
+                    </text>
+                    <line
+                      className="tj-topology-lane-divider"
+                      x1={lane.x + 16}
+                      x2={lane.x + lane.width - 16}
+                      y1={lane.y + 78}
+                      y2={lane.y + 78}
+                    />
+                    <text className="tj-topology-lane-stats" x={lane.x + 16} y={lane.y + 68}>
+                      {lane.nodes.length}/{lane.totalCount} 节点 · {lane.relationCount} 关系 · {formatBytes(lane.totalBytes)}
+                    </text>
+                    {lane.alertNodeCount > 0 || lane.alertEdgeCount > 0 ? (
+                      <g className="tj-topology-lane-alert" transform={`translate(${lane.x + lane.width - 82} ${lane.y + 17})`}>
+                        <rect width="68" height="18" rx="9" />
+                        <circle cx="11" cy="9" r="2.6" />
+                        <text x="18" y="12.5">
+                          涉警 {lane.alertNodeCount + lane.alertEdgeCount}
+                        </text>
+                      </g>
+                    ) : null}
+                    {lane.nodes.length === 0 ? (
+                      <text
+                        className="tj-topology-lane-empty"
+                        x={lane.x + lane.width / 2}
+                        y={lane.y + lane.height / 2 + 10}
+                        textAnchor="middle"
+                      >
+                        {lane.emptyText}
+                      </text>
+                    ) : null}
+                  </g>
+                );
+              })}
+            </g>
+
+            <g className="tj-topology-channels" aria-hidden="true">
+              {layout.channels.map((channel) => {
+                const lane = layout.lanes.find((l) => l.key === channel.fromLane);
+                if (!lane) return null;
+                const cx = channel.x + channel.width / 2;
+                return (
+                  <g
+                    key={channel.key}
+                    className="tj-topology-channel"
+                    data-testid={`topology-channel-${channel.key}`}
+                  >
+                    <line
+                      className="tj-topology-channel-rail"
+                      x1={cx}
+                      y1={lane.y + LANE_HEADER_HEIGHT - 4}
+                      x2={cx}
+                      y2={lane.y + lane.height - 12}
+                    />
+                    {channel.flows.slice(0, 4).map((flow, i) => {
+                      const label = `${LANE_SHORT_NAME[flow.from]}→${LANE_SHORT_NAME[flow.to]} ${flow.count}`;
+                      const pillWidth = estimateLabelWidth(label, 10) + 18;
+                      return (
+                        <g
+                          key={`${flow.from}-${flow.to}`}
+                          className={cn('tj-topology-channel-pill', flow.alerts > 0 && 'is-alert')}
+                          transform={`translate(${cx - pillWidth / 2} ${lane.y + 30 + i * 26})`}
+                        >
+                          <rect width={pillWidth} height="20" rx="10" />
+                          <text x={pillWidth / 2} y="13.5" textAnchor="middle">
+                            {label}
+                          </text>
+                        </g>
+                      );
+                    })}
+                    {channel.flows.length === 0 ? (
+                      <text className="tj-topology-channel-empty" x={cx} y={lane.y + 52} textAnchor="middle">
+                        无跨区访问
+                      </text>
+                    ) : null}
+                  </g>
+                );
+              })}
             </g>
 
             <g className="tj-topology-edges">
@@ -638,6 +866,7 @@ export function TopologyGraph({
                       edgeDim && 'is-dim',
                     )}
                     data-edge-key={le.key}
+                    data-relation={le.relation}
                     data-risky={le.risky ? 'true' : 'false'}
                   >
                     {le.risky ? (
@@ -651,19 +880,40 @@ export function TopologyGraph({
                     <path
                       className={cn(
                         'tj-topology-edge-line',
+                        `tj-topology-edge-line--${le.relation}`,
                         le.risky && 'is-risky',
                         edgeSelected && 'is-selected',
                       )}
                       d={le.d}
                       strokeWidth={le.strokeWidth}
-                      markerEnd={`url(#${arrowId(arrowVariant)})`}
+                      markerEnd={`url(#${arrowId(arrowVariant, le.relation)})`}
                       aria-hidden="true"
                     />
+                    {le.risky || edgeActive || edgeSelected ? (
+                      <circle
+                        className={cn(
+                          'tj-topology-edge-origin',
+                          `tj-topology-edge-origin--${le.relation}`,
+                          le.risky && 'is-risky',
+                        )}
+                        cx={le.sourceX}
+                        cy={le.sourceY}
+                        r={le.risky ? 3 : 2.2}
+                        aria-hidden="true"
+                      />
+                    ) : null}
                     {activeMotion && (le.risky || edgeSelected) ? (
                       <path
                         className="tj-topology-edge-flow"
                         d={le.d}
                         strokeWidth={Math.max(1.2, Math.min(2.4, le.strokeWidth * 0.65))}
+                        aria-hidden="true"
+                      />
+                    ) : activeMotion ? (
+                      <path
+                        className={cn('tj-topology-edge-stream', `tj-topology-edge-stream--${le.relation}`)}
+                        d={le.d}
+                        strokeWidth={Math.max(1, Math.min(1.8, le.strokeWidth * 0.5))}
                         aria-hidden="true"
                       />
                     ) : null}
@@ -703,6 +953,7 @@ export function TopologyGraph({
             </g>
 
             {edgeChip}
+            {edgeHints}
           </svg>
 
           {layout.lanes

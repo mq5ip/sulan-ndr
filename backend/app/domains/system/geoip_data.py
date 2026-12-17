@@ -191,6 +191,14 @@ def _country_metadata() -> dict[str, dict[str, Any]]:
         return _countries_cache
 
 
+def country_centroid(code: str | None) -> tuple[float | None, float | None]:
+    """Representative coordinates for an ISO country code (None when unknown)."""
+    if not code:
+        return None, None
+    _name, lat, lon = _country_info(str(code).strip().upper())
+    return lat, lon
+
+
 def _country_info(code: str) -> tuple[str, float | None, float | None]:
     item = _country_metadata().get(code)
     if not isinstance(item, dict):
@@ -278,25 +286,28 @@ class GeoDataset:
 
 
 def _ip_int(value: str) -> tuple[int, int]:
-    """Parse an IPv4/IPv6 literal into (version, integer), fast path for IPv4."""
+    """Parse an IPv4/IPv6 literal into (version, integer).
+
+    Uses the C-level inet_pton parser for both address families: parsing the
+    711k-row bundled dataset through the pure-Python ipaddress module was the
+    dominant cost of the first Geo page load (about 7s on Windows). Leading
+    zeros and other non-canonical forms are rejected just like ipaddress."""
     text = str(value).strip()
     if not text:
         raise ValueError("empty IP")
-    if "." in text and ":" not in text:
-        parts = text.split(".")
-        if len(parts) != 4:
-            raise ValueError("invalid IPv4 address")
-        nums: list[int] = []
-        for part in parts:
-            if not part.isdigit() or (len(part) > 1 and part.startswith("0")):
-                raise ValueError("invalid IPv4 address")
-            number = int(part)
-            if number < 0 or number > 255:
-                raise ValueError("invalid IPv4 address")
-            nums.append(number)
-        return 4, (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
-    addr = ipaddress.ip_address(text)
-    return addr.version, int(addr)
+    if ":" in text:
+        try:
+            packed = socket.inet_pton(socket.AF_INET6, text)
+        except OSError:
+            raise ValueError("invalid IPv6 address") from None
+        return 6, int.from_bytes(packed, "big")
+    if "." in text:
+        try:
+            packed = socket.inet_pton(socket.AF_INET, text)
+        except OSError:
+            raise ValueError("invalid IPv4 address") from None
+        return 4, int.from_bytes(packed, "big")
+    raise ValueError("invalid IP address")
 
 
 def _int_to_ip(value: int, version: int) -> str:
@@ -720,6 +731,37 @@ def _load_builtin() -> GeoDataset:
         _builtin_cache = dataset
         _builtin_error = None
         return dataset
+
+
+_warmup_lock = threading.Lock()
+_warmup_started = False
+
+
+def start_warmup() -> None:
+    """Warm the built-in/upgraded datasets in a daemon thread.
+
+    The bundled 711k-row country dataset takes about 2.4s to parse on first
+    use. Loading it in the background after startup means the first Geo page
+    open does not pay that cost while keeping startup non-blocking."""
+    global _warmup_started
+    with _warmup_lock:
+        if _warmup_started or _builtin_cache is not None:
+            return
+        _warmup_started = True
+
+    def _run() -> None:
+        global _warmup_started
+        try:
+            _load_builtin()
+            _load_upgrade_dataset()
+        except Exception:  # pragma: no cover - warmup must never fail startup
+            logger.debug("GeoIP background warmup failed", exc_info=True)
+        finally:
+            with _warmup_lock:
+                _warmup_started = False
+
+    thread = threading.Thread(target=_run, name="geoip-warmup", daemon=True)
+    thread.start()
 
 
 _upgrade_lock = threading.RLock()

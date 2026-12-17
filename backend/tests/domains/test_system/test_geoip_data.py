@@ -93,8 +93,10 @@ def test_builtin_dataset_metadata_and_lookup():
     # lookup_network prefers an upgraded dataset (none yet) then falls back to builtin.
     assert geoip_data.lookup_network(_ip("8.8.8.8"))["source"] == "builtin"
     assert geoip_data.lookup_network(_ip("198.51.100.5")) is None
-    # Country metadata: SG has no centroid in the bundled Natural Earth derivation.
-    assert geoip_data._country_info("SG") == ("Singapore", None, None)
+    # Country metadata: small states such as SG now carry a representative centroid.
+    assert geoip_data._country_info("SG") == ("Singapore", 1.3667, 103.8)
+    # Unknown country codes still return null coordinates rather than fabricated ones.
+    assert geoip_data._country_info("EU") == ("EU", None, None)
 
 
 # ---------------------------------------------------------------------------
@@ -244,12 +246,17 @@ def test_parse_size_limits_and_country_centroid_fallback(monkeypatch):
         geoip_data.parse_dataset_bytes(bomb, fmt="auto")
     assert "解压后数据超过上限" in str(exc.value)
 
-    # SG has a country name but no centroid in the bundled metadata: nulls, never fabricated.
+    # SG resolves to its country centroid; an unknown code still gets nulls, never fabricated.
     ds = geoip_data.parse_dataset_bytes(
         b"203.0.113.0,203.0.113.255,SG\n", fmt="csv", version="sg"
     )
     hit = _lookup(ds, "203.0.113.10")
     assert hit["country_code"] == "SG" and hit["country_name"] == "Singapore"
-    assert hit["latitude"] is None and hit["longitude"] is None
+    assert hit["latitude"] == 1.3667 and hit["longitude"] == 103.8
+    ds2 = geoip_data.parse_dataset_bytes(
+        b"203.0.113.0,203.0.113.255,EU\n", fmt="csv", version="eu"
+    )
+    hit2 = _lookup(ds2, "203.0.113.10")
+    assert hit2["latitude"] is None and hit2["longitude"] is None
     assert hit["cidr"] == "203.0.113.0/24"
     assert hit["source"] == "upgrade" and hit["is_demo"] is False

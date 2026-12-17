@@ -197,6 +197,14 @@ html[data-reduce-motion='true'] .tj-live-dot {
   stroke-dasharray: 8 8;
   animation-duration: 1.05s;
 }
+.tj-geo-arc--background {
+  opacity: 0.3;
+  stroke-dasharray: 2 9;
+  animation-duration: 3.2s;
+}
+.tj-geo-arc-base--background {
+  opacity: 0.08;
+}
 @keyframes tj-geo-arc-flow {
   from { stroke-dashoffset: 0; }
   to { stroke-dashoffset: -32; }

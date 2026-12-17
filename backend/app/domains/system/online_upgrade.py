@@ -68,6 +68,13 @@ AUDIT_CHECK_ACTION = "system.online_upgrade.check"
 AUDIT_SUBMIT_ACTION = "system.online_upgrade.submit"
 AUDIT_RESOURCE_TYPE_CHECK = "online_upgrade"
 AUDIT_RESOURCE_TYPE_JOB = "offline_upgrade_job"
+AUTO_CHECK_JOB_NAME = "online_upgrade_auto_check"
+ENV_AUTO_CHECK = "NDR_ONLINE_UPGRADE_AUTO_CHECK"
+ENV_AUTO_CHECK_INTERVAL = "NDR_ONLINE_UPGRADE_CHECK_INTERVAL_SECONDS"
+AUTO_CHECK_DEFAULT_INTERVAL_SECONDS = 21600
+AUTO_CHECK_MIN_INTERVAL_SECONDS = 300
+AUTO_CHECK_MAX_INTERVAL_SECONDS = 7 * 86400
+AUTO_CHECK_DEFAULT_INITIAL_DELAY_SECONDS = 20
 
 _CACHE_LIMIT = 16
 _CACHE: dict[str, dict[str, Any]] = {}
@@ -926,6 +933,64 @@ def _audit(
             pass
 
 
+def auto_check_enabled() -> bool:
+    raw = os.environ.get(ENV_AUTO_CHECK)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no", "disabled")
+
+
+def auto_check_interval_seconds() -> int:
+    raw = os.environ.get(ENV_AUTO_CHECK_INTERVAL)
+    if raw is None or not str(raw).strip():
+        return AUTO_CHECK_DEFAULT_INTERVAL_SECONDS
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return AUTO_CHECK_DEFAULT_INTERVAL_SECONDS
+    return max(AUTO_CHECK_MIN_INTERVAL_SECONDS, min(AUTO_CHECK_MAX_INTERVAL_SECONDS, value))
+
+
+def auto_check_initial_delay_seconds() -> int:
+    raw = os.environ.get("NDR_ONLINE_UPGRADE_CHECK_INITIAL_DELAY_SECONDS")
+    if raw is None or not str(raw).strip():
+        return AUTO_CHECK_DEFAULT_INITIAL_DELAY_SECONDS
+    try:
+        value = int(float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return AUTO_CHECK_DEFAULT_INITIAL_DELAY_SECONDS
+    return max(1, min(AUTO_CHECK_MAX_INTERVAL_SECONDS, value))
+
+
+def auto_check_tick() -> dict[str, Any]:
+    """Periodic background check so the UI can prompt when a new version exists.
+
+    Never raises (the scheduler records exceptions but a transient network
+    failure must not crash the job), never downloads or installs anything, and
+    keeps the last successful snapshot when this check fails so a temporary
+    network outage does not hide a known update.
+    """
+    if not auto_check_enabled():
+        return {"skipped": True, "reason": "disabled"}
+    try:
+        home = offline_upgrade.install_home()
+        current = offline_upgrade._current_info(offline_upgrade._manifest(home))
+        source = _source_info()
+        result = _perform_check(home, current, source=source)
+        result["_source_url"] = source.get("url")
+        if not result.get("ok"):
+            logger.info("online upgrade auto check failed: %s", result.get("reason"))
+            return _public_check(result)
+        cached = {k: v for k, v in result.items() if k not in ("_error", "_asset_url")}
+        _store_cache(home, cached)
+        if result.get("update_available") and isinstance(result.get("latest"), dict):
+            logger.info("online upgrade auto check: new version %s available", result["latest"].get("version"))
+        return _public_check(result)
+    except Exception:  # noqa: BLE001 - background job must never raise
+        logger.warning("online upgrade auto check failed unexpectedly", exc_info=True)
+        return {"ok": False, "reason": "auto_check_failed"}
+
+
 def get_status() -> dict[str, Any]:
     home = offline_upgrade.install_home()
     offline_status = offline_upgrade.get_status()
@@ -1311,6 +1376,11 @@ __all__ = [
     "MANIFEST_ASSET_NAME",
     "SIGNATURE_ASSET_NAME",
     "TRUSTED_KEY_PATH",
+    "AUTO_CHECK_JOB_NAME",
+    "auto_check_enabled",
+    "auto_check_initial_delay_seconds",
+    "auto_check_interval_seconds",
+    "auto_check_tick",
     "check_update",
     "get_status",
     "reset_cache",

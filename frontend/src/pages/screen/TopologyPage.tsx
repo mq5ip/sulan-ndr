@@ -36,11 +36,17 @@ import { screenQueryRefetchInterval } from './realtime';
 import { truncateText } from './utils';
 import { TopologyGraph } from './topology/TopologyGraph';
 import {
+  RELATION_META,
+  RELATION_ORDER,
   assetIdFromNode,
   edgeKeyOf,
   isAssetNode,
+  laneOfNode,
   nodeAccent,
   nodeKindLabel,
+  relationKeyOfLanes,
+  type TopologyRelationFilter,
+  type TopologyRelationKey,
   type TopologySelection,
 } from './topology/topologyLayout';
 import './topology/topology.css';
@@ -76,6 +82,7 @@ export default function TopologyPage() {
   const [subnetInput, setSubnetInput] = useState('');
   const subnet = useDebouncedValue(subnetInput, 200).trim().toLowerCase();
   const [selected, setSelected] = useState<TopologySelection>(null);
+  const [relationFilter, setRelationFilter] = useState<TopologyRelationFilter>('all');
   const [frozen, setFrozen] = useState<TopologyResponse | null>(null);
   const [frozenAt, setFrozenAt] = useState<Date | null>(null);
   const paused = frozen !== null;
@@ -140,19 +147,57 @@ export default function TopologyPage() {
     return { nodes, edges };
   }, [allNodes, allEdges, subnet]);
 
+  // 访问关系筛选：按源/目的所在分区计算关系类别（外→内 / 内→外 / 内→内 / 外→外 / 探针观测）
+  const relationCounts = useMemo(() => {
+    const counts: Record<TopologyRelationKey, number> = {
+      inbound: 0,
+      outbound: 0,
+      lateral: 0,
+      external: 0,
+      probe: 0,
+    };
+    for (const e of filtered.edges) {
+      const s = nodeById.get(e.source);
+      const t = nodeById.get(e.target);
+      if (!s || !t) continue;
+      counts[relationKeyOfLanes(laneOfNode(s), laneOfNode(t))] += 1;
+    }
+    return counts;
+  }, [filtered.edges, nodeById]);
+
+  const relationFiltered = useMemo(() => {
+    if (relationFilter === 'all') return filtered;
+    const keepIds = new Set<string>();
+    const edges = filtered.edges.filter((e) => {
+      const s = nodeById.get(e.source);
+      const t = nodeById.get(e.target);
+      if (!s || !t) return false;
+      const keep = relationKeyOfLanes(laneOfNode(s), laneOfNode(t)) === relationFilter;
+      if (keep) {
+        keepIds.add(e.source);
+        keepIds.add(e.target);
+      }
+      return keep;
+    });
+    return { nodes: filtered.nodes.filter((n) => keepIds.has(n.id)), edges };
+  }, [filtered, relationFilter, nodeById]);
+
+  useEffect(() => {
+    setSelected(null);
+  }, [relationFilter]);
 
   // ---- 右侧详情与排行：只依赖过滤后的数据 ----
   const topEdges = useMemo(
-    () => [...filtered.edges].sort((a, b) => b.bytes - a.bytes).slice(0, 6),
-    [filtered.edges],
+    () => [...relationFiltered.edges].sort((a, b) => b.bytes - a.bytes).slice(0, 6),
+    [relationFiltered.edges],
   );
   const riskNodes = useMemo(
     () =>
-      filtered.nodes
+      relationFiltered.nodes
         .filter((n) => n.alert_count > 0 || (n.risk_score ?? 0) > 0)
         .sort((a, b) => b.alert_count - a.alert_count || (b.risk_score ?? 0) - (a.risk_score ?? 0))
         .slice(0, 6),
-    [filtered.nodes],
+    [relationFiltered.nodes],
   );
 
   const selectedNode = selected?.type === 'node' ? nodeById.get(selected.id) ?? null : null;
@@ -170,6 +215,7 @@ export default function TopologyPage() {
   );
 
   const activeMotion = !reduced && !paused;
+  const relationLabel = relationFilter === 'all' ? '' : RELATION_META[relationFilter].label;
   const loading = topoQ.isLoading && !data;
   const error = topoQ.isError && !data ? (topoQ.error instanceof Error ? topoQ.error.message : '拓扑数据加载失败') : null;
   const degraded = Boolean(data?.degraded);
@@ -245,7 +291,7 @@ export default function TopologyPage() {
           subtitle={
             loading
               ? undefined
-              : `${formatNumber(filtered.nodes.length)} 节点 · ${formatNumber(filtered.edges.length)} 条关系`
+              : `${formatNumber(relationFiltered.nodes.length)} 节点 · ${formatNumber(relationFiltered.edges.length)} 条关系`
           }
           className="col-span-1 min-h-[520px] xl:col-span-9 xl:min-h-0"
           bodyClassName="flex min-h-0 flex-1 flex-col"
@@ -294,7 +340,12 @@ export default function TopologyPage() {
               }
               action={
                 subnet ? (
-                  <Button variant="secondary" size="sm" icon={<RotateCcw size={12} aria-hidden />} onClick={() => setSubnetInput('')}>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon={<RotateCcw size={12} aria-hidden />}
+                    onClick={() => setSubnetInput('')}
+                  >
                     清空过滤
                   </Button>
                 ) : undefined
@@ -302,6 +353,56 @@ export default function TopologyPage() {
             />
           ) : (
             <>
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-line-1 px-3 py-2"
+                data-testid="topology-relation-filter"
+                role="group"
+                aria-label="按访问关系类型筛选"
+              >
+                <span className="mr-1 font-mono text-[10px] tracking-[0.08em] text-ink-4">访问关系</span>
+                <button
+                  type="button"
+                  aria-pressed={relationFilter === 'all'}
+                  onClick={() => setRelationFilter('all')}
+                  className={cn(
+                    'inline-flex h-6 items-center gap-1 rounded-full border px-2.5 font-mono text-[10px] transition-colors focus-visible:outline-none',
+                    relationFilter === 'all'
+                      ? 'border-cyan-500 bg-[color-mix(in_srgb,var(--tj-cyan-500)_16%,transparent)] text-cyan-400'
+                      : 'border-line-1 text-ink-3 hover:border-line-2 hover:text-ink-1',
+                  )}
+                >
+                  全部 <span className="text-ink-4">{filtered.edges.length}</span>
+                </button>
+                {RELATION_ORDER.map((relation) => {
+                  const meta = RELATION_META[relation];
+                  const active = relationFilter === relation;
+                  return (
+                    <button
+                      key={relation}
+                      type="button"
+                      aria-pressed={active}
+                      title={meta.description}
+                      onClick={() => setRelationFilter(relation)}
+                      style={
+                        active
+                          ? {
+                              borderColor: meta.accent,
+                              color: meta.accent,
+                              backgroundColor: `color-mix(in srgb, ${meta.accent} 14%, transparent)`,
+                            }
+                          : undefined
+                      }
+                      className={cn(
+                        'inline-flex h-6 items-center gap-1 rounded-full border px-2.5 font-mono text-[10px] transition-colors focus-visible:outline-none',
+                        !active && 'border-line-1 text-ink-3 hover:border-line-2 hover:text-ink-1',
+                      )}
+                    >
+                      {meta.label}
+                      <span className={active ? 'opacity-80' : 'text-ink-4'}>{relationCounts[relation]}</span>
+                    </button>
+                  );
+                })}
+              </div>
               <div
                 className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line-1 px-3 py-2 font-mono text-[10px] text-ink-3"
                 data-testid="topology-legend"
@@ -332,18 +433,45 @@ export default function TopologyPage() {
                   点击节点 / 连线看右侧详情 · 双击节点下钻 · 滚轮缩放 · 拖拽平移 · 0 复位
                 </span>
               </div>
-              <div className="relative min-h-0 flex-1">
-                <TopologyGraph
-                  nodes={filtered.nodes}
-                  edges={filtered.edges}
-                  selected={selected}
-                  onSelectNode={selectNode}
-                  onSelectEdge={selectEdge}
-                  onDrillNode={drillNode}
-                  activeMotion={activeMotion}
-                  scopeKey={scopeKey}
-                />
-              </div>
+              {relationFiltered.nodes.length === 0 ? (
+                <div className="flex min-h-0 flex-1 items-center justify-center">
+                  <ScreenEmpty
+                    icon={<Network size={18} />}
+                    title={`暂无${relationLabel}访问关系`}
+                    description={
+                      relationLabel
+                        ? `当前过滤范围内没有「${relationLabel}」访问关系；切换到“全部”或调整网段过滤。`
+                        : '当前过滤范围内暂无可展示的访问关系。'
+                    }
+                    action={
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<RotateCcw size={12} aria-hidden />}
+                        onClick={() => {
+                          setSubnetInput('');
+                          setRelationFilter('all');
+                        }}
+                      >
+                        清空过滤
+                      </Button>
+                    }
+                  />
+                </div>
+              ) : (
+                <div className="relative min-h-0 flex-1">
+                  <TopologyGraph
+                    nodes={relationFiltered.nodes}
+                    edges={relationFiltered.edges}
+                    selected={selected}
+                    onSelectNode={selectNode}
+                    onSelectEdge={selectEdge}
+                    onDrillNode={drillNode}
+                    activeMotion={activeMotion}
+                    scopeKey={scopeKey}
+                  />
+                </div>
+              )}
             </>
           )}
         </ScreenPanel>

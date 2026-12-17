@@ -777,3 +777,50 @@
 ### 23.3 渲染错误防御加固
 - API 层新增 `api/normalize.ts` 对分页/告警/事件/资产/大屏响应做确定性数组/对象归一，图表与 DataTable 增加防御性读取；新增 `normalize.test.ts`、`arrayProps.test.tsx`、`theme.test.ts`、`DataTable.test.tsx`、`ops/assets.test.ts` 等。
 - 未验证边界：线上偶发 `Cannot read properties of undefined (reading 'length')` 无法唯一复现；本轮为响应归一 + 组件兜底 + 单测加固，不声称锁定单一根因，未做真实浏览器复现。
+
+## 24. 2026-12-17 大屏滚轮缩放、新版本提示与地理威胁弧线（m10919）
+
+### 24.1 新版本及时提示
+- 新增 `hooks/useUpdateNotice.ts`：查询 `GET /system/upgrade/online/status`（`staleTime=60s`、`refetchInterval=5min`、窗口聚焦刷新），仅当 `update_available===true` 且存在 `latest.version` 时视为可用；发布说明优先 `release_notes` 否则 `body`；关闭状态存 `localStorage` 键 `sulan-ndr.update-notice.dismissed`（读写均 try/catch），版本再次更新时重新提示。
+- 控制台 `AppLayout` 顶部新增 `UpdateNoticeBanner`（`data-testid=update-notice-banner`，role=status）：「发现新版本 vX (build)」+「查看新版本」Link 到 `/system/upgrade` + 立即重新检查 + 关闭；态势大屏顶栏新增 `UpdateNoticeChip`（`data-testid=update-notice-chip`）角标；仅提示，不自动下载或安装。
+
+### 24.2 大屏滚轮缩放
+- `ScreenLayout` 导出 `SCREEN_ZOOM_MIN=1 / SCREEN_ZOOM_MAX=2.2 / SCREEN_ZOOM_STEP=0.1` 与 `clampScreenZoom`；在内容区原生 `wheel` 监听（`passive:false`）：跳过已 `defaultPrevented`、`ctrlKey`（保留浏览器缩放）及 `[data-zoom-pan-ignore]` / `[data-zoom-pan-wheel-ignore]` 子树；以指针位置为 `transformOrigin` 缩放；路由切换复位为 100%；页脚新增缩放指示/复位按钮（`data-testid=screen-zoom-indicator`，「缩放 N%」，点击复位）。
+- 内容区新增 `data-zoom-level`，内容容器 `data-testid=screen-zoom-content`；保留自适应重排与既有缩放/平移组件。
+
+### 24.3 地理态势威胁弧线优先与图例
+- 后端 `/dashboards/geo` 弧线新增 `threat_level/alert_count/attack_types/alert_only`；威胁等级由正反向告警对与端点告警严重级推导，仅告警无 Flow 的公网对生成 `bytes=0/flows=0` 的 `alert_only` 弧线；排序按 威胁等级 → 严重级 → bytes → flows，截取 `MAX_GEO_ARCS`。
+- 前端 `pages/screen/geoArcs.ts` 提供 `sortArcsByThreat/arcTone/arcThreatRank/arcSeverityRank/arcThreatColor`（恶意红/可疑金/正常青）；`GeoPage` 仅取前 28 条、轮播焦点优先威胁弧线、正常弧线加低透明度虚线背景样式 `tj-geo-arc--background`，图例拆为 `geo-legend-threat-arc` / `geo-legend-normal-arc`，焦点卡片显示「实时威胁流/实时流量」、威胁标签、告警数与攻击类型。
+
+### 24.4 自动化证据与未验证边界
+- 测试：`geoArcs.test.ts`(3)、`useUpdateNotice.test.ts`(3)、`GeoPage.test.ts`(5)、后端 `tests/soc/test_dashboards.py` 新增威胁优先/仅告警弧线用例、`tests/core/test_perf_improvements.py`。typecheck 与定向单测通过（见最终汇总）。
+- 未验证边界：未启动运行中的 NDR 服务做真实浏览器 E2E；滚轮在触控板/不同浏览器 `deltaMode`、缩放后与内部平移手势叠加、四主题多分辨率视觉、后端调度器真实周期触发与更新提示端到端需在集成环境人工/Playwright 补验。
+
+## 25. 2026-12-17 访问关系图分区重设计（m11325）
+
+### 25.1 三区强分区与跨区通道
+- `topology/topologyLayout.ts`：泳道增加 `zoneCode`（EXTERNAL/INTERNAL/PROBE）与每栏统计 `relationCount/alertEdgeCount/totalBytes/totalFlows`；新增 `LayoutChannel`/`LayoutChannelFlow` 汇总外↔内、内↔探针之间的双向访问（count/bytes/alerts）；连线携带 `relation`（外→内/内→外/内→内/外→外/探针观测）与源/目锚点坐标；布局宽度 1104、三栏宽 292、栏间距 96（跨区通道带）。
+- `topology/TopologyGraph.tsx`：分区背景（外部端点地球环纹、内部资产网格、采集探针同心圆+雷达扫掠）、四角装饰与栏头统计/涉警徽标；每区独立裁剪路径；跨区通道竖向虚线轨道与流量标签（外→内 N / 内→外 N / 探针→内 N 等，涉警高亮）；关系类配色、选中/悬停光圈、涉警流光、非涉警关系流线、节点聚焦时前 6 条关联边提示标签；原有选中/下钻/缩放/平移/暂停/时间窗/data-testid 契约保持不变。
+- `topology/topology.css`：使用主题 token 新增分区/通道/关系边样式，保留 reduced-motion 双开关关闭全部新动画。
+
+### 25.2 访问关系类型筛选
+- `TopologyPage` 新增 `topology-relation-filter` chips：全部 + 外→内 / 内→外 / 内→内 / 外→外 / 探针观测，显示各类连线数量，按源/目的分区归类的确定性纯函数 `relationKeyOfLanes`；筛选同时裁剪节点集合并清空选中；无匹配时在 chips 下给出空态并可一键清空（chips 保持可见可切回「全部」）；右侧风险节点/Top 流量与图例统计同步过滤结果。
+
+### 25.3 验证与未验证边界
+- 自动化：`npm --prefix src/frontend run typecheck` exit 0；拓扑定向 `src/pages/screen/TopologyPage.test.tsx`、`topology/*` 3 文件 43 用例通过；全量前端与 build 见最终汇总。
+- 视觉自查：临时预览入口（已删除）用固定夹具渲染 `TopologyPage`，Headless Edge 1440×900 截图存 `output/capture/topology-redesign-1440.png`，确认三栏分区、通道标签、涉警流光与右侧面板布局无重叠/截断。
+- 未验证边界：未启动真实 NDR 服务与真实采集数据联调；四主题完整矩阵、窄屏/大屏实机、真实浏览器动画帧率、双指捏合/80 节点性能未实测；上述范围仍需集成环境补验。
+
+## 26. 2026-12-17 控制台滚动、审计分页、Geo 性能与采集稳定性（m11660/m11665/m11670）
+### 26.1 控制台滚动与审计日志分页
+- `.tj-scroll` 的 `overscroll-behavior` 由 `contain` 改为 `auto`，解除 DataTable 无固定高度滚动容器对鼠标滚轮的阻断；事件工作台/告警中心/资产中心/威胁情报等表单页恢复页面级滚动。模态与抽屉的独立滚动边界需在集成环境人工复核。
+- 审计日志保留服务端分页（page/page_size/sort 经 URL 同步），搜索防抖 350ms；修复 `DataTable` 切换每页条数时与父级重置页码同时更新导致分页参数丢失的竞态。新增 `AuditPage.test.tsx` 3 例（首请求参数/下一页/切换每页条数）。
+### 26.2 地理态势与 GeoIP
+- `/dashboards/geo` 流量与告警改为 SQL 聚合；GeoIP 二进制/文本解析改 `inet_pton`，启动预热并建立前缀哈希最长匹配索引、用廉价指纹替代全表哈希。
+- `geoip_countries.json` 补全 75 条缺失经纬度；数据库记录缺坐标时以国家中心点兜底，避免点被地图丢弃。
+### 26.3 采集与检测稳定性（真实环境 1.0.9 联调）
+- 真实主机采集口链路正常（enp2s0f1 UP/1000M），但 SQLite `database is locked` 导致 analytics 检测器与审计写入失败，并因 `PendingRollbackError` 使 live capture runner 崩溃退出、健康变为 `no_live_task`。
+- 已修复：analytics 每检测器短事务 + lock 重试、audit 失败不使运行失败；capture live flush 每 chunk 重试 4 次，`_process_task` 保存点隔离锁错误与非锁错误；新增 `tests/domains/test_analytics_lock_retry.py`。
+### 26.4 验证与未验证边界
+- 自动化：后端 analytics/capture 318 passed，GeoIP/dashboards 51 passed，审计分页 11 passed，新增锁重试 3 passed；前端 typecheck exit 0，全量 93 files / 719 tests passed，build exit 0（2693 modules）。
+- 未验证边界：尚未在真实浏览器中实测各表单页滚轮与四主题矩阵；Geo 慢查询优化与采集恢复需部署新版本到运行中的测试主机后再做端到端复核。

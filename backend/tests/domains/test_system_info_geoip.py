@@ -152,6 +152,8 @@ def test_geoip_longest_prefix_match(client, admin_headers, viewer_headers):
         f"{API}/system/geoip/lookup", headers=viewer_headers, params={"ip": "8.8.8.8"}
     ).json()
     assert body["matched"] is True and body["country_code"] == "US" and body["cidr"] == "8.8.8.0/24"
+    # A record without coordinates falls back to the country's representative centroid.
+    assert body["latitude"] == 39.5 and body["longitude"] == -99.06
 
     resp = client.post(
         f"{API}/system/geoip/records",

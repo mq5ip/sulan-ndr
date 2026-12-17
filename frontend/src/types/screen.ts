@@ -280,6 +280,10 @@ export interface GeoArc {
   bytes: number;
   flows: number;
   severity?: string | null;
+  threat_level?: ThreatLevel;
+  alert_count?: number;
+  attack_types?: string[];
+  alert_only?: boolean;
 }
 
 export interface GeoCountry {

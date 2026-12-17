@@ -22,6 +22,7 @@ from app.core import (
     utcnow,
     write_audit,
 )
+from app.core.db import is_locked_error
 from app.models import Alert
 
 from . import detectors as detector_impl
@@ -29,6 +30,9 @@ from .detectors import RUN_TIMEOUT_SECONDS
 from .registry import SPECS, DetectorSpec, all_specs, get_spec
 
 logger = logging.getLogger("ndr.analytics")
+
+_LOCK_RETRY_ATTEMPTS = 3
+_LOCK_RETRY_BASE_DELAY = 0.15
 
 DETECTORS_SETTING_KEY = "analytics.detectors"
 ENGINES_SETTING_KEY = "detection.engines"
@@ -412,33 +416,43 @@ def run_one(
     states = get_detector_states(db)
     cfg = states[name]["config"]
     limit_n = _normalise_limit(limit)
-    now = utcnow()
-    win_start, win_end = _resolve_window(start, end, now)
-    started_at = utcnow()
-    t0 = time.monotonic()
-    deadline = t0 + RUN_TIMEOUT_SECONDS
-    result = detector_impl.run_detector(db, name, cfg, win_start, win_end, limit_n, deadline)
-    created, updated = _emit_alerts(db, spec, result.alerts)
-    duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
-    finished_at = utcnow()
-    if audit:
-        write_audit(
-            db,
-            request=request,
-            user=user,
-            action="analytics.detector.run",
-            resource_type="analytics_detector",
-            resource_id=name,
-            detail={
-                "scanned": result.scanned,
-                "alerts_created": created,
-                "alerts_updated": updated,
-                "duration_ms": duration_ms,
-                "truncated": result.truncated,
-            },
-            actor_type="user" if user is not None else "system",
-        )
-    db.commit()
+    for attempt in range(_LOCK_RETRY_ATTEMPTS):
+        now = utcnow()
+        win_start, win_end = _resolve_window(start, end, now)
+        started_at = utcnow()
+        t0 = time.monotonic()
+        deadline = t0 + RUN_TIMEOUT_SECONDS
+        try:
+            result = detector_impl.run_detector(db, name, cfg, win_start, win_end, limit_n, deadline)
+            created, updated = _emit_alerts(db, spec, result.alerts)
+            duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+            finished_at = utcnow()
+            if audit:
+                write_audit(
+                    db,
+                    request=request,
+                    user=user,
+                    action="analytics.detector.run",
+                    resource_type="analytics_detector",
+                    resource_id=name,
+                    detail={
+                        "scanned": result.scanned,
+                        "alerts_created": created,
+                        "alerts_updated": updated,
+                        "duration_ms": duration_ms,
+                        "truncated": result.truncated,
+                    },
+                    actor_type="user" if user is not None else "system",
+                )
+            db.commit()
+            break
+        except Exception as exc:
+            db.rollback()
+            if is_locked_error(exc) and attempt < _LOCK_RETRY_ATTEMPTS - 1:
+                logger.warning("detector %s hit database lock, retrying (%s/%s)", name, attempt + 1, _LOCK_RETRY_ATTEMPTS)
+                time.sleep(_LOCK_RETRY_BASE_DELAY * (attempt + 1))
+                continue
+            raise
     _record_run(name, produced_alert=(created + updated) > 0)
     with _RUNTIME_LOCK:
         _LAST_SCAN[name] = {
@@ -509,65 +523,91 @@ def run_all(
         spec = get_spec(name)
         assert spec is not None
         t0 = time.monotonic()
-        try:
-            with db.begin_nested():
+        succeeded = False
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
+            try:
                 cfg = states[name]["config"]
-                deadline = t0 + RUN_TIMEOUT_SECONDS
+                deadline = time.monotonic() + RUN_TIMEOUT_SECONDS
                 res = detector_impl.run_detector(db, name, cfg, win_start, win_end, limit_n, deadline)
                 created, updated = _emit_alerts(db, spec, res.alerts)
-            duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            total_alerts += created
-            _record_run(name, produced_alert=(created + updated) > 0)
-            with _RUNTIME_LOCK:
-                _LAST_SCAN[name] = {
-                    "scanned": res.scanned,
-                    "alerts_created": created,
-                    "alerts_updated": updated,
-                    "duration_ms": duration_ms,
-                    "truncated": res.truncated,
-                    "window": {"start": to_iso(win_start), "end": to_iso(win_end)},
-                }
-            results.append(
-                {
-                    "detector": name,
-                    "scanned": res.scanned,
-                    "alerts_created": created,
-                    "alerts_updated": updated,
-                    "duration_ms": duration_ms,
-                    "truncated": bool(res.truncated),
-                }
-            )
-        except Exception as exc:  # noqa: BLE001 - isolate per-detector failures
-            logger.exception("detector %s failed", name)
-            duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
-            results.append(
-                {
-                    "detector": name,
-                    "scanned": 0,
-                    "alerts_created": 0,
-                    "alerts_updated": 0,
-                    "duration_ms": duration_ms,
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-            )
+                # Commit per detector: short write transactions keep the live
+                # capture/audit writers from racing a long read->write upgrade.
+                db.commit()
+                succeeded = True
+                break
+            except Exception as exc:  # noqa: BLE001 - isolate per-detector failures
+                db.rollback()
+                if is_locked_error(exc) and attempt < _LOCK_RETRY_ATTEMPTS - 1:
+                    logger.warning("detector %s hit database lock, retrying (%s/%s)", name, attempt + 1, _LOCK_RETRY_ATTEMPTS)
+                    time.sleep(_LOCK_RETRY_BASE_DELAY * (attempt + 1))
+                    continue
+                logger.exception("detector %s failed", name)
+                duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+                results.append(
+                    {
+                        "detector": name,
+                        "scanned": 0,
+                        "alerts_created": 0,
+                        "alerts_updated": 0,
+                        "duration_ms": duration_ms,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                break
+        if not succeeded:
+            continue
+        duration_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        total_alerts += created
+        _record_run(name, produced_alert=(created + updated) > 0)
+        with _RUNTIME_LOCK:
+            _LAST_SCAN[name] = {
+                "scanned": res.scanned,
+                "alerts_created": created,
+                "alerts_updated": updated,
+                "duration_ms": duration_ms,
+                "truncated": res.truncated,
+                "window": {"start": to_iso(win_start), "end": to_iso(win_end)},
+            }
+        results.append(
+            {
+                "detector": name,
+                "scanned": res.scanned,
+                "alerts_created": created,
+                "alerts_updated": updated,
+                "duration_ms": duration_ms,
+                "truncated": bool(res.truncated),
+            }
+        )
     total_duration = round((time.monotonic() - t_all) * 1000.0, 1)
     if audit:
-        write_audit(
-            db,
-            request=request,
-            user=user,
-            action="analytics.run",
-            resource_type="analytics",
-            resource_id="detectors",
-            detail={
-                "detectors": [r["detector"] for r in results],
-                "alerts_created": total_alerts,
-                "duration_ms": total_duration,
-                "window": {"start": to_iso(win_start), "end": to_iso(win_end)},
-            },
-            actor_type="user" if user is not None else "system",
-        )
-    db.commit()
+        for attempt in range(_LOCK_RETRY_ATTEMPTS):
+            try:
+                write_audit(
+                    db,
+                    request=request,
+                    user=user,
+                    action="analytics.run",
+                    resource_type="analytics",
+                    resource_id="detectors",
+                    detail={
+                        "detectors": [r["detector"] for r in results],
+                        "alerts_created": total_alerts,
+                        "duration_ms": total_duration,
+                        "window": {"start": to_iso(win_start), "end": to_iso(win_end)},
+                    },
+                    actor_type="user" if user is not None else "system",
+                )
+                db.commit()
+                break
+            except Exception as exc:  # noqa: BLE001 - audit must not fail the run
+                db.rollback()
+                if is_locked_error(exc) and attempt < _LOCK_RETRY_ATTEMPTS - 1:
+                    time.sleep(_LOCK_RETRY_BASE_DELAY * (attempt + 1))
+                    continue
+                logger.warning("analytics.run audit failed: %s", exc)
+                break
+    else:
+        db.commit()
     return {
         "results": results,
         "alerts_created": total_alerts,
