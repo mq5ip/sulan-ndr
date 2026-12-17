@@ -201,8 +201,9 @@ def list_assets(db: Session, params: Any, *, filters: dict[str, Any]) -> dict[st
         rows = [a for a in rows if tag in (a.tags or [])]
     # risk score/level are derived from live signals: refresh first so that
     # risk_level filtering and -risk_score sorting reflect current values.
+    ctx = _build_risk_context(db, rows) if len(rows) >= 2 else None
     for asset in rows:
-        _refresh_risk(db, asset)
+        _refresh_risk(db, asset, ctx=ctx)
     if risk_level:
         rows = [a for a in rows if a.risk_level == risk_level]
     rows.sort(key=_sort_key(sort))
@@ -268,14 +269,162 @@ def _incident_matches(incident: Incident, asset: Asset) -> bool:
     return bool(asset.ip and asset.ip in (incident.src_ip, incident.dst_ip))
 
 
-def _refresh_risk(db: Session, asset: Asset, *, sync_counts: bool = True) -> dict[str, Any]:
-    """Recompute risk score/level from alerts, incidents, IOCs and exposure."""
-    ip = asset.ip
+class _RiskContext:
+    """Bulk-loaded risk inputs shared by every asset in one list request."""
+
+    __slots__ = ("alerts_by_asset", "incident_counts", "ioc_types")
+
+    def __init__(self) -> None:
+        self.alerts_by_asset: dict[int, list[Any]] = {}
+        self.incident_counts: dict[int, int] = {}
+        self.ioc_types: dict[int, list[str]] = {}
+
+
+def _build_risk_context(db: Session, assets: list[Asset]) -> _RiskContext:
+    """Load alert / incident / IOC signals once for a whole batch of assets.
+
+    Replaces the per-asset N+1 pattern in ``_refresh_risk`` (one alert query,
+    one full Incident load and one IOC query *per asset*) with three bulk
+    reads and in-memory indexes, keeping the matching rules identical.
+    """
+    ctx = _RiskContext()
+    asset_ids = {a.id for a in assets}
+    ip_to_assets: dict[str, list[int]] = {}
+    for a in assets:
+        if a.ip:
+            ip_to_assets.setdefault(a.ip, []).append(a.id)
+
+    ips = set(ip_to_assets)
     alert_rows = db.execute(
-        select(Alert.severity, Alert.status, Alert.alert_type, Alert.source, Alert.first_seen, Alert.last_seen).where(
-            or_(Alert.asset_id == asset.id, Alert.src_ip == ip, Alert.dst_ip == ip)
+        select(
+            Alert.asset_id,
+            Alert.src_ip,
+            Alert.dst_ip,
+            Alert.severity,
+            Alert.status,
+            Alert.alert_type,
+            Alert.source,
+            Alert.first_seen,
+            Alert.last_seen,
+        )
+        .where(or_(
+            Alert.asset_id.in_(asset_ids),
+            Alert.src_ip.in_(ips),
+            Alert.dst_ip.in_(ips),
+        ))
+    ).all()
+    for row in alert_rows:
+        targets: set[int] = set()
+        if row.asset_id is not None and row.asset_id in asset_ids:
+            targets.add(row.asset_id)
+        if row.src_ip in ip_to_assets:
+            targets.update(ip_to_assets[row.src_ip])
+        if row.dst_ip in ip_to_assets:
+            targets.update(ip_to_assets[row.dst_ip])
+        for target in targets:
+            ctx.alerts_by_asset.setdefault(target, []).append(row)
+
+    # JSON-array membership has no portable indexed predicate. For ordinary
+    # page-sized batches add a LIKE prefilter (false positives are removed by
+    # the exact membership check below); for very large batches skip it so a
+    # valid incident is never dropped by a SQL length limit.
+    incident_conds = [
+        Incident.src_ip.in_(ips),
+        Incident.dst_ip.in_(ips),
+    ]
+    incident_stmt = select(Incident.src_ip, Incident.dst_ip, Incident.affected_asset_ids)
+    if asset_ids and len(asset_ids) <= 200:
+        incident_conds.extend(
+            cast(Incident.affected_asset_ids, String).like(f"%{asset_id}%")
+            for asset_id in asset_ids
+        )
+        incident_stmt = incident_stmt.where(or_(*incident_conds))
+    incident_rows = db.execute(incident_stmt).all()
+    for inc in incident_rows:
+        matched: set[int] = set()
+        for x in inc.affected_asset_ids or []:
+            try:
+                if x in asset_ids:
+                    matched.add(x)
+            except TypeError:
+                continue
+        if inc.src_ip in ip_to_assets:
+            matched.update(ip_to_assets[inc.src_ip])
+        if inc.dst_ip in ip_to_assets:
+            matched.update(ip_to_assets[inc.dst_ip])
+        for target in matched:
+            ctx.incident_counts[target] = ctx.incident_counts.get(target, 0) + 1
+
+    watched_values = {
+        value
+        for a in assets
+        for value in ([a.ip] if a.ip else []) + ([a.hostname] if a.hostname else [])
+    }
+    watched_values |= {value.lower() for value in watched_values}
+    ioc_rows = db.execute(
+        select(Ioc.ioc_type, Ioc.value, Ioc.normalized_value).where(
+            Ioc.is_active.is_(True),
+            or_(
+                Ioc.value.in_(watched_values),
+                Ioc.normalized_value.in_(watched_values),
+            ),
         )
     ).all()
+    by_value: dict[str, list[tuple[int, str]]] = {}
+    by_norm: dict[str, list[tuple[int, str]]] = {}
+    for idx, row in enumerate(ioc_rows):
+        entry = (idx, str(row.ioc_type))
+        if row.value is not None:
+            by_value.setdefault(row.value, []).append(entry)
+        if row.normalized_value is not None:
+            by_norm.setdefault(row.normalized_value, []).append(entry)
+    for a in assets:
+        raw = [a.ip] + ([a.hostname] if a.hostname else [])
+        found: dict[int, str] = {}
+        for value in raw:
+            for idx, typ in by_value.get(value, ()):
+                found.setdefault(idx, typ)
+        for value in [v.lower() for v in raw] + raw:
+            for idx, typ in by_norm.get(value, ()):
+                found.setdefault(idx, typ)
+        if found:
+            ctx.ioc_types[a.id] = [found[i] for i in sorted(found)]
+    return ctx
+
+
+def _refresh_risk(
+    db: Session, asset: Asset, *, sync_counts: bool = True, ctx: _RiskContext | None = None
+) -> dict[str, Any]:
+    """Recompute risk score/level from alerts, incidents, IOCs and exposure.
+
+    Pass ``ctx`` (from ``_build_risk_context``) to reuse bulk-loaded signals;
+    without it the inputs are queried for this single asset only.
+    """
+    ip = asset.ip
+    if ctx is None:
+        alert_rows = db.execute(
+            select(Alert.severity, Alert.status, Alert.alert_type, Alert.source, Alert.first_seen, Alert.last_seen).where(
+                or_(Alert.asset_id == asset.id, Alert.src_ip == ip, Alert.dst_ip == ip)
+            )
+        ).all()
+        incident_rows = db.execute(
+            select(Incident.src_ip, Incident.dst_ip, Incident.affected_asset_ids)
+        ).all()
+        incident_count = sum(1 for inc in incident_rows if _incident_matches(inc, asset))
+        ioc_values = [ip]
+        if asset.hostname:
+            ioc_values.append(asset.hostname)
+        ioc_rows = db.execute(
+            select(Ioc.ioc_type).where(
+                Ioc.is_active.is_(True),
+                or_(Ioc.value.in_(ioc_values), Ioc.normalized_value.in_([v.lower() for v in ioc_values] + ioc_values)),
+            )
+        ).all()
+        ioc_types = [row.ioc_type for row in ioc_rows]
+    else:
+        alert_rows = ctx.alerts_by_asset.get(asset.id, [])
+        incident_count = ctx.incident_counts.get(asset.id, 0)
+        ioc_types = ctx.ioc_types.get(asset.id, [])
     factors: list[dict[str, Any]] = []
     severity_counts: dict[str, int] = {}
     alert_score = 0
@@ -299,31 +448,20 @@ def _refresh_risk(db: Session, asset: Asset, *, sync_counts: bool = True) -> dic
             detail += "（" + " / ".join(parts) + "）"
         factors.append({"factor": "alerts", "weight": alert_score, "detail": detail})
 
-    incidents = db.scalars(select(Incident)).all()
-    matched_incidents = [inc for inc in incidents if _incident_matches(inc, asset)]
-    incident_score = min(20, 5 * len(matched_incidents))
+    incident_score = min(20, 5 * incident_count)
     if incident_score:
         factors.append({
             "factor": "incidents",
             "weight": incident_score,
-            "detail": f"关联安全事件 {len(matched_incidents)} 个",
+            "detail": f"关联安全事件 {incident_count} 个",
         })
 
-    ioc_values = [ip]
-    if asset.hostname:
-        ioc_values.append(asset.hostname)
-    iocs = db.scalars(
-        select(Ioc).where(
-            Ioc.is_active.is_(True),
-            or_(Ioc.value.in_(ioc_values), Ioc.normalized_value.in_([v.lower() for v in ioc_values] + ioc_values)),
-        )
-    ).all()
-    ioc_score = min(20, 8 * len(iocs))
+    ioc_score = min(20, 8 * len(ioc_types))
     if ioc_score:
         factors.append({
             "factor": "threat_intel",
             "weight": ioc_score,
-            "detail": f"命中 {len(iocs)} 个威胁情报 IOC（{', '.join(str(i.ioc_type) for i in iocs[:3])}）",
+            "detail": f"命中 {len(ioc_types)} 个威胁情报 IOC（{', '.join(str(t) for t in ioc_types[:3])}）",
         })
 
     anomaly_score = min(12, 4 * anomaly_count)
@@ -369,7 +507,7 @@ def _refresh_risk(db: Session, asset: Asset, *, sync_counts: bool = True) -> dic
     asset.risk_level = level
     if sync_counts:
         asset.alert_count = len(alert_rows)
-        asset.incident_count = len(matched_incidents)
+        asset.incident_count = incident_count
         asset.last_alert_at = last_alert_at
     return {
         "risk_score": total,
@@ -875,8 +1013,9 @@ def get_profile(db: Session, asset_id: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 def get_stats(db: Session) -> dict[str, Any]:
     assets = list(db.scalars(select(Asset).where(Asset.status != "merged")).all())
+    ctx = _build_risk_context(db, assets) if len(assets) >= 2 else None
     for asset in assets:
-        _refresh_risk(db, asset)
+        _refresh_risk(db, asset, ctx=ctx)
     db.commit()
     now = utcnow()
     since = now - 24 * HOUR

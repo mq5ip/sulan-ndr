@@ -71,6 +71,8 @@ export interface DataTableProps<T> {
   /** 客户端分页的初始每页条数（默认 20） */
   defaultPageSize?: number;
   pageSizes?: number[] | null;
+  /** 增量渲染：服务端每页超过该行数时先渲染前 N 行，点击后再展开（不改变服务端分页） */
+  initialVisibleRows?: number;
   /** 服务端分页；提供后页码/页大小/总数由外部控制 */
   serverPagination?: ServerPagination;
   /** 受控排序（服务端排序）；提供 onSortingChange 即启用 manualSorting */
@@ -156,6 +158,7 @@ export function DataTable<T>({
   density = 'normal',
   defaultPageSize = 20,
   pageSizes = [20, 50, 100, 200],
+  initialVisibleRows,
   serverPagination,
   sorting: controlledSorting,
   onSortingChange,
@@ -184,6 +187,9 @@ export function DataTable<T>({
   const sortState = controlledSorting ?? localSorting;
   const manualSorting = Boolean(onSortingChange);
 
+  const incrementalLimit = initialVisibleRows && initialVisibleRows > 0 ? Math.floor(initialVisibleRows) : null;
+  const [visibleCount, setVisibleCount] = useState(incrementalLimit ?? Number.POSITIVE_INFINITY);
+
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: defaultPageSize });
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [visibility, setVisibility] = useState<VisibilityState>(() => {
@@ -198,6 +204,11 @@ export function DataTable<T>({
     if (resetPageKey === undefined) return;
     setPagination((p) => (p.pageIndex === 0 ? p : { ...p, pageIndex: 0 }));
   }, [resetPageKey]);
+
+  // 换页/改每页条数后回到首屏行数；展开状态不会残留到下一页。
+  useEffect(() => {
+    setVisibleCount(incrementalLimit ?? Number.POSITIVE_INFINITY);
+  }, [incrementalLimit, serverPagination?.page, serverPagination?.pageSize, pagination.pageIndex, pagination.pageSize, resetPageKey]);
 
   const selected = selectedKeys ?? EMPTY_SET;
   const pageKeysOf = useCallback(
@@ -400,6 +411,7 @@ export function DataTable<T>({
   }, [currentPage]);
 
   const rows = table.getRowModel().rows;
+  const visibleRows = incrementalLimit === null ? rows : rows.slice(0, visibleCount);
   const leafColumns = table.getVisibleLeafColumns();
   const colCount = Math.max(1, leafColumns.length);
 
@@ -532,7 +544,7 @@ export function DataTable<T>({
                 </td>
               </tr>
             ) : (
-              rows.map((row) => {
+              visibleRows.map((row) => {
                 const key = row.id;
                 const isSelected = selected.has(key);
                 const isActive = activeKey !== null && activeKey === key;
@@ -599,6 +611,16 @@ export function DataTable<T>({
             )}
           </tbody>
         </table>
+        {incrementalLimit !== null && rows.length > visibleCount ? (
+          <button
+            type="button"
+            data-testid="datatable-show-more"
+            onClick={() => setVisibleCount(rows.length)}
+            className="m-2 rounded-md border border-line-2 bg-bg-3 px-3 py-1.5 text-small text-cyan-400 hover:text-cyan-500"
+          >
+            显示剩余 {rows.length - visibleCount} 行
+          </button>
+        ) : null}
       </div>
 
       {/* 分页条（右下角）：共 N 条 · 每页条数 · 上下页 · 跳页 */}

@@ -32,8 +32,8 @@ usage() {
   uninstall   停止并移除服务与程序；默认保留数据、证书与备份；--purge 需确认后彻底删除数据/证书/备份/用户
   status      显示安装清单、服务与容器状态、/version 与一致性
   restart     重启服务并做健康检查
-  backup      创建备份（SQLite 在线热备 + data/ + certs/）到 <安装目录>/backups/
-  restore     从备份恢复：restore <备份文件.tar.gz> 或 restore --latest（恢复前自动做安全备份，失败自动回退）
+  backup      创建备份（SQLite 在线热备 + data/ + certs/，默认排除 data/pcap）到 <安装目录>/backups/
+  restore     从备份恢复：restore <备份文件.tar.gz> 或 restore --latest（恢复前自动做安全备份，失败自动回退；排除 PCAP 的备份保留当前 data/pcap）
   doctor      部署体检：系统/架构/虚拟环境/清单/版本一致性/证书/密钥/权限/健康/磁盘/wheelhouse
 
 常用选项：
@@ -51,6 +51,7 @@ usage() {
   --skip-deps            跳过 dnf/yum 系统依赖安装（假设 python3/pip/openssl/tar/curl 已安装）
   --build-frontend       缺少 frontend/dist 时尝试用本机 Node/npm 构建前端
   --latest               仅 restore：使用 backups/ 中最新的备份
+  --include-pcap         仅 backup：把 data/pcap 一并打包（默认备份不含 PCAP；升级前备份始终排除）
   -h, --help             显示本帮助
 
 架构与离线说明：
@@ -112,6 +113,7 @@ ADMIN_PASSWORD_ARG=""
 SYSROOT_ARG=""
 RESTORE_ARCHIVE=""
 RESTORE_LATEST=0
+INCLUDE_PCAP=0
 SYSROOT=""
 PYTHON_BIN=""
 ARCH=""
@@ -190,6 +192,7 @@ while [ "$#" -gt 0 ]; do
     --skip-deps) SKIP_DEPS=1 ;;
     --build-frontend) BUILD_FRONTEND=1 ;;
     --latest) RESTORE_LATEST=1 ;;
+    --include-pcap) INCLUDE_PCAP=1 ;;
     -*) die "未知选项: $1（使用 --help 查看用法）" 2 ;;
     *)
       if [ -z "$COMMAND" ]; then COMMAND="$1"
@@ -1144,13 +1147,19 @@ backup_tool() {
 }
 
 backup_create() {
-  local out="$1" label="${2:-manual}" ver="${3:-}" build="${4:-}" tool
+  local out="$1" label="${2:-manual}" ver="${3:-}" build="${4:-}" include_pcap="${5:-0}" tool
   tool="$(backup_tool)"
   if [ ! -f "$tool" ]; then
     log_error "找不到 backup.py（$tool）"
     return 1
   fi
-  run_step "创建备份（SQLite 在线热备 + data/ + certs/）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label"
+  local pcap_note="不含 data/pcap"
+  local -a extra=()
+  if [ "$include_pcap" = "1" ]; then
+    pcap_note="含 data/pcap"
+    extra+=(--include-pcap)
+  fi
+  run_step "创建备份（SQLite 在线热备 + data/ + certs/；$pcap_note）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label" "${extra[@]}"
 }
 
 restore_db_from_backup() {
@@ -1376,7 +1385,7 @@ upgrade_success() {
     log_info "如需恢复升级前数据：ndrctl restore $backup_file（自动做安全备份并重启）"
   fi
   prune_releases 5 || true
-  prune_backups 10 || true
+  prune_backups "$BACKUPS_DIR" "$(backup_tool)" "$backup_file" || true
   log_info "部署日志: ${NDR_LOG_FILE:-（无）}"
 }
 
@@ -1685,11 +1694,11 @@ cmd_backup() {
   mkdir -p "$BACKUPS_DIR"
   local out
   out="$BACKUPS_DIR/backup_${STATE_VERSION}_$(date -u +%Y%m%d-%H%M%S).tar.gz"
-  if ! backup_create "$out" "manual" "$STATE_VERSION" "$STATE_BUILD"; then
+  if ! backup_create "$out" "manual" "$STATE_VERSION" "$STATE_BUILD" "$INCLUDE_PCAP"; then
     exit 1
   fi
   log_ok "备份完成: $out"
-  prune_backups 10 || true
+  prune_backups "$BACKUPS_DIR" "$(backup_tool)" "$out" || true
   return 0
 }
 
@@ -1717,6 +1726,8 @@ cmd_restore() {
     die "备份包包含不安全路径（绝对路径或 ..），拒绝恢复: $archive" 2
   fi
   confirm_or_die "将用备份 $archive 覆盖当前数据目录（$DATA_DIR）与证书目录（$CERTS_DIR），并重启服务。是否继续？"
+  # 排除 PCAP 的新包（manifest.excluded_pcap=true）走合并恢复，保留未入包的 data/pcap；
+  # 旧的全量包（manifest 无该字段）仍是整目录替换。具体判定在解包后按 manifest 进行。
   if [ "$MODE" = "native" ]; then
     stop_service_native || exit 1
   else
@@ -1741,9 +1752,28 @@ cmd_restore() {
   ts="$(date -u +%Y%m%d-%H%M%S)"
   old_data="${DATA_DIR}.pre_restore_${ts}"
   old_certs="${CERTS_DIR}.pre_restore_${ts}"
+  local partial=0
+  if [ -f "$tmp/manifest.json" ] && python3 -c 'import json,sys; m=json.load(open(sys.argv[1], encoding="utf-8")); raise SystemExit(0 if isinstance(m, dict) and m.get("excluded_pcap") is True else 1)' "$tmp/manifest.json" 2>/dev/null; then
+    partial=1
+  fi
   rm -rf "$old_data" "$old_certs"
   if [ -d "$DATA_DIR" ]; then mv "$DATA_DIR" "$old_data"; fi
   mkdir -p "$DATA_DIR"
+  if [ "$partial" = 1 ] && [ -d "$old_data" ]; then
+    # 合并恢复：只替换归档 data/ 里实际存在的顶层项；未入包项（如 pcap）从 old_data 移入新数据目录，
+    # 不复制、不删除。归档带数据库快照时，旧库的 WAL/SHM/journal 留在 old_data 随回滚恢复，不并入新库。
+    local ent base
+    for ent in "$old_data"/* "$old_data"/.[!.]* "$old_data"/..?*; do
+      [ -e "$ent" ] || [ -L "$ent" ] || continue
+      base="${ent##*/}"
+      if [ -e "$tmp/data/ndr.db" ]; then
+        case "$base" in ndr.db-wal|ndr.db-shm|ndr.db-journal) continue ;; esac
+      fi
+      if [ ! -e "$tmp/data/$base" ] && [ ! -L "$tmp/data/$base" ]; then
+        mv "$ent" "$DATA_DIR/$base"
+      fi
+    done
+  fi
   cp -R "$tmp/data/." "$DATA_DIR/"
   if [ -d "$tmp/certs" ]; then
     if [ -d "$CERTS_DIR" ]; then mv "$CERTS_DIR" "$old_certs"; fi
@@ -1759,11 +1789,24 @@ cmd_restore() {
   fi
   if [ "$started" = 1 ] && ndr_health_check "$HTTPS_PORT" "$STATE_VERSION" && ndr_check_version "$HTTPS_PORT" "$STATE_VERSION"; then
     rm -rf "$tmp" "$old_data" "$old_certs"
+    prune_backups "$BACKUPS_DIR" "$tool" "$safety" "$archive" || true
     log_ok "恢复完成：$archive（恢复前安全备份: $safety）"
     return 0
   fi
   log_error "恢复后健康检查失败，回退到恢复前的数据与证书"
   if [ "$MODE" = "native" ]; then stop_service_native || true; else docker_down "$CURRENT_LINK" || true; fi
+  if [ "$partial" = 1 ] && [ -d "$old_data" ] && [ -d "$DATA_DIR" ]; then
+    # 合并恢复时从 old_data 移出的未入包项（如 pcap）先移回 old_data，回滚才不会丢数据。
+    local ent base
+    for ent in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
+      [ -e "$ent" ] || [ -L "$ent" ] || continue
+      base="${ent##*/}"
+      case "$base" in ndr.db-wal|ndr.db-shm|ndr.db-journal) continue ;; esac
+      if [ ! -e "$tmp/data/$base" ] && [ ! -L "$tmp/data/$base" ]; then
+        mv "$ent" "$old_data/$base"
+      fi
+    done
+  fi
   rm -rf "$DATA_DIR"
   if [ -d "$old_data" ]; then mv "$old_data" "$DATA_DIR"; fi
   if [ -d "$old_certs" ]; then rm -rf "$CERTS_DIR"; mv "$old_certs" "$CERTS_DIR"; fi

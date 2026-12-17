@@ -85,6 +85,54 @@ def session_scope() -> Iterator[Session]:
         db.close()
 
 
+# Perf indexes declared on models (t3). Existing databases get them via
+# CREATE INDEX IF NOT EXISTS at startup; new databases get them from create_all.
+_PERF_INDEXES: dict[str, tuple[str, ...]] = {
+    "alerts": (
+        "ix_alerts_first_seen",
+        "ix_alerts_first_seen_id",
+        "ix_alerts_last_seen_id",
+        "ix_alerts_updated_at",
+        "ix_alerts_status_severity",
+    ),
+    "incidents": (
+        "ix_incidents_updated_at",
+        "ix_incidents_first_seen",
+        "ix_incidents_last_seen_id",
+    ),
+    "attack_chains": ("ix_attack_chains_generated_at", "ix_attack_chains_updated_at"),
+    "recovered_files": ("ix_recovered_files_first_seen", "ix_recovered_files_first_seen_id"),
+    "iocs": ("ix_iocs_updated_at", "ix_iocs_last_seen_id"),
+    "assets": ("ix_assets_updated_at",),
+    "flows": ("ix_flows_start_time_id",),
+    "dns_records": ("ix_dns_records_query_time_id",),
+    "tls_sessions": ("ix_tls_sessions_handshake_time_id",),
+    "log_entries": ("ix_log_entries_event_time_id",),
+}
+
+
+def _ensure_perf_indexes(insp, table_names: set[str], bind=None) -> None:
+    """Create perf indexes missing from databases made by older versions."""
+    from app.models import Base
+
+    bind = bind or engine
+    for table_name, index_names in _PERF_INDEXES.items():
+        if table_name not in table_names:
+            continue
+        table = Base.metadata.tables.get(table_name)
+        if table is None:
+            continue
+        existing = {ix["name"] for ix in insp.get_indexes(table_name)}
+        for ix_name in index_names:
+            if ix_name in existing:
+                continue
+            ix = next((i for i in table.indexes if i.name == ix_name), None)
+            if ix is None:
+                continue
+            ix.create(bind=bind, checkfirst=True)
+            logger.info("schema migration: created index %s", ix_name)
+
+
 def _ensure_schema_compat() -> None:
     """Best-effort additive migration for databases created by older versions.
 
@@ -157,6 +205,7 @@ def _ensure_schema_compat() -> None:
 
             Base.metadata.tables["ioc_sources"].create(bind=engine, checkfirst=True)
             logger.info("schema migration: created table ioc_sources")
+        _ensure_perf_indexes(insp, table_names, bind=engine)
     except Exception:  # pragma: no cover - never block startup on migration probe
         logger.exception("schema compatibility check failed")
 

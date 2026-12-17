@@ -44,6 +44,8 @@ import { FlowDetailDrawer } from '@/components/ops/FlowDetailDrawer';
 import { Dash, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { formatBytes, formatCompactNumber, formatDateTime, formatDuration, formatNumber, formatRelativeTime, quickRangeToIso } from '@/lib/format';
+import { listQueryOptions } from '@/lib/queryOptions';
+import { searchResultQueryEnabled } from './searchQuery';
 import { errorMessage } from '@/api/client';
 import { searchApi } from '@/api/ops/search';
 import { captureApi } from '@/api/ops/capture';
@@ -365,14 +367,15 @@ export default function SearchPage() {
 
   // 查询参数
   const apiParams = useMemo(() => stateToParams(state), [state]);
-  const queryKeyStr = JSON.stringify(apiParams);
-  const resultQuery = useQuery({
-    queryKey: ['ops', 'search', 'result', state.scope, queryKeyStr],
-    queryFn: () => searchApi.search(apiParams),
-    enabled: Boolean(state.start && state.end),
-    placeholderData: (prev) => prev,
-    retry: 0,
-  });
+  const resultQuery = useQuery(
+    listQueryOptions({
+      queryKey: ['ops', 'search', 'result', state.scope],
+      params: apiParams,
+      queryFn: () => searchApi.search(apiParams),
+      enabled: searchResultQueryEnabled(state),
+      retry: 0,
+    }),
+  );
 
   // 保存检索列表
   const savedQuery = useQuery({
@@ -1145,6 +1148,10 @@ export default function SearchPage() {
               常见原因：时间跨度超过 90 天、开始时间晚于结束时间、端口非法，或检索后端组件尚未就绪。可缩小时间范围后重试。
             </p>
           </div>
+        ) : !searchResultQueryEnabled(state) ? (
+          <div className="p-3" data-testid="search-no-criteria">
+            <Banner tone="info" inline>请输入关键字或至少选择一个过滤条件后再检索；仅设置时间范围不会触发全量扫描。</Banner>
+          </div>
         ) : !state.start || !state.end ? (
           <div className="p-3"><Skeleton className="h-40" /></div>
         ) : resultQuery.isLoading && !result ? (
@@ -1220,6 +1227,7 @@ export default function SearchPage() {
               data={singleData?.items ?? []}
               rowKey={(r, i) => String(asRecord(r).id ?? i)}
               loading={resultQuery.isFetching && !singleData}
+              initialVisibleRows={10}
               bare
               activeKey={flowId != null ? String(flowId) : undefined}
               onRowClick={(r) => openRow(state.scope, r)}

@@ -147,7 +147,11 @@ export interface EChartProps {
   onClick?: (params: EChartClickParams) => void;
   ariaLabel?: string;
   theme?: string;
+  /** 图表实例就绪 / 销毁回调（用于读取漫游状态、外部复位等）；传 null 表示实例已销毁 */
+  onChartReady?: (chart: EChartInstance | null) => void;
 }
+
+export type EChartInstance = ReturnType<typeof echarts.init>;
 
 const EMPTY_FIXED_HEIGHT = 200;
 
@@ -172,9 +176,12 @@ export function EChart({
   onClick,
   ariaLabel = '图表',
   theme = TJ_ECHART_THEME_NAME,
+  onChartReady,
 }: EChartProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
-  const chartRef = useRef<ReturnType<typeof echarts.init> | null>(null);
+  const chartRef = useRef<EChartInstance | null>(null);
+  const onChartReadyRef = useRef(onChartReady);
+  onChartReadyRef.current = onChartReady;
   const [ready, setReady] = useState(false);
   const resolvedTheme = useAppearanceStore((s) => s.resolvedTheme);
   const themeVersion = useAppearanceStore((s) => s.themeVersion);
@@ -193,16 +200,24 @@ export function EChart({
       : echarts.init(el, theme, { renderer: 'canvas' });
     chartRef.current = chart;
     setReady(true);
+    onChartReadyRef.current?.(chart);
     let ro: ResizeObserver | null = null;
+    let resizeRaf = 0;
     if (typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(() => {
-        // 容器尺寸为 0 时跳过，避免 ECharts 警告
-        if (el.clientWidth > 0 && el.clientHeight > 0) chart.resize();
+        // 一帧内合并多次尺寸变化；容器尺寸为 0 时跳过，避免 ECharts 警告
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          if (el.clientWidth > 0 && el.clientHeight > 0) chart.resize();
+        });
       });
       ro.observe(el);
     }
     return () => {
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       ro?.disconnect();
+      onChartReadyRef.current?.(null);
       chart.dispose();
       chartRef.current = null;
     };

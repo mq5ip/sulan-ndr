@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -23,6 +30,7 @@ import {
   CHART_TEXT_2,
   chartAnimation,
   type EChartClickParams,
+  type EChartInstance,
   type TjChartOption,
 } from '@/charts';
 import { Button } from '@/components/ui/Button';
@@ -43,7 +51,8 @@ import {
   ScreenWindowSwitch,
 } from './components/ScreenUI';
 import { ScreenChart } from './components/ScreenChart';
-import { useScreenLive, useScreenWindow } from './hooks';
+import { ViewportControls } from './components/ViewportControls';
+import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
 import { screenQueryRefetchInterval } from './realtime';
 import {
   escapeHtml,
@@ -238,6 +247,23 @@ export default function TopologyPage() {
   const [isFullscreen, toggleFullscreen] = useFullscreen();
   const chartWrapRef = useRef<HTMLDivElement>(null);
 
+  // ---- 详细查看：缩放 / 平移 / 复位 ----
+  // ECharts graph 的 roam 状态保存在图表实例内。为了让“实时刷新不重置用户视角”，
+  // 把最近一次 graphroam 的 zoom/center 记入 viewRef，并在下次 setOption 时回填；
+  // 复位采用重建实例（resetNonce 进入 ScreenChart 的 key），确保 ECharts 内部中心点与缩放完全回到初始值。
+  const reduced = usePrefersReducedMotion();
+  const chartRef = useRef<EChartInstance | null>(null);
+  const viewRef = useRef<{ zoom: number; center: number[] | null }>({ zoom: 1, center: null });
+  const syncRafRef = useRef<number | null>(null);
+  const [viewState, setViewState] = useState({ percent: 100, dirty: false });
+  const [resetNonce, setResetNonce] = useState(0);
+  const scopeKey = `${win}|${includeProbes ? 1 : 0}|${subnet}`;
+  const lastScopeRef = useRef(scopeKey);
+  if (lastScopeRef.current !== scopeKey) {
+    lastScopeRef.current = scopeKey;
+    viewRef.current = { zoom: 1, center: null };
+  }
+
   const queryKey = useMemo(() => ['screen', 'topology', win, includeProbes] as const, [win, includeProbes]);
   const topoQ = useQuery({
     queryKey,
@@ -407,7 +433,8 @@ export default function TopologyPage() {
           layout: 'none',
           roam: true,
           draggable: true,
-          zoom: 1,
+          zoom: viewRef.current.zoom,
+          center: viewRef.current.center ?? undefined,
           scaleLimit: { min: 0.5, max: 3.5 },
           edgeSymbol: ['none', 'arrow'],
           edgeSymbolSize: 5,
@@ -436,7 +463,7 @@ export default function TopologyPage() {
         },
       ],
     } as TjChartOption;
-  }, [positions, filtered.edges, labelNodeIds, selected, nodeById, edgeByKey]);
+  }, [positions, filtered.edges, labelNodeIds, selected, nodeById, edgeByKey, scopeKey, resetNonce]);
 
   const handleChartClick = useCallback((params: EChartClickParams) => {
     const d = params.data as { nodeId?: string; edgeKey?: string } | undefined;
@@ -459,6 +486,144 @@ export default function TopologyPage() {
     },
     [nodeById, navigate],
   );
+
+  // ---- 详细查看：缩放 / 平移 / 复位回调 ----
+  const cancelPendingSync = useCallback(() => {
+    if (syncRafRef.current != null) {
+      cancelAnimationFrame(syncRafRef.current);
+      syncRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => cancelPendingSync(), [cancelPendingSync]);
+
+  // 读取图表实例上的真实 zoom/center（roam 的唯一事实源），写回 viewRef 供下一次 setOption 回填。
+  const readChartView = useCallback((markDirty: boolean) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    let zoom = 1;
+    let center: number[] | null = null;
+    try {
+      const opt = chart.getOption() as { series?: Array<{ zoom?: number; center?: unknown }> } | undefined;
+      const s = opt?.series?.[0];
+      if (typeof s?.zoom === 'number' && Number.isFinite(s.zoom)) zoom = s.zoom;
+      if (Array.isArray(s?.center) && s.center.length >= 2 && typeof s.center[0] === 'number' && typeof s.center[1] === 'number') {
+        center = [s.center[0], s.center[1]];
+      }
+    } catch {
+      return;
+    }
+    viewRef.current = { zoom, center };
+    const percent = Math.max(1, Math.round(zoom * 100));
+    setViewState((prev) => {
+      const dirty = prev.dirty || markDirty;
+      if (prev.percent === percent && prev.dirty === dirty) return prev;
+      return { percent, dirty };
+    });
+  }, []);
+
+  // graphroam 在滚轮/拖拽时高频触发：每帧最多同步一次 React 状态，避免无谓重渲染。
+  const scheduleSync = useCallback(() => {
+    if (syncRafRef.current != null) return;
+    syncRafRef.current = requestAnimationFrame(() => {
+      syncRafRef.current = null;
+      readChartView(true);
+    });
+  }, [readChartView]);
+
+  const handleGraphRoam = useCallback(() => {
+    scheduleSync();
+  }, [scheduleSync]);
+
+  const handleChartReady = useCallback((chart: EChartInstance | null) => {
+    chartRef.current = chart;
+    if (!chart) return;
+    // 新实例就绪：以实例当前值为准（复位/切换时间窗/网段过滤后即默认视角）。
+    readChartView(false);
+  }, [readChartView]);
+
+  const zoomBy = useCallback((direction: 1 | -1) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const current = viewRef.current.zoom || 1;
+    const raw = current * (direction > 0 ? 1.25 : 0.8);
+    const target = Math.min(3.5, Math.max(0.5, raw));
+    if (Math.abs(target - current) < 0.001) return;
+    chart.dispatchAction({
+      type: 'graphRoam',
+      seriesIndex: 0,
+      zoom: target / current,
+      originX: chart.getWidth() / 2,
+      originY: chart.getHeight() / 2,
+    });
+    scheduleSync();
+  }, [scheduleSync]);
+
+  const zoomIn = useCallback(() => zoomBy(1), [zoomBy]);
+  const zoomOut = useCallback(() => zoomBy(-1), [zoomBy]);
+
+  const panBy = useCallback((dx: number, dy: number) => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    // ECharts 约定：dx>0 表示相机左移（内容右移），与方向键“向左看”一致。
+    chart.dispatchAction({ type: 'graphRoam', seriesIndex: 0, dx, dy });
+    scheduleSync();
+  }, [scheduleSync]);
+
+  const resetView = useCallback(() => {
+    cancelPendingSync();
+    viewRef.current = { zoom: 1, center: null };
+    setViewState({ percent: 100, dirty: false });
+    // 递增 nonce → ScreenChart 以新 key 重建 ECharts 实例，彻底清除内部 roam 变换。
+    setResetNonce((n) => n + 1);
+  }, [cancelPendingSync]);
+
+  // 切换实时窗口 / 探针开关 / 网段过滤时回到默认视角（旧视角属于旧数据范围）。
+  useEffect(() => {
+    cancelPendingSync();
+    viewRef.current = { zoom: 1, center: null };
+    setViewState({ percent: 100, dirty: false });
+  }, [scopeKey, cancelPendingSync]);
+
+  const handleViewportKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const target = e.target as HTMLElement | null;
+    if (target && (target.isContentEditable || target.closest('input,textarea,select,button,a'))) return;
+    let handled = true;
+    switch (e.key) {
+      case '+':
+      case '=':
+        zoomBy(1);
+        break;
+      case '-':
+      case '_':
+        zoomBy(-1);
+        break;
+      case '0':
+      case 'Home':
+      case 'Escape':
+        resetView();
+        break;
+      case 'ArrowLeft':
+        panBy(48, 0);
+        break;
+      case 'ArrowRight':
+        panBy(-48, 0);
+        break;
+      case 'ArrowUp':
+        panBy(0, 48);
+        break;
+      case 'ArrowDown':
+        panBy(0, -48);
+        break;
+      default:
+        handled = false;
+    }
+    if (handled) e.preventDefault();
+  }, [zoomBy, panBy, resetView]);
+
+  const activeMotion = !reduced && !paused;
+  const chartKey = scopeKey + '#' + String(resetNonce);
 
   const loading = topoQ.isLoading && !data;
   const error = topoQ.isError && !data ? (topoQ.error instanceof Error ? topoQ.error.message : '拓扑数据加载失败') : null;
@@ -609,13 +774,49 @@ export default function TopologyPage() {
               }
             />
           ) : (
-            <div ref={chartWrapRef} className="absolute inset-0">
+            <div
+              ref={chartWrapRef}
+              role="group"
+              tabIndex={0}
+              aria-label="网络访问关系拓扑图：滚轮或双指缩放，拖拽平移，方向键平移，加减号缩放，0 复位。点击节点或关系在右侧查看详情。"
+              data-testid="topology-viewport"
+              data-zoom={viewState.percent}
+              data-motion={activeMotion ? 'on' : 'off'}
+              onKeyDown={handleViewportKeyDown}
+              className="absolute inset-0 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
+            >
               <ScreenChart
+                key={chartKey}
                 option={graphOption}
                 height="100%"
                 onClick={handleChartClick}
-                onEvents={{ dblclick: handleChartDblClick as (params: unknown) => void }}
+                onEvents={{
+                  dblclick: handleChartDblClick as (params: unknown) => void,
+                  graphroam: handleGraphRoam,
+                }}
+                onChartReady={handleChartReady}
                 ariaLabel="网络访问关系拓扑图"
+              />
+              {activeMotion ? (
+                <div
+                  className="tj-scan-overlay pointer-events-none absolute inset-0 z-[1] overflow-hidden"
+                  aria-hidden
+                  data-testid="topology-motion"
+                >
+                  <span className="tj-scan-overlay__beam" />
+                </div>
+              ) : null}
+              <ViewportControls
+                className="absolute right-2 top-7 z-20"
+                percent={viewState.percent}
+                onZoomIn={zoomIn}
+                onZoomOut={zoomOut}
+                onReset={resetView}
+                canZoomIn={viewState.percent < 350}
+                canZoomOut={viewState.percent > 50}
+                canReset={viewState.dirty || viewState.percent !== 100}
+                testIdPrefix="topology-viewport"
+                showResetLabel={false}
               />
               {/* 图例（覆盖在画布左下角，不拦截鼠标） */}
               <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-sm border border-line-1 bg-bg-1/80 px-2.5 py-1.5 font-mono text-[10px] text-ink-3">
@@ -631,7 +832,7 @@ export default function TopologyPage() {
                 <span className="inline-flex items-center gap-1.5">
                   <span className="h-[2px] w-5" style={{ background: CHART_CINNABAR }} aria-hidden /> 涉警关系
                 </span>
-                <span className="text-ink-4">粗细 = 流量 · 双击节点下钻 · 滚轮缩放 / 拖拽平移</span>
+                <span className="text-ink-4">粗细 = 流量 · 双击节点下钻 · 滚轮缩放 / 拖拽平移 · 点击选中查看右侧详情 · 0 复位</span>
               </div>
               <div className="pointer-events-none absolute right-3 top-1 font-mono text-[10px] tracking-[0.14em] text-ink-4">
                 ROAM · ZOOM · CLICK TO INSPECT

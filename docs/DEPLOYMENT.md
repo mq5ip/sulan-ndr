@@ -86,8 +86,8 @@ sudo NDR_DOCKER_NETWORK=host bash install.sh install --mode docker --yes
 | `uninstall` | 停止并移除服务与程序；默认保留数据、证书与备份；`--purge` 彻底删除数据/证书/备份/安装目录与运行用户（不删系统软件包） |
 | `status` | 显示安装清单、服务/容器状态、`/version` 与一致性检查 |
 | `restart` | 重启服务并做健康检查 |
-| `backup` | 创建备份（SQLite 在线热备 + `data/` + `certs/`）到 `<安装目录>/backups/` |
-| `restore` | 从备份恢复：`restore <备份.tar.gz>` 或 `restore --latest`；恢复前自动安全备份，失败自动回退 |
+| `backup` | 创建备份（SQLite 在线热备 + `data/` + `certs/`，默认排除 `data/pcap`）到 `<安装目录>/backups/`；`--include-pcap` 才把 PCAP 一并打包 |
+| `restore` | 从备份恢复：`restore <备份.tar.gz>` 或 `restore --latest`；恢复前自动安全备份，失败自动回退；排除 PCAP 的备份只替换归档内数据，保留当前 `data/pcap` |
 | `doctor` | 部署体检：系统/架构/虚拟环境/清单/版本一致性/证书/密钥/权限/健康/磁盘/wheelhouse |
 
 常用选项：
@@ -108,6 +108,7 @@ sudo NDR_DOCKER_NETWORK=host bash install.sh install --mode docker --yes
 | `--skip-deps` | 跳过 dnf/yum 依赖安装 |
 | `--build-frontend` | 缺少 `frontend/dist` 时尝试用本机 Node/npm 构建前端 |
 | `--latest` | 仅 `restore`：使用 `backups/` 中最新的备份 |
+| `--include-pcap` | 仅 `backup`：把 `data/pcap` 一并打包（默认排除；升级前/恢复前备份始终排除 PCAP） |
 | `-h, --help` | 显示帮助 |
 
 ### 退出码
@@ -172,6 +173,8 @@ ndrctl upgrade --bundle sulan-ndr-1.0.1-offline-all.zip
 
 流程：停止服务 → `backup_create` 生成 `backups/pre_upgrade_<旧版本>_*.tar.gz` → 解出/复制新版本到新发布目录并建 venv → `deploy/migrate.py` 做兼容迁移（自动补建缺失表、为已有表补缺失列，事务内完成）→ 切换 `current` → 启动并校验 `/api/v1/health` 与 `/api/v1/version`。若迁移、启动或健康/版本校验任一失败：自动切回旧发布目录并重启旧版本，打印备份位置与恢复提示；回滚后仍不健康返回退出码 5。升级成功后输出 `升级完成：OLD → NEW`。
 
+升级前备份 `pre_upgrade_*` 默认排除 `data/pcap`（manifest `excluded_pcap=true`），因此不再把大体积抓包证据重复打包；升级失败回滚只恢复 `data/ndr.db` 并保留现有 PCAP，语义不变。升级前备份失败仍中止升级并重启旧服务。升级成功后按保留策略清理备份（见 §8）。
+
 **旧品牌安装自动迁移（T44 已移除）**：`install.sh` 与 `deploy/lib/common.sh` 已删除 `NDR_LEGACY_*` 兼容常量与 `migrate_legacy_install_if_needed` 逻辑，当前只支持新的 `/opt/sulan-ndr` 安装目录与 `sulan-ndr.service`。已完成迁移的既有主机（例如本实验主机，T41 历史从旧品牌安装迁移到溯澜 NDR）可直接执行 `upgrade` 正常升级；仍处于旧品牌安装目录/旧 systemd 单元的安装不在自动迁移范围内，请先备份 `data/`、证书与 `ndr.env`，再按新品牌全新安装并人工迁移数据（不提供自动迁移；Docker 旧容器/旧 compose 项目迁移亦不再提供）。T41 历史迁移的实机记录保留在 `docs/DEPLOYMENT_VERIFICATION.md`。
 
 ### 7.1 系统内离线升级（T75，部署侧能力）
@@ -190,9 +193,17 @@ ndrctl upgrade --bundle sulan-ndr-1.0.1-offline-all.zip
 ## 8. 备份与恢复
 
 - 创建：`ndrctl backup`（或 `bash install.sh backup`），归档写入 `<安装目录>/backups/backup_<版本>_<UTC时间>.tar.gz`，内容为 `data/`（SQLite 在线热备）、`certs/`、`manifest.json`，输出 `备份完成: <路径>`。
-- 恢复：`ndrctl restore <归档> --yes` 或 `ndrctl restore --latest --yes`。步骤：用 `deploy/backup.py inspect` 校验归档 → 检查不安全路径（绝对路径/`..`）→ 停止服务 → 生成 `pre_restore_*.tar.gz` 安全备份 → 解包并替换 `data/`、`certs/` → 启动并做健康/版本校验。
-- 失败回退：恢复后健康/版本检查失败时自动回退到恢复前的数据与证书并重启，输出 `已回退到恢复前状态`，退出码 1；若回退后仍不健康退出码 5。
-- 备份保留：默认保留最近 10 个手动备份（`prune_backups`）。
+- **默认排除 PCAP**：`backup.py create` 默认跳过 `data/pcap`（体积最大的抓包证据），manifest 写入 `excluded_pcap=true`、`pcap_included=false`、`excluded=["data/pcap"]`、`pcap_present`（当时是否存在 PCAP 目录）；`backup.py inspect` 输出 `excluded_pcap` / `pcap_included` / `has_pcap` / `restore_mode`（`merge` 或 `replace`）。需要完整取证备份时用 `ndrctl backup --include-pcap`（或 `backup.py create --include-pcap`），manifest 记 `excluded_pcap=false`、`pcap_included=true`、`excluded=[]`。旧包没有这些字段，`inspect` 按 `excluded_pcap=false`（全量包）对待。升级前备份 `pre_upgrade_*` 与恢复前安全备份 `pre_restore_*` 一律默认排除 PCAP。
+- 恢复：`ndrctl restore <归档> --yes` 或 `ndrctl restore --latest --yes`。步骤：用 `deploy/backup.py inspect` 校验归档 → 检查不安全路径（绝对路径/`..`）→ 停止服务 → 生成 `pre_restore_*.tar.gz` 安全备份 → 解包 → 按 manifest 选择恢复方式 → 启动并做健康/版本校验。
+- **旧全量包（含 PCAP）**：manifest 无 `excluded_pcap` 或为 false → 整目录替换 `data/`、`certs/`（与旧行为一致，PCAP 一并恢复）。
+- **排除 PCAP 的新包（`excluded_pcap=true`）**：合并恢复——只替换归档里实际存在的 `data/` 顶层项；归档未包含的现有项（如 `data/pcap`）原样保留并移入新数据目录；归档带 `data/ndr.db` 时旧 `ndr.db-wal/-shm/-journal` 不并入新库（随旧目录回滚）。
+- 失败回退：恢复后健康/版本检查失败时自动回退到恢复前的数据与证书并重启，输出 `已回退到恢复前状态`，退出码 1；若回退后仍不健康退出码 5。合并恢复的回退会先把从旧目录移出的未入包项（如 `data/pcap`）移回，再整体还原旧 `data/`、`certs/`，保证回滚不丢 PCAP。
+- 备份保留（`backup.py prune`，由 `prune_backups` 在 `backup` 成功后、升级成功后、恢复成功后调用）：
+  - 只管理本工具命名的 `backup_*.tar.gz`（手动）、`pre_upgrade_*.tar.gz`（升级前）、`pre_restore_*.tar.gz`（恢复安全备份）；其它文件一律不碰。
+  - 默认每类保留最近 5 / 3 / 2 份（手动 / 升级前 / 恢复安全备份）；最大年龄 30 天；总量上限 5120 MiB。按 mtime 新→旧计数，超量从最旧的非保护项开始删，超总量同样从最旧的非保护项开始删。
+  - **永远保护**：最新一份受管备份（全局最新可恢复点）、最新一份 `pre_restore_*` 恢复安全备份、以及 `--protect` 指定的文件（调用点会保护刚创建的备份 / 刚恢复用的归档）。受保护项不占数量配额；若只剩受保护项仍超总量，则保留并在结果里 `within_limit=false`。
+  - 查看/预演：`python3 deploy/backup.py prune --dir <安装目录>/backups --dry-run`（输出 JSON：`deleted`/`kept`/`skipped`/`total_bytes`/`freed_bytes`/`within_limit`）。可调参数 `--keep-upgrade` / `--keep-manual` / `--keep-restore` / `--max-age-days` / `--max-total-mb`（0 表示关闭该维度；负数量表示不按数量限制）；`--protect FILE` 可重复。
+  - 清理失败只告警、不影响备份/升级/恢复主流程；空目录或目录不存在直接返回 `ok=true`。`restore --latest` 语义不变（仍是 backups/ 中 mtime 最新的 `*.tar.gz`，含 `pre_restore_*`）。
 
 ## 9. 卸载
 

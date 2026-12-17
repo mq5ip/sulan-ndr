@@ -367,3 +367,16 @@ python -m pytest tests/domains/test_system tests/domains/test_system_info_geoip.
 **测试**：`backend/tests/domains/test_system_online_upgrade.py`（45 项，临时 Ed25519 密钥 + 注入假 HTTP，不联网；运行：`cd src/backend && PYTHONDONTWRITEBYTECODE=1 python -B -m pytest tests/domains/test_system_online_upgrade.py -q`）。
 
 **未验证边界**：测试不访问真实 Gitee/公网，未覆盖真实 Release 资产探测；内置受信公钥需用户按上述步骤提供后方可启用；真实 systemd `.path` 触发与 root 助手执行在线升级的端到端链路未在本机实跑（复用 18.x 离线链路）。
+
+### 18.9 升级前备份排除 PCAP 与备份保留策略（t2，部署侧）
+
+升级/恢复前的自动备份不再重复打包体积最大的 `data/pcap`，并由 `backup.py prune` 统一按类别数量、最大年龄与总量清理旧备份；旧全量包仍可整目录恢复。
+
+- **create**：`deploy/backup.py create` 默认跳过 `data/pcap`（保留其以外全部 `data/` 顶层项与 SQLite 在线快照、`certs/`）；`--include-pcap` 才打包 PCAP。manifest 保留原字段并新增 `excluded_pcap`（bool）、`pcap_included`（bool）、`pcap_present`（打包时磁盘上是否存在 PCAP 目录）、`excluded`（默认 `["data/pcap"]`，全量包为 `[]`）。归档先写 `<out>.tmp` 再 `os.replace`，gzip level 6。
+- **inspect**：输出新增 `excluded_pcap`、`pcap_included`、`has_pcap`（归档成员中是否存在 `data/pcap` 或其下文件）、`restore_mode`（`excluded_pcap=true` → `merge`，否则 `replace`）；旧包无这些字段时按 `excluded_pcap=false`（全量包）解释。`ok` 仍只要求归档含 `data/` 条目。
+- **install.sh**：新增 `--include-pcap`（仅 `backup` 子命令生效，默认 0）。`backup_create <out> [label] [version] [build] [include_pcap=0]` 仅在 `include_pcap=1` 时向 `backup.py create` 传 `--include-pcap`；`upgrade` 的 `pre_upgrade_*` 与 `restore` 的 `pre_restore_*` 不传该参，始终排除 PCAP。升级前备份失败仍中止升级并重启旧服务（退出码 1）；`upgrade_rollback` 只恢复 `data/ndr.db`，不整目录替换，PCAP 不受影响。
+- **restore 合并语义**：`inspect` 通过后按归档内 `manifest.json` 的 `excluded_pcap` 选择模式。旧全量包（含 PCAP，或 manifest 无该字段）→ 与旧行为一致，整目录替换 `data/`、`certs/`。`excluded_pcap=true` 的新包 → 合并恢复：先把旧 `data/` 顶层中归档未包含的项（如 `data/pcap`）移入新数据目录，再覆盖归档内项；归档带 `data/ndr.db` 时旧 `ndr.db-wal/-shm/-journal` 不并入（随旧目录回滚）。恢复后健康/版本检查失败时，先把从旧目录移出的未入包项移回旧目录，再整体还原旧 `data/`、`certs/` 并重启，回滚不丢 PCAP；仍不健康退出码 5。`restore --latest` 语义不变。
+- **prune**：`python3 deploy/backup.py prune --dir <backups> [--keep-upgrade 3] [--keep-manual 5] [--keep-restore 2] [--max-age-days 30] [--max-total-mb 5120] [--protect FILE ...] [--dry-run]`。只识别 `pre_upgrade_*.tar.gz`、`backup_*.tar.gz`、`pre_restore_*.tar.gz` 三类本工具备份，其它文件与符号链接不删（进 `skipped`）。按 mtime 新→旧排序：① 超过 `--max-age-days`；② 每类别非保护项超过保留数；③ 非保护项总量超过 `--max-total-mb`（从最旧开始删）→ 删除。**永久保护**：全局最新一份受管备份、最新一份 `pre_restore_*`、所有 `--protect` 指定路径；受保护项不占数量配额，若仅剩受保护项仍超总量则保留并令 `within_limit=false`。输出 JSON：`ok/dir/dry_run/deleted/kept/skipped/total_bytes/freed_bytes/within_limit/policy`；目录不存在或为空返回 `ok=true`。`--keep-* 0` 表示该类别只留保护项，负值不按数量限制；`--max-age-days 0` / `--max-total-mb 0` 关闭该维度。
+- **调用点**：`deploy/lib/common.sh` 的 `prune_backups <dir> <backup.py> [protect...]` 委托 `backup.py prune`（传 `--protect`），失败只 `log_warn` 返回 0，不影响主流程。`install.sh` 在 `cmd_backup` 成功后（保护新建备份）、`upgrade_success`（保护 `pre_upgrade_*` 回滚点）、`cmd_restore` 成功后（保护 `pre_restore_*` 安全备份与所用归档）调用。
+- **测试**：`src/deploy/tests/test_backup.py`（pytest，纯标准库 + 临时目录；覆盖默认排除/`--include-pcap`、manifest 与 `inspect` 标记、旧包无字段兼容、prune 空目录/不存在目录/非本工具文件不动/数量/年龄/总量/保护最新与最新 `pre_restore_*`/`--protect`/`--dry-run`）。运行：`python -B -m pytest -c src/backend/pytest.ini src/deploy/tests/test_backup.py -q -p no:warnings`。
+- **未验证边界**：自动化测试为临时目录合成归档；真实 Linux 主机 systemd/root 下的升级/恢复未在本机实跑（沿用既有 mock/sysroot 验证口径）。

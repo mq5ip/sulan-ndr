@@ -49,6 +49,7 @@ class LogEntry(Base):
         Index("ix_log_entries_parse_status", "parse_status"),
         Index("ix_log_entries_src_asset_id", "src_asset_id"),
         Index("ix_log_entries_dst_asset_id", "dst_asset_id"),
+        Index("ix_log_entries_event_time_id", "event_time", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

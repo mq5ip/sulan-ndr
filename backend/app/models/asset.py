@@ -17,6 +17,7 @@ class Asset(TimestampMixin, Base):
         Index("ix_assets_last_seen", "last_seen"),
         Index("ix_assets_risk_score", "risk_score"),
         Index("ix_assets_group_name", "group_name"),
+        Index("ix_assets_updated_at", "updated_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

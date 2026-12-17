@@ -22,6 +22,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useDrawerParam } from '@/hooks/useUrlParam';
 import { useDebouncedValue, useListQuery } from '@/hooks/useListQuery';
 import { formatDateTime, formatRelativeTime, quickRangeToIso, type QuickRangeKey } from '@/lib/format';
+import { listQueryOptions } from '@/lib/queryOptions';
 import { errorMessage } from '@/api/client';
 import { alertsOpsApi } from '@/api/ops/alerts';
 import { toast } from '@/stores/toast';
@@ -140,11 +141,13 @@ export default function AlertsPage() {
     return params;
   }, [LQ.query, LQ.filters, qDebounced]);
 
-  const listQuery = useQuery({
-    queryKey: ['ops', 'alerts', 'list', apiParams],
-    queryFn: () => alertsOpsApi.list(apiParams),
-    placeholderData: (prev) => prev,
-  });
+  const listQuery = useQuery(
+    listQueryOptions({
+      queryKey: ['ops', 'alerts', 'list'],
+      params: apiParams,
+      queryFn: () => alertsOpsApi.list(apiParams),
+    }),
+  );
 
   const statsQuery = useQuery({
     queryKey: ['ops', 'alerts', 'stats'],
@@ -537,6 +540,7 @@ export default function AlertsPage() {
           loading={listQuery.isLoading}
           error={listQuery.isError ? errorMessage(listQuery.error, '告警列表加载失败') : null}
           onRetry={() => void listQuery.refetch()}
+          initialVisibleRows={10}
           bare
           density="normal"
           selectedKeys={selected}

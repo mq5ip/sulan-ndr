@@ -138,4 +138,13 @@ describe('EChart 共享组件容器生命周期', () => {
     unmount();
     expect(state.disposeCount).toBe(2);
   });
+
+  it('onChartReady 暴露实例供缩放复位，并在卸载时回收引用', () => {
+    const ready = vi.fn();
+    const { unmount } = render(<EChart option={option} height={200} onChartReady={ready} />);
+    expect(ready).toHaveBeenCalledTimes(1);
+    expect(ready).toHaveBeenCalledWith(state.chart);
+    unmount();
+    expect(ready).toHaveBeenLastCalledWith(null);
+  });
 });

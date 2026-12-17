@@ -17,6 +17,10 @@ class Incident(TimestampMixin, Base):
         Index("ix_incidents_created_at", "created_at"),
         Index("ix_incidents_last_seen", "last_seen"),
         Index("ix_incidents_assignee_id", "assignee_id"),
+        # perf indexes (t3): window filters, cache stamp, ordered pagination
+        Index("ix_incidents_updated_at", "updated_at"),
+        Index("ix_incidents_first_seen", "first_seen"),
+        Index("ix_incidents_last_seen_id", "last_seen", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -125,7 +129,11 @@ class CorrelationRule(TimestampMixin, Base):
 
 class AttackChain(TimestampMixin, Base):
     __tablename__ = "attack_chains"
-    __table_args__ = (Index("ix_attack_chains_incident_id", "incident_id"),)
+    __table_args__ = (
+        Index("ix_attack_chains_incident_id", "incident_id"),
+        Index("ix_attack_chains_generated_at", "generated_at"),
+        Index("ix_attack_chains_updated_at", "updated_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     chain_uid: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)

@@ -21,6 +21,7 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useUrlParam } from '@/hooks/useUrlParam';
 import { useDebouncedValue, useListQuery } from '@/hooks/useListQuery';
 import { formatDateTime, formatRelativeTime, quickRangeToIso, type QuickRangeKey } from '@/lib/format';
+import { listQueryOptions } from '@/lib/queryOptions';
 import { ApiError, errorMessage } from '@/api/client';
 import { incidentsApi } from '@/api/ops/incidents';
 import { toast } from '@/stores/toast';
@@ -121,11 +122,13 @@ export default function EventsPage() {
     return { ...LQ.query, ...base };
   }, [LQ.query, LQ.filters, qDebounced, isKanban]);
 
-  const listQuery = useQuery({
-    queryKey: ['ops', 'incidents', 'list', listParams],
-    queryFn: () => incidentsApi.list(listParams),
-    placeholderData: (prev) => prev,
-  });
+  const listQuery = useQuery(
+    listQueryOptions({
+      queryKey: ['ops', 'incidents', 'list'],
+      params: listParams,
+      queryFn: () => incidentsApi.list(listParams),
+    }),
+  );
 
   const statsQuery = useQuery({
     queryKey: ['ops', 'incidents', 'stats-probe'],
@@ -474,6 +477,7 @@ export default function EventsPage() {
             loading={listQuery.isLoading}
             error={listQuery.isError ? errorMessage(listQuery.error, '事件列表加载失败') : null}
             onRetry={() => void listQuery.refetch()}
+            initialVisibleRows={10}
             bare
             onRowClick={(r) => navigate(`/events/${r.id}`)}
             sorting={LQ.sorting}

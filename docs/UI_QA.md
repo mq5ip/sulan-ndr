@@ -701,3 +701,36 @@
 ### 20.5 未验证边界与清理
 - **未验证边界**：(1) 真实 Linux 主机 + root 升级助手执行在线升级（Gitee Releases 实时检查、下载真实资产、验签、原子替换、重启恢复）未在 Windows 开发机实机执行；本轮真实后端只验证 release 形态下的 status/权限/确认令牌签发与消费、409 not_linux 拒绝，检查/升级/作业响应按 T2 契约通过 Playwright 路由拦截**模拟**（确认令牌与 428 走真实后端），真实公网 Gitee Releases 检查未从 UI 触发；(2) viewer 写权限拦截由真实后端 403 + 浏览器只读视角双覆盖，但真实 Linux supported 形态下的 viewer 点击未实机验证（前端已不渲染写按钮）；(3) 升级作业重启恢复的浏览器 503 为路由模拟，真实服务重启窗口仅由单测/E2E 轮询逻辑与既有 t76/T72 离线升级实机证据覆盖；(4) 未重新打包发布包（由后续发布任务执行）。
 - **清理**：临时目录 `output/capture/topen-tmp`（含隔离 SQLite、脚本、日志）、隔离后端进程与临时 listener 已清理；仅保留 `output/capture/topen-*.png` 19 张；未改后端/部署/CI，正式 `data/` 与正式 admin 未触碰。
+## 21. 态势大屏动态效果与缩放/平移详细查看（T81 / t4，2026-12-17）
+
+### 21.1 改动摘要
+- **范围**：仅 `src/frontend/src/pages/screen/**`、`src/frontend/src/charts/**` 与本文档；未改 API、后端、部署与仪表盘页面。
+- **共享交互原语**：新增 `pages/screen/useZoomPan.ts`，以 `{k,tx,ty}` 单一状态表达视口；提供 `zoomAt/panViewport/normalizeViewport/focusOn/reset/onKeyDown` 与 Pointer Events（拖拽、双指捏合、双击）、原生 non-passive wheel、按钮工具条；手势忽略 `button/a/input/select/textarea/[data-zoom-pan-ignore]`，滚轮另忽略 `[data-zoom-pan-wheel-ignore]`；页面隐藏时释放手势。边界约束保证放大后内容覆盖视口、小于视口的方向居中。
+- **工具条**：`components/ViewportControls.tsx` 统一渲染「− / 百分比 / ＋ / 复位」，`data-testid=<prefix>-zoom-{out,percent,in,reset}`；`aria-live` 可关闭，双击与指针事件不冒泡到画布；`DetailViewIcon` 用于详细查看入口。
+- **四页接入**：总览、拓扑、地理、攻击链均保留原有顶部 `ScreenWindowSwitch` 实时窗口与布局栅格。拓扑 `onChartReady` 暴露 ECharts 实例并保存 zoom/center，刷新只更新 option 不重置视口；地理与攻击链在固定 `viewBox` 画布内用 `<g transform>` 缩放平移，`vector-effect=non-scaling-stroke` 保证线宽不随缩放变粗；交互元素与画布手势互斥。
+- **详细查看**：总览的「流量趋势」「告警/事件趋势」新增「详细」按钮（`overview-traffic-detail-open` / `overview-trend-detail-open`），打开 `ScreenDetailDialog` 浮层复用同一 option 以 520px 高度重绘；支持 Escape、遮罩点击、关闭按钮，打开时聚焦面板、关闭后恢复原焦点，testid 为 `*-detail` / `*-detail-panel` / `*-detail-close`。
+- **动态效果**：总览扫描束（`tj-scan-overlay__beam`，7.5s）、拓扑扫描束、地理 ping/弧线、攻击链连线虚线流动（`tj-ac-edge--flow`，1.1s）、KPI 实时脉冲；统一由 CSS `@media (prefers-reduced-motion: reduce)` 与 `html[data-reduce-motion='true']` 关闭或减弱，ECharts 由 `chartAnimation()` 读取同一开关；`reduced-motion` 只去过渡动画，不关闭缩放/平移/滚轮/键盘操作。
+- **性能约束**：动画只走 transform/opacity/stroke-dashoffset，不触发布局；SVG 使用 `<g transform>` 而非重排节点；攻击链弧线维持既有上限，未引入重型图形库；页面隐藏时清理手势与动画状态。
+
+### 21.2 测试与门禁（工作目录 `src/frontend`）
+- 新增 `useZoomPan.test.tsx`：9 例，覆盖 clamp/归一化锚点缩放、边界夹取、滚轮系数、按钮放大/缩小/复位、`reset` 不触发 `onInteract`、键盘 `+/0/Escape/ArrowLeft`、指针阈值与拖拽平移、交互元素忽略、双击放大。
+- 新增 `components/ViewportControls.test.tsx`：3 例，覆盖比例播报、按钮派发、边界禁用、`aria-live` 开关与双击不冒泡。
+- 新增 `components/ScreenDetailDialog.test.tsx`：3 例，覆盖关闭不渲染、dialog 语义、关闭按钮/Escape/遮罩与面板内点击隔离。
+- 新增 `charts/theme.test.ts`：3 例，覆盖 `chartAnimation` 默认开启、系统 `prefers-reduced-motion` 关闭、应用级 `data-reduce-motion` 优先与 `enable=false` 常关。
+- 更新 `charts/EChart.test.tsx`：新增 `onChartReady` 暴露实例与卸载回收 `null` 的生命周期用例（该套件 5 例）。
+- 更新 `charts/EChart.tsx`：`onChartReady?(instance | null)` 回调，供拓扑保存/复位 ECharts 漫游状态；不影响既有 empty/loading 覆盖层与主题切换语义。
+- 新增 `geoState.ts` / `geoState.test.ts`：地理视图有数据集 / 无流量 / 仅内网三种降级状态纯函数，5 例。
+
+| 命令 | 结果 |
+| --- | --- |
+| `npm --prefix src/frontend run typecheck` | exit 0（`tsc --noEmit`，无输出） |
+| `npm --prefix src/frontend test -- src/pages/screen src/charts` | exit 0；14 个测试文件 / 85 个用例全部通过（React Router Future Flag Warning 为既有 stderr） |
+
+### 21.3 四主题 / 布局 / 实时窗口回归复核
+- 新增样式全部使用 `--tj-*` 语义 token 与 `color-mix`，无硬编码主题色；`tj-viewport-shell` 仅加 `touch-action:none` 与 focus ring，未改三栏 grid、`ScreenPanel` 头部/主体结构与响应式断点。
+- 实时窗口链路未改：`useScreenWindow`、query key、`ScreenWindowSwitch` 与刷新按钮保持原语义；既有 `realtime.test.ts` 21 例、`useScreenWindow.test.tsx` 4 例、`ScreenRealtimeUi.test.tsx` 9 例均通过。
+- `reduced-motion` 下动效关闭但工具条、滚轮、键盘、拖拽仍可用；`chartAnimation` 单测与应用级标记单测已覆盖。
+
+### 21.4 未验证边界
+- 本轮未执行浏览器实测：工作区没有运行中的 NDR 前后端服务，调试浏览器禁止导航 DSH 自身 origin；四主题 × 视口矩阵、真实滚轮/触摸跟手与刷新后缩放保持需在集成环境由人工或 E2E 任务补验。本轮证据为单测 85/85 + typecheck + 静态 token/布局复核，未把静态证据冒充实机证据。
+- 既有的 `ScreenRealtimeStatusBar` 慢查询 3s 轮询性能问题属 T1 报告中的后端/缓存范围，不在本任务 in-scope 内，未作改动。

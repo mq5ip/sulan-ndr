@@ -77,6 +77,7 @@ class Flow(TimestampMixin, Base):
     __tablename__ = "flows"
     __table_args__ = (
         Index("ix_flows_start_time", "start_time"),
+        Index("ix_flows_start_time_id", "start_time", "id"),
         Index("ix_flows_src_dst", "src_ip", "dst_ip"),
         Index("ix_flows_dst_ip", "dst_ip"),
         Index("ix_flows_src_port", "src_port"),
@@ -131,6 +132,7 @@ class DnsRecord(CreatedAtMixin, Base):
     __tablename__ = "dns_records"
     __table_args__ = (
         Index("ix_dns_records_query_time", "query_time"),
+        Index("ix_dns_records_query_time_id", "query_time", "id"),
         Index("ix_dns_records_query_name", "query_name"),
         Index("ix_dns_records_src_ip", "src_ip"),
         Index("ix_dns_records_asset_id", "asset_id"),
@@ -170,6 +172,7 @@ class TlsSession(CreatedAtMixin, Base):
         Index("ix_tls_sessions_dst_ip", "dst_ip"),
         Index("ix_tls_sessions_flow_id", "flow_id"),
         Index("ix_tls_sessions_asset_id", "asset_id"),
+        Index("ix_tls_sessions_handshake_time_id", "handshake_time", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -241,6 +244,8 @@ class RecoveredFile(CreatedAtMixin, Base):
         Index("ix_recovered_files_flow_id", "flow_id"),
         Index("ix_recovered_files_av_verdict", "av_verdict"),
         Index("ix_recovered_files_created_at", "created_at"),
+        Index("ix_recovered_files_first_seen", "first_seen"),
+        Index("ix_recovered_files_first_seen_id", "first_seen", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

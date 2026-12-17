@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowRight, Globe2, Radio, RefreshCw, Search, X } from 'lucide-react';
@@ -20,6 +20,8 @@ import {
   ScreenWindowSwitch,
 } from './components/ScreenUI';
 import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
+import { ViewportControls } from './components/ViewportControls';
+import { useZoomPan } from './useZoomPan';
 import { screenQueryRefetchInterval } from './realtime';
 import { resolveGeoState } from './geoState';
 import { THREAT_META, normalizeThreatLevel, severityHex, truncateText, type ThreatTone } from './utils';
@@ -34,6 +36,15 @@ import {
 
 const HEX_CYAN = 'var(--tj-cyan-500)';
 const MAX_DRAW_ARCS = 28;
+
+/** 把浏览器 client 坐标映射到 SVG viewBox 单位（考虑 preserveAspectRatio="xMidYMid meet" 的留白）。 */
+function mapGeoPointer(el: HTMLElement, clientX: number, clientY: number): { x: number; y: number } {
+  const rect = el.getBoundingClientRect();
+  const scale = Math.min(rect.width / WORLD_VIEW_W, rect.height / WORLD_VIEW_H) || 1;
+  const offsetX = (rect.width - WORLD_VIEW_W * scale) / 2;
+  const offsetY = (rect.height - WORLD_VIEW_H * scale) / 2;
+  return { x: (clientX - rect.left - offsetX) / scale, y: (clientY - rect.top - offsetY) / scale };
+}
 
 function finiteCoord(lat: unknown, lng: unknown): boolean {
   return (
@@ -114,13 +125,43 @@ export default function GeoPage() {
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
   const [pinnedArcKey, setPinnedArcKey] = useState<string | null>(null);
   const [cycle, setCycle] = useState(0);
+  const [autoCycle, setAutoCycle] = useState(true);
 
-  // 切换时间窗时清空选中/锁定，避免残留旧窗口的选择
+  // ---- 详细查看：地图缩放 / 平移 / 复位（SVG viewBox 坐标系） ----
+  const mapRef = useRef<HTMLDivElement | null>(null);
+  const stopAutoCycle = useCallback(() => setAutoCycle(false), []);
+  const {
+    view,
+    percent,
+    zoomIn,
+    zoomOut,
+    reset,
+    onKeyDown,
+    handlers,
+    canZoomIn,
+    canZoomOut,
+    isDefault,
+    didPan,
+  } = useZoomPan({
+    contentWidth: WORLD_VIEW_W,
+    contentHeight: WORLD_VIEW_H,
+    viewportWidth: WORLD_VIEW_W,
+    viewportHeight: WORLD_VIEW_H,
+    minZoom: 1,
+    maxZoom: 4,
+    containerRef: mapRef,
+    mapPointer: mapGeoPointer,
+    onInteract: stopAutoCycle,
+  });
+
+  // 切换时间窗时清空选中/锁定与视角，避免残留旧窗口的选择
   useEffect(() => {
     setSelectedIp(null);
     setPinnedArcKey(null);
     setCycle(0);
-  }, [win]);
+    setAutoCycle(true);
+    reset();
+  }, [win, reset]);
 
   const data: GeoResponse | undefined = geoQ.data;
   const points = useMemo(() => data?.points ?? [], [data]);
@@ -182,12 +223,12 @@ export default function GeoPage() {
       .slice(0, MAX_DRAW_ARCS);
   }, [data]);
 
-  // 实时攻击流轮播：聚焦弧线按固定节奏切换（减少动效或仅 1 条时停止）
+  // 实时攻击流轮播：聚焦弧线按固定节奏切换（减少动效 / 仅 1 条 / 用户开始缩放平移后停止，可手动继续）
   useEffect(() => {
-    if (reduced || arcs.length <= 1) return undefined;
+    if (reduced || arcs.length <= 1 || !autoCycle) return undefined;
     const timer = window.setInterval(() => setCycle((c) => c + 1), 2800);
     return () => window.clearInterval(timer);
-  }, [reduced, arcs.length]);
+  }, [reduced, arcs.length, autoCycle]);
 
   const focusKey = useMemo(() => {
     if (arcs.length === 0) return null;
@@ -398,9 +439,19 @@ export default function GeoPage() {
               ) : null}
 
               <div
-                className="tj-geo-map relative min-h-0 flex-1 overflow-hidden"
+                ref={mapRef}
+                role="group"
+                tabIndex={0}
+                aria-label="离线世界地图：滚轮或双指缩放，拖拽平移，方向键平移，加减号缩放，0 复位。点击落点或弧线查看详情。"
+                data-zoom={percent}
+                data-motion={reduced ? 'off' : 'on'}
+                className="tj-geo-map tj-viewport relative min-h-0 flex-1 touch-none overflow-hidden outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
                 data-testid="geo-map"
+                onKeyDown={onKeyDown}
+                {...handlers}
                 onClick={(e) => {
+                  // 拖拽平移后的 click / 双击的第二下不当作“点空白清除选中”
+                  if (didPan() || e.detail > 1) return;
                   const target = e.target as Element | null;
                   if (target && typeof target.closest === 'function' && (target.closest('[data-geo-marker]') || target.closest('[data-geo-interactive]'))) {
                     return;
@@ -422,6 +473,10 @@ export default function GeoPage() {
                       <stop offset="100%" stopColor="var(--tj-bg-0)" stopOpacity="0" />
                     </radialGradient>
                   </defs>
+                  <g
+                    data-testid="geo-viewport"
+                    transform={`translate(${view.tx} ${view.ty}) scale(${view.k})`}
+                  >
                   <rect x={0} y={0} width={WORLD_VIEW_W} height={WORLD_VIEW_H} fill="url(#tj-geo-glow)" pointerEvents="none" />
 
                   {/* 经纬网 */}
@@ -452,6 +507,7 @@ export default function GeoPage() {
                       <g
                         key={key}
                         data-geo-interactive
+                        data-zoom-pan-ignore
                         className="tj-geo-arc-group"
                         style={{ cursor: 'pointer' }}
                         onClick={(e) => {
@@ -506,6 +562,7 @@ export default function GeoPage() {
                       <g
                         key={p.ip}
                         data-geo-marker
+                        data-zoom-pan-ignore
                         className="tj-geo-marker"
                         transform={`translate(${pos.x.toFixed(1)} ${pos.y.toFixed(1)})`}
                         tabIndex={0}
@@ -541,14 +598,31 @@ export default function GeoPage() {
                       </g>
                     );
                   })}
+                  </g>
                 </svg>
 
                 {!reduced ? <div className="tj-geo-scan" aria-hidden /> : null}
 
+                <div className="pointer-events-none absolute left-3 top-2 z-10 hidden font-mono text-[10px] text-ink-4 sm:block">
+                  滚轮 / 双指缩放 · 拖拽平移 · 双击放大 · 0 复位
+                </div>
+                <ViewportControls
+                  className="absolute right-2 top-2 z-20"
+                  percent={percent}
+                  onZoomIn={zoomIn}
+                  onZoomOut={zoomOut}
+                  onReset={reset}
+                  canZoomIn={canZoomIn}
+                  canZoomOut={canZoomOut}
+                  canReset={!isDefault}
+                  testIdPrefix="geo-viewport"
+                  showResetLabel={false}
+                />
+
                 {/* 空态（无落点且无弧线） */}
                 {!hasMapData ? (
                   <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-                    <div className="pointer-events-auto w-[440px] max-w-[82%] rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_86%,transparent)] backdrop-blur-sm" data-testid="geo-empty">
+                    <div className="pointer-events-auto w-[440px] max-w-[82%] rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_86%,transparent)] backdrop-blur-sm" data-testid="geo-empty" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
                       <ScreenEmpty icon={<Globe2 size={20} />} title={emptyMapTitle} description={emptyMapDesc} className="min-h-[190px]" />
                     </div>
                   </div>
@@ -557,6 +631,8 @@ export default function GeoPage() {
                 {/* 图例 */}
                 <div
                   className="absolute bottom-3 left-3 z-10 flex items-center gap-3 rounded-sm border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_82%,transparent)] px-2.5 py-1.5 text-[11px] text-ink-3 backdrop-blur"
+                  data-zoom-pan-ignore
+                  data-zoom-pan-wheel-ignore
                   onClick={(e) => e.stopPropagation()}
                 >
                   {(Object.keys(THREAT_META) as ThreatTone[]).map((t) => (
@@ -579,6 +655,8 @@ export default function GeoPage() {
                   <div
                     className="absolute bottom-3 right-3 z-10 w-[300px] rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_90%,transparent)] p-2.5 backdrop-blur-md"
                     data-testid="geo-focus-arc"
+                    data-zoom-pan-ignore
+                    data-zoom-pan-wheel-ignore
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -594,8 +672,19 @@ export default function GeoPage() {
                         >
                           恢复轮播
                         </button>
+                      ) : reduced ? (
+                        <span className="text-[10px] text-ink-4">按流量聚焦</span>
+                      ) : autoCycle ? (
+                        <span className="text-[10px] text-ink-4">自动轮播</span>
                       ) : (
-                        <span className="text-[10px] text-ink-4">{reduced ? '按流量聚焦' : '自动轮播'}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAutoCycle(true)}
+                          className="text-[10px] text-cyan-400 hover:underline focus-visible:outline-none"
+                          data-testid="geo-resume-carousel"
+                        >
+                          继续轮播
+                        </button>
                       )}
                     </div>
                     <div className="mt-1.5 flex items-center gap-1.5 text-[13px] text-ink-1">

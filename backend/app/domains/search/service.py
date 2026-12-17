@@ -635,18 +635,28 @@ def _run_scope(
 ) -> tuple[list[Any], int]:
     model = _MODELS[scope]
     conds = scope_conditions(scope, filters, start, end, tokens)
-    total = int(
-        db.execute(select(func.count()).select_from(model).where(*conds)).scalar_one() or 0
-    )
     stmt = (
-        select(model)
+        select(model, func.count().over().label("__scope_total"))
         .where(*conds)
         .order_by(*order_by_for(scope, sort))
         .limit(limit)
         .offset(offset)
     )
-    rows = list(db.execute(stmt).scalars().all())
-    return rows, total
+    # A window count reports the full filtered total in the same statement as
+    # the page rows, halving wildcard-search scans (one instead of COUNT +
+    # SELECT). SQLite evaluates windows before LIMIT/OFFSET, so the value is
+    # the true total, not the page size. Fall back only for out-of-range pages.
+    result = list(db.execute(stmt))
+    if result:
+        rows = [row[0] for row in result]
+        total = int(result[0][1] or 0)
+        return rows, total
+    if offset:
+        total = int(
+            db.execute(select(func.count()).select_from(model).where(*conds)).scalar_one() or 0
+        )
+        return [], total
+    return [], 0
 
 
 def _short_error(exc: BaseException) -> str:

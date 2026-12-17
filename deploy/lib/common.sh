@@ -367,15 +367,29 @@ prune_releases() {
   done < <(ls -1dt "$RELEASES_DIR"/*/ 2>/dev/null || true)
 }
 
-# 仅保留最近 N 个备份
+# 备份保留策略清理：委托 deploy/backup.py prune 执行（按类别数量 / 最大年龄 / 总大小）。
+# 用法: prune_backups [备份目录] [backup.py 路径] [额外保护的备份文件...]
+# 仅管理 backup_* / pre_upgrade_* / pre_restore_* 命名的本工具备份，绝不删除其它文件；
+# 永远保留最新一份备份、最新一份恢复安全备份与额外保护项。
+# 清理失败只告警，不影响备份/升级/恢复主流程（调用方无需再 || true）。
 prune_backups() {
-  local keep="${1:-10}" i=0 f
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    i=$((i + 1))
-    [ "$i" -le "$keep" ] && continue
-    rm -f "$f"
-  done < <(ls -1t "$BACKUPS_DIR"/*.tar.gz 2>/dev/null || true)
+  local dir="${1:-${BACKUPS_DIR:-}}" tool="${2:-}" out p
+  if [ "$#" -ge 2 ]; then shift 2; else shift "$#"; fi
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  if [ -z "$tool" ] || [ ! -f "$tool" ]; then
+    log_warn "跳过备份保留清理：找不到 backup.py（${tool:-未指定}）"
+    return 0
+  fi
+  local -a args=(prune --dir "$dir")
+  for p in "$@"; do
+    if [ -n "$p" ]; then args+=(--protect "$p"); fi
+  done
+  if ! out="$(python3 "$tool" "${args[@]}" 2>&1)"; then
+    log_warn "备份保留清理失败（不影响主流程）: $out"
+    return 0
+  fi
+  log_info "备份保留清理: $out"
+  return 0
 }
 
 # 把 Windows 盘符路径（C:/...）转换为 POSIX 路径，避免 MSYS/GNU tar 把 "C:" 误判为远程主机；

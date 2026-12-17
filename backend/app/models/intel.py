@@ -16,6 +16,8 @@ class Ioc(TimestampMixin, Base):
         Index("ix_iocs_ioc_type", "ioc_type"),
         Index("ix_iocs_is_active", "is_active"),
         Index("ix_iocs_last_hit_at", "last_hit_at"),
+        Index("ix_iocs_updated_at", "updated_at"),
+        Index("ix_iocs_last_seen_id", "last_seen", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

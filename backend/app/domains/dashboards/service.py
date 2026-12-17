@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core import (
@@ -235,28 +235,58 @@ def clear_cache(prefix: str | None = None) -> None:
 
 
 def _db_stamp(db: Session) -> str:
-    parts: list[Any] = []
+    """Cheap data-version fingerprint used as part of the snapshot cache key.
+
+    Uses MAX(pk) + MAX(time column) per table instead of COUNT(*): both are
+    index-backed lookups, whereas COUNT(*) scanned every row of the big tables
+    on each dashboard request (T81: ~200 ms per table at 200k alerts).
+    """
     pairs = (
-        (Alert, Alert.updated_at),
-        (Incident, Incident.updated_at),
-        (Flow, Flow.start_time),
-        (Asset, Asset.updated_at),
-        (Ioc, Ioc.updated_at),
-        (RecoveredFile, RecoveredFile.first_seen),
-        (ProbeNode, ProbeNode.updated_at),
-        (AttackChain, AttackChain.updated_at),
+        (Alert, Alert.id, Alert.updated_at),
+        (Incident, Incident.id, Incident.updated_at),
+        (Flow, Flow.id, Flow.start_time),
+        (Asset, Asset.id, Asset.updated_at),
+        (Ioc, Ioc.id, Ioc.updated_at),
+        (RecoveredFile, RecoveredFile.id, RecoveredFile.first_seen),
+        (ProbeNode, ProbeNode.node_id, ProbeNode.updated_at),
+        (AttackChain, AttackChain.id, AttackChain.updated_at),
     )
-    for model, col in pairs:
+    # One UNION ALL statement instead of eight round-trips. Each branch uses
+    # index-backed MAX() lookups, and the literal ordinal keeps results stable.
+    branches = [
+        select(literal(idx), func.max(pk_col), func.max(col)).select_from(model)
+        for idx, (model, pk_col, col) in enumerate(pairs)
+    ]
+    try:
+        rows = db.execute(union_all(*branches)).all()
+        stamps = {int(row[0]): [
+            str(row[1]) if row[1] is not None else "",
+            str(row[2]) if row[2] is not None else "",
+        ] for row in rows}
+        parts = [stamps.get(idx, ["", ""]) for idx in range(len(pairs))]
+    except Exception:
         try:
-            row = db.execute(select(func.count(), func.max(col))).first()
-            parts.append([int(row[0] or 0) if row else 0, str(row[1]) if row and row[1] is not None else ""])
+            db.rollback()
         except Exception:
-            try:
-                db.rollback()
-            except Exception:
-                pass
-            parts.append(["err", ""])
+            pass
+        parts = [["err", ""] for _ in pairs]
     return hashlib.md5(json.dumps(parts, default=str).encode("utf-8")).hexdigest()
+
+
+def _cache_key(endpoint: str, params: dict[str, Any], stamp: str) -> str:
+    """Build the snapshot cache key.
+
+    Named relative windows (1h/6h/24h/...) are anchored to ``now`` at build
+    time, so their absolute ``start``/``end`` change on every request. Those
+    boundaries are dropped from the key so repeated polls share one snapshot
+    until the TTL expires or the data stamp changes. Custom absolute ranges
+    keep their boundaries (distinct ranges must never share a snapshot).
+    """
+    normalized = dict(params)
+    if normalized.get("window") in WINDOW_SECONDS:
+        normalized.pop("start", None)
+        normalized.pop("end", None)
+    return endpoint + ":" + json.dumps(normalized, sort_keys=True, default=str) + ":" + stamp
 
 
 def _cached(
@@ -272,7 +302,7 @@ def _cached(
         stamp = _db_stamp(db)
     except Exception:
         return builder()
-    key = endpoint + ":" + json.dumps(params, sort_keys=True, default=str) + ":" + stamp
+    key = _cache_key(endpoint, params, stamp)
     now = time.monotonic()
     with _CACHE_LOCK:
         hit = _CACHE.get(key)
@@ -1487,72 +1517,52 @@ def _realtime_traffic_stats(
     db: Session, start_dt: Any, end_dt: Any
 ) -> tuple[int, int, int, Any]:
     """Aggregate flows started inside [start_dt, end_dt) plus latest flow time."""
+    # Single statement: the window aggregate plus a scalar MAX(start_time)
+    # (answered from ix_flows_start_time without scanning the table).
+    latest_flow_at = select(func.max(Flow.start_time)).scalar_subquery()
     row = db.execute(
         select(
             func.count(Flow.id),
             func.coalesce(func.sum(Flow.bytes_total), 0),
             func.coalesce(func.sum(Flow.packets_total), 0),
+            latest_flow_at,
         ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
     ).one()
     flows = int(row[0] or 0)
     bytes_total = int(row[1] or 0)
     packets_total = int(row[2] or 0)
-    latest_flow_at = db.scalar(select(func.max(Flow.start_time)))
-    return flows, bytes_total, packets_total, latest_flow_at
+    return flows, bytes_total, packets_total, row[3]
 
 
 def _realtime_threat_stats(
     db: Session, start_dt: Any, end_dt: Any
 ) -> tuple[dict[str, int], Any]:
     """Threat counters: new-in-window alerts/incidents and current active state."""
-    time_cond = (Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
-    alerts_new = int(
-        db.scalar(select(func.count()).select_from(Alert).where(*time_cond)) or 0
-    )
-    alerts_critical_new = int(
-        db.scalar(
-            select(func.count())
-            .select_from(Alert)
-            .where(*time_cond, Alert.severity == "critical")
-        )
-        or 0
-    )
-    alerts_high_new = int(
-        db.scalar(
-            select(func.count())
-            .select_from(Alert)
-            .where(*time_cond, Alert.severity == "high")
-        )
-        or 0
-    )
-    alerts_open_critical = int(
-        db.scalar(
-            select(func.count())
-            .select_from(Alert)
-            .where(
-                Alert.status.in_(OPEN_ALERT_STATUSES),
-                Alert.severity == "critical",
-            )
-        )
-        or 0
-    )
-    incidents_active = int(
-        db.scalar(
-            select(func.count())
-            .select_from(Incident)
-            .where(Incident.status.in_(ACTIVE_INCIDENT_STATUSES))
-        )
-        or 0
-    )
-    incidents_new = int(
-        db.scalar(
-            select(func.count())
-            .select_from(Incident)
-            .where(Incident.first_seen >= start_dt, Incident.first_seen < end_dt)
-        )
-        or 0
-    )
-    latest_alert_at = db.scalar(select(func.max(Alert.first_seen)))
+    # Two conditional aggregates replace the old six statements: one scan of
+    # alerts for window/current counters + MAX, one scan of incidents.
+    in_window = and_(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+    alert_row = db.execute(
+        select(
+            func.coalesce(func.sum(case((in_window, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(in_window, Alert.severity == "critical"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(in_window, Alert.severity == "high"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(Alert.status.in_(OPEN_ALERT_STATUSES), Alert.severity == "critical"), 1), else_=0)), 0),
+            func.max(Alert.first_seen),
+        ).select_from(Alert)
+    ).one()
+    alerts_new = int(alert_row[0] or 0)
+    alerts_critical_new = int(alert_row[1] or 0)
+    alerts_high_new = int(alert_row[2] or 0)
+    alerts_open_critical = int(alert_row[3] or 0)
+    latest_alert_at = alert_row[4]
+    incident_row = db.execute(
+        select(
+            func.coalesce(func.sum(case((Incident.status.in_(ACTIVE_INCIDENT_STATUSES), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(Incident.first_seen >= start_dt, Incident.first_seen < end_dt), 1), else_=0)), 0),
+        ).select_from(Incident)
+    ).one()
+    incidents_active = int(incident_row[0] or 0)
+    incidents_new = int(incident_row[1] or 0)
     counts = {
         "alerts_new": alerts_new,
         "alerts_critical_new": alerts_critical_new,

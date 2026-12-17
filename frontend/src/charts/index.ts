@@ -1,6 +1,6 @@
 // 图表封装统一出口（ECharts 5 按需引入 + 溯澜主题 #2FB6D9 开头的固定色序）
 export { EChart, echarts } from './EChart';
-export type { EChartProps, EChartClickParams, TjChartOption } from './EChart';
+export type { EChartProps, EChartClickParams, EChartInstance, TjChartOption } from './EChart';
 export { TrendChart, withAlpha } from './TrendChart';
 export type { TrendChartProps, TrendSeriesDef, TrendRow } from './TrendChart';
 export { SeverityDonut } from './SeverityDonut';

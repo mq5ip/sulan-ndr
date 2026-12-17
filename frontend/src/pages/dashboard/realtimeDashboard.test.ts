@@ -6,6 +6,10 @@ import {
   formatFlowsPerMinute,
   formatPacketsBrief,
 } from '@/pages/screen/realtime';
+import { REALTIME_STATUS_QUERY_KEY } from '@/pages/screen/components/RealtimeStatusBar';
+import { dashboardInvalidationKeys } from './realtimeDashboard';
+
+const keyJson = (keys: readonly (readonly unknown[])[]) => keys.map((key) => JSON.stringify(key));
 
 function query(state: { data?: unknown; status?: string; errorUpdateCount?: number }) {
   return { state };
@@ -56,6 +60,21 @@ describe('dashboardOverviewQueryInterval：由查询状态推导', () => {
     expect(dashboardOverviewQueryInterval('realtime', query({ data: { refresh_after_ms: 3000 }, status: 'error', errorUpdateCount: 2 }), { hidden: false })).toBe(12_000);
     expect(dashboardOverviewQueryInterval('realtime', query({ data: { refresh_after_ms: 3000 }, status: 'success' }), { hidden: true })).toBe(false);
     expect(dashboardOverviewQueryInterval('24h', query({ data: {}, status: 'success' }), { hidden: true })).toBe(false);
+  });
+});
+
+describe('WS 失效粒度：实时总览与低频服务分离', () => {
+  it('实时窗口只失效总览与实时状态，不触碰 services', () => {
+    const keys = keyJson(dashboardInvalidationKeys('realtime'));
+    expect(keys).toContain(JSON.stringify(['screen', 'dashboard', 'overview']));
+    expect(keys).toContain(JSON.stringify(REALTIME_STATUS_QUERY_KEY));
+    expect(keys.some((key) => key.includes('services'))).toBe(false);
+  });
+
+  it('非实时窗口只失效实时状态，总览保持 30s 轮询语义', () => {
+    const keys = keyJson(dashboardInvalidationKeys('24h'));
+    expect(keys).toEqual([JSON.stringify(REALTIME_STATUS_QUERY_KEY)]);
+    expect(keys.some((key) => key.includes('overview'))).toBe(false);
   });
 });
 

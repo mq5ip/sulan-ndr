@@ -645,6 +645,8 @@
 | GET | `/assets/{id}/profile` | viewer+ | 资产画像：`{asset, risk:{risk_score, risk_level, factors:[{factor, weight, detail}]}, alerts:{total, open, by_severity, recent:[...≤10]}, incidents:{total, recent:[...≤5]}, flows:{total_24h, bytes_in_24h, bytes_out_24h, top_peers:[{ip, bytes, count}≤10]}, logs:{total_24h?, recent:[...≤5]}, files:[{id, filename, sha256, av_verdict, first_seen}≤10], iocs:[{ioc_id, ioc_type, value, threat_type, last_hit_at}≤10], timeline:[{time, kind, title, ref_type?, ref_id?}≤30], generated_at}`。无数据返回空数组/0，不 404（资产不存在才 404）。 |
 | GET | `/assets/stats` | viewer+ | `{total, by_status:{...}, by_device_type:[{device_type, count}], by_importance:{...}, by_risk_level:{...}, internal, external, new_24h, top_risky:[{id, ip, hostname, risk_score, risk_level, alert_count}≤10], discovered_candidates_pending}`。 |
 
+**性能说明（t3）**：`GET /assets` 的风险刷新对同页资产共用一次受限批量上下文（按资产 IP/ID 约束 alerts/incidents/iocs），响应字段与分页语义不变。
+
 ### 10.1 导入导出
 
 | 方法 | 路径 | 权限 | 说明 |
@@ -704,6 +706,8 @@
 }
 ```
 item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, src_port, dst_ip, dst_port, protocol, app_protocol, direction, start_time, end_time, duration_ms, packets_total, bytes_total, src_asset_id, dst_asset_id, src_country?, dst_country?, risk_score, alert_count, http:{host?,uri?,method?,status_code?,user_agent?}, metadata:{sni?,domain?}`，无 http/metadata 则省略或 null）；TlsSummary 同 /capture/tls 列表项；FileSummary 同 /capture/files 列表项；LogSummary 同 /logs/entries 列表项；AlertSummary 同 /alerts 列表项（无 evidence）；IocSummary 同 /intel/iocs 列表项。items 按各组默认时间倒序。`total` = 各组 total 之和。`degraded`：某组查询超时/出错时 true，并在 `groups.<name>.error` 给短错误信息（该组 items=[]，total=0）——整体仍 200。`took_ms` 为服务端耗时。**性能**：单组查询上限（如超时 2s/sqlite 中文搜索用 LIKE 子串；不需要全文索引，数据量演示级；对 `logs.message` 搜索 LIKE 可接受）。
+
+**性能说明（t3）**：每个 scope 的 `total` 与分页 items 由同一条窗口聚合查询返回（`count(*) OVER()`），首空页直接返回 total=0，仅越界 offset 才回退到单独 COUNT； 时间/index 范围过滤使用 `(时间字段, id)` 复合索引。响应键、分页参数与 LIKE 子串匹配语义均不变。
 
 **响应单 scope**（`scope=flows` 等）：
 ```json
@@ -765,6 +769,8 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 | POST | `/alerts/{id}/escalate` | analyst+ | `{title?, summary?, severity?, incident_id?, note?}` → 201（新建事件）或 200（加入已有事件）`{alert, incident, incident_created: bool}`。已有 `incident_id` 且无 `incident_id` 指定 → 409 `details.reason="already_escalated", existing_incident_id`；指定已有 `incident_id` → 关联该事件；未指定 → 新建 Incident（`title=alert.title` 或入参，`severity=alert.severity` 或入参，`src_ip/dst_ip/asset` 取自告警，`affected_asset_ids` 合并，`alert_count=1`，`first_seen=last_seen=alert.last_seen`，`timeline` 写一条 `event_type="alert"` 链接事件，告警 `incident_id` 更新，`incident_uid` 生成）；写审计；发布 `incident.created`（新）或 `incident.updated`。`incident_created` 区分。 |
 | POST | `/alerts/bulk-update` | analyst+ | `{ids:[int] (1–500), status?, assignee_id?, false_positive?, note?}` → 200 `{updated, errors:[{id, message}]}`。同 PATCH 校验逐条；不存在的 id 入 errors；返回排序后的 ids。 |
 | GET | `/alerts/stats` | viewer+ | 过滤 `start`/`end`（按 last_seen，默认最近 24h）→ `{total, by_severity:{...}, by_status:{...}, by_source:[{source, count}], by_engine:[{engine, count}], open, unassigned, escalated, false_positive, new_24h, resolved_24h, mttr_seconds?, timeline:[{bucket, count, by_severity?}]}`。 |
+
+**性能说明（t3）**：`GET /alerts` 与 `GET /incidents` 的筛选、排序与分页在 SQL 侧完成（不使用 Python 全量排序切片），时间/状态/ID 过滤由复合索引支撑；响应键与过滤语义不变。
 
 **状态枚举/展示**：`new`（新）、`acknowledged`（已确认）、`investigating`（调查中）、`resolved`（已解决）、`closed`（已关闭）、`false_positive`（误报）。
 
@@ -838,6 +844,8 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 **GET `/dashboards/realtime-status`**（viewer+，只读、不写审计、不新增表、永不 5xx）：`{generated_at, refresh_after_ms:3000, status:"live"|"degraded", degraded_reasons:[string], capture:{status, ready, degraded_reasons, active_task?, interface?, last_packet_at?, recent_packets, receiving, live_tasks}, websocket:{available, connections}, probes:{online, total}, traffic:{flows, bytes, packets, bytes_per_second, packets_per_second, flows_per_minute}, threats:{alerts_new, alerts_critical_new, alerts_high_new, alerts_open_critical, incidents_active, incidents_new}, latest_alert_at, latest_flow_at}`。固定窗口 `[now-60s, now)`；速率 = 窗口计数 / 60 秒，保留 2 位小数。`status="live"` 仅当 `capture.ready=true` 且 websocket 协议可用且无 `database_error`/`traffic_query_error`/`threats_query_error`；`capture` 复用 `capture.capture_health`，`websocket.available` 来自 `websocket_runtime_info()`（协议库可用性），`connections` 为当前 WS 连接数；`probes`/`traffic`/`threats` 查询异常时该项归零并追加降级原因（`database_error`、`health_error`、`websocket_unavailable`、`websocket_error`、`traffic_query_error`、`threats_query_error`），HTTP 仍 200。`latest_alert_at`/`latest_flow_at` 无数据为 `null`，不伪造。
 
 **大屏刷新约定**：前端大屏每 15–30s 轮询对应端点 + WS 增量触发重拉（alerts/incidents 事件到达时 debounce 5s 重拉）；`stats.tick`（约 5s）只更新轻量 KPI（`alerts_last_hour, active_incidents, probes_online, flows_per_sec, generated_at`），不替代全量快照。realtime 模式建议按 `refresh_after_ms`（3000ms）轮询，并以 `GET /dashboards/realtime-status` 的 `status`/`degraded_reasons` 决定是否降级展示。
+
+**性能说明（t3）**：非 realtime 快照缓存 TTL 由 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 10，`0` 关闭）控制；相对窗口（1h/6h/24h/...）的 `start`/`end` 不进入缓存键，绝对时间窗保持独立键。数据版本戳由一条 UNION ALL 查询计算，realtime 请求始终绕过缓存；`GET /dashboards/realtime-status` 的流量/威胁聚合由 9 条语句合并为 3 条（流量 1 + 告警/事件各 1），其余健康/探针查询与响应字段不变。详见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 ---
 

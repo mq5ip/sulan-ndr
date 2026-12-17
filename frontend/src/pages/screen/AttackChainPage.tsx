@@ -22,7 +22,9 @@ import { cn } from '@/lib/cn';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
 import type { AttackChainEdge, AttackChainNode, IncidentRecord } from '@/types/ops';
 import type { ScreenWindow } from '@/types/screen';
-import { useScreenLive, useScreenWindow } from './hooks';
+import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
+import { useZoomPan } from './useZoomPan';
+import { ViewportControls } from './components/ViewportControls';
 import { screenQueryRefetchInterval, screenWindowRange, withAbortSignal } from './realtime';
 import { phaseColor, phaseLabel, severityHex, truncateText } from './utils';
 import {
@@ -278,43 +280,68 @@ function GraphView({
   onSelectNode: (key: string) => void;
 }) {
   const visiblePhase = (key: string) => !selectedPhase || layout.byKey.get(key)?.phaseKey === selectedPhase;
-  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const reduced = usePrefersReducedMotion();
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const {
+    view,
+    dims,
+    percent,
+    zoomIn,
+    zoomOut,
+    reset,
+    focusOn,
+    onKeyDown,
+    handlers,
+    canZoomIn,
+    canZoomOut,
+    isDefault,
+  } = useZoomPan({
+    contentWidth: layout.width,
+    contentHeight: layout.height,
+    minZoom: 1,
+    maxZoom: 4,
+    containerRef: viewportRef,
+  });
 
-  // 选中节点（点击阶段泳道、切换事件或图内点击）时，将路径图横向滚动到该节点附近
+  // 选中节点（点击阶段筛选、切换事件或图内点击）时，把该节点移到视口中心。
+  // 视口状态只在这里因“选中变化 / 视口尺寸变化”被定位；数据刷新本身不会重置用户的缩放与平移。
+  const lastFocusRef = useRef<string | null>(null);
   useEffect(() => {
-    const scroller = scrollerRef.current;
-    if (!scroller || !selectedNodeKey) return;
+    if (!selectedNodeKey) {
+      lastFocusRef.current = null;
+      return;
+    }
     const target = layout.byKey.get(selectedNodeKey);
     if (!target) return;
-    const maxScroll = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-    if (maxScroll <= 0) return;
-    const left = Math.max(0, Math.min(maxScroll, target.x - scroller.clientWidth / 2 + NODE_W / 2));
-    const reduce =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (typeof scroller.scrollTo === 'function') {
-      scroller.scrollTo({ left, behavior: reduce ? 'auto' : 'smooth' });
-    } else {
-      scroller.scrollLeft = left;
-    }
-  }, [selectedNodeKey, layout]);
+    if (!(dims.viewportWidth > 0) || !(dims.viewportHeight > 0)) return;
+    const focusKey = selectedNodeKey + '@' + Math.round(dims.viewportWidth) + 'x' + Math.round(dims.viewportHeight);
+    if (lastFocusRef.current === focusKey) return;
+    lastFocusRef.current = focusKey;
+    focusOn(target.x, target.y);
+  }, [selectedNodeKey, layout, dims.viewportWidth, dims.viewportHeight, focusOn]);
 
   return (
-    <div
-      ref={scrollerRef}
-      className="tj-screen-scroll flex min-h-0 flex-1 items-center overflow-x-auto px-2 py-1"
-      data-testid="attack-chain-graph"
-    >
-      <svg
-        role="img"
-        aria-label="攻击链路径图：节点按 Kill Chain 阶段分列，连线表示攻击推进关系"
-        width={layout.width}
-        height="100%"
-        viewBox={'0 0 ' + layout.width + ' ' + layout.height}
-        preserveAspectRatio="xMidYMid meet"
-        className="mx-auto h-full shrink-0"
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-motion={reduced ? 'off' : 'on'}>
+      <div
+        ref={viewportRef}
+        role="group"
+        aria-label="攻击链路径图：节点按 Kill Chain 阶段分列，连线表示攻击推进关系。拖拽平移，滚轮或双指缩放，方向键平移，加减号缩放，0 复位。"
+        tabIndex={0}
+        data-testid="attack-chain-graph"
+        data-zoom={view.k.toFixed(3)}
+        data-pan-x={Math.round(view.tx)}
+        data-pan-y={Math.round(view.ty)}
+        className="tj-viewport tj-screen-scroll relative min-h-0 flex-1 touch-none select-none overflow-hidden outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
+        onKeyDown={onKeyDown}
+        {...handlers}
       >
+        <svg
+          role="img"
+          aria-label="攻击链路径图：节点按 Kill Chain 阶段分列，连线表示攻击推进关系"
+          width="100%"
+          height="100%"
+          className="block h-full w-full"
+        >
         <defs>
           <marker id="tj-ac-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
             <path d="M 0 0 L 8 4 L 0 8 Z" fill="color-mix(in srgb, var(--tj-sev-info) 72%, transparent)" />
@@ -327,6 +354,7 @@ function GraphView({
           </marker>
         </defs>
 
+        <g data-testid="attack-chain-viewport" transform={'translate(' + String(view.tx) + ' ' + String(view.ty) + ') scale(' + String(view.k) + ')'}>
         {layout.columns.map((col, i) => {
           const dim = selectedPhase != null && selectedPhase !== col.key;
           const phaseIdx = KILL_CHAIN_PHASES.findIndex((p) => p.key === col.key);
@@ -387,7 +415,7 @@ function GraphView({
               strokeWidth={active ? 1.7 : 1.1}
               strokeOpacity={dim ? 0.2 : active ? 1 : 0.66}
               markerEnd={'url(#' + marker + ')'}
-              className="tj-ac-edge"
+              className={cn('tj-ac-edge', active && !reduced && 'tj-ac-edge--flow')}
               data-testid="attack-chain-edge"
             />
           );
@@ -414,6 +442,7 @@ function GraphView({
               key={p.key}
               data-testid="attack-chain-node"
               data-node-key={p.key}
+              data-zoom-pan-ignore
               transform={'translate(' + String(p.x - NODE_W / 2) + ', ' + String(p.y - NODE_H / 2) + ')'}
               className="tj-ac-node"
               role="button"
@@ -500,7 +529,25 @@ function GraphView({
             </g>
           );
         })}
+        </g>
       </svg>
+        <div className="pointer-events-none absolute bottom-1.5 left-3 z-10 hidden font-mono text-[10px] text-ink-4 sm:block">
+          滚轮 / 双指缩放 · 拖拽平移 · 双击放大 · 点击节点查看证据 · 0 复位
+        </div>
+      </div>
+      <div className="absolute right-2 top-2 z-20">
+        <ViewportControls
+          percent={percent}
+          onZoomIn={zoomIn}
+          onZoomOut={zoomOut}
+          onReset={reset}
+          canZoomIn={canZoomIn}
+          canZoomOut={canZoomOut}
+          canReset={!isDefault}
+          testIdPrefix="attack-chain-viewport"
+          showResetLabel={false}
+        />
+      </div>
     </div>
   );
 }

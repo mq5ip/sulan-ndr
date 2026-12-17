@@ -252,3 +252,89 @@ html[data-reduce-motion='true'] .tj-live-dot {
     transition: none;
   }
 }
+
+/* ---------- T81：缩放/平移画布与克制的实时动效 ---------- */
+.tj-viewport-shell {
+  touch-action: none;
+  outline: none;
+}
+.tj-viewport-shell:focus-visible {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tj-cyan-500) 65%, transparent);
+}
+.tj-viewport-controls {
+  box-shadow: 0 8px 24px -18px var(--tj-shadow-color);
+}
+
+.tj-scan-overlay {
+  background: radial-gradient(ellipse 55% 32% at 50% 0%, color-mix(in srgb, var(--tj-cyan-500) 6%, transparent), transparent 72%);
+}
+.tj-scan-overlay__beam {
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  top: -2px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--tj-cyan-500) 78%, transparent), transparent);
+  box-shadow: 0 0 14px 1px color-mix(in srgb, var(--tj-cyan-500) 22%, transparent);
+  animation: tj-scan-beam 7.5s linear infinite;
+  opacity: 0;
+}
+@keyframes tj-scan-beam {
+  0% { transform: translateY(0); opacity: 0; }
+  10% { opacity: 0.7; }
+  88% { opacity: 0.7; }
+  100% { transform: translateY(560px); opacity: 0; }
+}
+
+.tj-ac-edge--flow {
+  stroke-dasharray: 6 10;
+  opacity: 0.95;
+  animation: tj-ac-edge-flow 1.1s linear infinite;
+}
+@keyframes tj-ac-edge-flow {
+  to { stroke-dashoffset: -32; }
+}
+
+.tj-screen-detail {
+  background: color-mix(in srgb, var(--tj-bg-0) 74%, transparent);
+}
+.tj-screen-detail__panel {
+  animation: tj-screen-detail-in 180ms ease-out 1;
+}
+.tj-screen-detail__body {
+  min-height: 420px;
+}
+@keyframes tj-screen-detail-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-scan-overlay__beam,
+  .tj-ac-edge--flow,
+  .tj-screen-detail__panel {
+    animation: none;
+  }
+  .tj-scan-overlay__beam {
+    opacity: 0.22;
+    transform: translateY(240px);
+  }
+  .tj-ac-edge--flow {
+    stroke-dasharray: none;
+    opacity: 0.9;
+  }
+}
+
+html[data-reduce-motion='true'] .tj-scan-overlay__beam,
+html[data-reduce-motion='true'] .tj-ac-edge--flow,
+html[data-reduce-motion='true'] .tj-screen-detail__panel {
+  animation: none;
+}
+html[data-reduce-motion='true'] .tj-scan-overlay__beam {
+  opacity: 0.22;
+  transform: translateY(240px);
+}
+html[data-reduce-motion='true'] .tj-ac-edge--flow {
+  stroke-dasharray: none;
+  opacity: 0.9;
+}

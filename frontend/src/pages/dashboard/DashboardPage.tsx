@@ -51,13 +51,13 @@ import {
 import { useWsEvent, useWsStatus } from '@/realtime/hooks';
 import { usePrefersReducedMotion, useScreenWindow } from '@/pages/screen/hooks';
 import { dashboardOverviewQueryInterval, REALTIME_WINDOW } from '@/pages/screen/realtime';
-import { REALTIME_STATUS_QUERY_KEY } from '@/pages/screen/components/RealtimeStatusBar';
 import { SCREEN_WINDOWS, type ScreenWindow } from '@/types/screen';
 import { formatBytes, formatCompactNumber, formatDateTime, formatNumber, formatRelativeTime } from '@/lib/format';
 import { asArray, asRecord } from '@/lib/arrays';
 import { cn } from '@/lib/cn';
 import { DashboardRealtimeStatus } from './DashboardRealtimeStatus';
 import { DashboardOverviewFreshness } from './DashboardOverviewFreshness';
+import { dashboardInvalidationKeys } from './realtimeDashboard';
 
 interface LiveTick {
   alerts_last_hour?: number;
@@ -172,11 +172,9 @@ export default function DashboardPage() {
       invTimer.current = window.setTimeout(() => {
         invTimer.current = null;
         // 仅实时窗口由 WS 事件驱动总览失效；非实时窗口按 30s 轮询（T78：切到 24h 后不再被 stats.tick 拉成 3–5s 刷新）
-        if (winRef.current === REALTIME_WINDOW) {
-          void qc.invalidateQueries({ queryKey: ['screen', 'dashboard'] });
+        for (const queryKey of dashboardInvalidationKeys(winRef.current)) {
+          void qc.invalidateQueries({ queryKey });
         }
-        // 实时状态区（告警新增/活跃事件/采集状态）与总览同步失效，不等待下一次 3s 轮询。
-        void qc.invalidateQueries({ queryKey: REALTIME_STATUS_QUERY_KEY });
       }, 900);
     },
   );

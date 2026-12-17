@@ -56,6 +56,8 @@ import {
   ScreenSkeleton,
   ScreenWindowSwitch,
 } from './components/ScreenUI';
+import { DetailViewIcon } from './components/ViewportControls';
+import { ScreenDetailDialog } from './components/ScreenDetailDialog';
 import { ScreenChart, chartRenderMode } from './components/ScreenChart';
 import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
 import { buildTrafficTrendOption } from './overviewTrafficOption';
@@ -513,12 +515,13 @@ export default function OverviewPage() {
   const severityData = overview?.severity_distribution ?? [];
   const severityEmpty = severityData.length === 0 || severityData.every((s) => !s.count);
   const [selectedSeverity, setSelectedSeverity] = useState<Severity | null>(null);
+  const [detailPanel, setDetailPanel] = useState<'traffic' | 'trend' | null>(null);
 
   const wsRealTime = wsStatus === 'connected';
   const isReleaseEdition = useIsReleaseEdition();
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="overview-page">
+    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="overview-page" data-motion={reduced ? 'off' : 'on'}>
       <ScreenHeader
         eyebrow="SCREEN · 01 / OVERVIEW"
         title="态势总览"
@@ -706,7 +709,21 @@ export default function OverviewPage() {
               subtitle={`均速 ${formatBytes(avgRate)}/s`}
               className="flex-[1.25]"
               bodyClassName="min-h-0 flex-1 px-1.5 pb-1.5"
-              actions={<ScreenBadge tone="cyan">字节 · 会话</ScreenBadge>}
+              actions={
+                <div className="flex items-center gap-2">
+                  <ScreenBadge tone="cyan">字节 · 会话</ScreenBadge>
+                  <button
+                    type="button"
+                    aria-label="放大查看流量趋势"
+                    title="详细查看流量趋势"
+                    data-testid="overview-traffic-detail-open"
+                    onClick={() => setDetailPanel('traffic')}
+                    className="inline-flex h-6 items-center gap-1 rounded-sm border border-line-1 px-1.5 text-caption text-ink-3 transition-colors hover:border-line-2 hover:text-cyan-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
+                  >
+                    <DetailViewIcon /> 详细
+                  </button>
+                </div>
+              }
               error={trafficError}
               onRetry={() => void trafficQ.refetch()}
               retrying={trafficQ.isFetching}
@@ -726,6 +743,18 @@ export default function OverviewPage() {
               eyebrow="ALERT / INCIDENT TREND"
               className="flex-[0.85]"
               bodyClassName="min-h-0 flex-1 px-1.5 pb-1.5"
+              actions={
+                <button
+                  type="button"
+                  aria-label="放大查看告警与事件趋势"
+                  title="详细查看告警与事件趋势"
+                  data-testid="overview-trend-detail-open"
+                  onClick={() => setDetailPanel('trend')}
+                  className="inline-flex h-6 items-center gap-1 rounded-sm border border-line-1 px-1.5 text-caption text-ink-3 transition-colors hover:border-line-2 hover:text-cyan-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
+                >
+                  <DetailViewIcon /> 详细
+                </button>
+              }
               data-testid="overview-trend-panel"
             >
               <ScreenChart
@@ -844,6 +873,41 @@ export default function OverviewPage() {
           </div>
         </div>
       )}
+
+      <ScreenDetailDialog
+        open={detailPanel === 'traffic'}
+        title="流量趋势 · 详细查看"
+        eyebrow="TRAFFIC TREND / DETAIL"
+        onClose={() => setDetailPanel(null)}
+        testId="overview-traffic-detail"
+        panelClassName="max-w-[1320px]"
+      >
+        <ScreenChart
+          option={trafficOption}
+          height={520}
+          loading={trafficQ.isLoading && !traffic}
+          empty={!traffic || (traffic.timeline?.length ?? 0) === 0}
+          emptyText="时间窗内暂无流量数据"
+          ariaLabel="流量趋势图（详细查看）"
+        />
+      </ScreenDetailDialog>
+      <ScreenDetailDialog
+        open={detailPanel === 'trend'}
+        title="告警与事件趋势 · 详细查看"
+        eyebrow="ALERT / INCIDENT TREND / DETAIL"
+        onClose={() => setDetailPanel(null)}
+        testId="overview-trend-detail"
+        panelClassName="max-w-[1320px]"
+      >
+        <ScreenChart
+          option={trendOption}
+          height={520}
+          loading={loadingOverview}
+          empty={!overview || (overview.trends?.length ?? 0) === 0}
+          emptyText="时间窗内暂无告警趋势"
+          ariaLabel="告警与事件趋势图（详细查看）"
+        />
+      </ScreenDetailDialog>
     </div>
   );
 }

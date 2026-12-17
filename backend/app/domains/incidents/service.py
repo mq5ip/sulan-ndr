@@ -913,20 +913,56 @@ def _ts(dt: Any) -> float:
     return d.timestamp() if d is not None else 0.0
 
 
+def _incident_order_by(sort: str | None) -> tuple[Any, ...]:
+    """SQL ORDER BY equivalent of ``_incident_sort_key``.
+
+    Every ordering ends with ``id DESC`` so it is deterministic and can be
+    served by composite indexes such as ix_incidents_last_seen_id.
+    """
+    sort = (sort or "-last_seen").strip()
+    if sort == "-risk_score":
+        return (Incident.risk_score.desc(), Incident.last_seen.desc(), Incident.id.desc())
+    if sort == "-severity":
+        rank = case(SEVERITY_RANK, value=func.lower(Incident.severity), else_=-1)
+        return (rank.desc(), Incident.last_seen.desc(), Incident.id.desc())
+    if sort == "-first_seen":
+        return (Incident.first_seen.desc(), Incident.id.desc())
+    return (Incident.last_seen.desc(), Incident.id.desc())
+
+
 def list_incidents(db: Session, params: PageParams, filters: dict[str, Any]) -> dict[str, Any]:
     conds = _incident_conditions(filters)
-    rows = list(db.execute(select(Incident).where(*conds)).scalars().all())
     asset_id = filters.get("asset_id")
-    if asset_id not in (None, ""):
-        target = int(asset_id)
-        rows = [r for r in rows if target in [int(x) for x in (r.affected_asset_ids or []) if str(x).isdigit()]]
     tag = filters.get("tag")
-    if tag not in (None, ""):
-        rows = [r for r in rows if str(tag) in [str(t) for t in (r.tags or [])]]
-    rows.sort(key=_incident_sort_key(filters.get("sort")))
-    total = len(rows)
-    start_idx = params.offset
-    page_rows = rows[start_idx:start_idx + params.page_size]
+    order_by = _incident_order_by(filters.get("sort"))
+    if asset_id in (None, "") and tag in (None, ""):
+        # SQL path: indexed ORDER BY + LIMIT/OFFSET and a COUNT, instead of
+        # loading every Incident row into the ORM and sorting in Python.
+        total = int(
+            db.scalar(select(func.count()).select_from(Incident).where(*conds)) or 0
+        )
+        page_rows = list(
+            db.execute(
+                select(Incident)
+                .where(*conds)
+                .order_by(*order_by)
+                .offset(params.offset)
+                .limit(params.page_size)
+            ).scalars().all()
+        )
+    else:
+        # JSON-list filters (affected_asset_ids / tags) are still evaluated in
+        # Python; ordering is done in SQL so the resulting order is unchanged.
+        rows = list(
+            db.execute(select(Incident).where(*conds).order_by(*order_by)).scalars().all()
+        )
+        if asset_id not in (None, ""):
+            target = int(asset_id)
+            rows = [r for r in rows if target in [int(x) for x in (r.affected_asset_ids or []) if str(x).isdigit()]]
+        if tag not in (None, ""):
+            rows = [r for r in rows if str(tag) in [str(t) for t in (r.tags or [])]]
+        total = len(rows)
+        page_rows = rows[params.offset:params.offset + params.page_size]
     items = [incident_summary(r) for r in page_rows]
     return page_response(items, total, params.page, params.page_size)
 

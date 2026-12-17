@@ -26,6 +26,12 @@ class Alert(TimestampMixin, Base):
         Index("ix_alerts_status_created", "status", "created_at"),
         Index("ix_alerts_type", "alert_type"),
         Index("ix_alerts_probe_id", "probe_id"),
+        # perf indexes (t3): window filters, keyset pagination, cache stamp
+        Index("ix_alerts_first_seen", "first_seen"),
+        Index("ix_alerts_first_seen_id", "first_seen", "id"),
+        Index("ix_alerts_last_seen_id", "last_seen", "id"),
+        Index("ix_alerts_updated_at", "updated_at"),
+        Index("ix_alerts_status_severity", "status", "severity"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
