@@ -14,6 +14,7 @@ import {
   formatOptionalNumber,
   formatProbes,
   formatTrafficBrief,
+  isHistoricalScreenQueryKey,
   isScreenWindow,
   normalizeRefreshMs,
   realtimeBackoffMs,
@@ -23,6 +24,7 @@ import {
   resolveScreenWindow,
   screenQueryRefetchInterval,
   screenWindowRange,
+  shouldScreenSoftRefresh,
   withAbortSignal,
 } from './realtime';
 import type { RealtimeStatusResponse } from '@/types/screen';
@@ -332,5 +334,25 @@ describe('T61 0 值与缺失值严格区分', () => {
     expect(brief.alertsNew).toBe('0');
     expect(brief.latestAlert).toBe('—');
     expect(buildRealtimeBrief(null).statusLabel).toBe('—');
+  });
+});
+
+describe('screen soft refresh: historical windows are not invalidated every 15s', () => {
+  it('treats non-realtime screen window keys as historical', () => {
+    expect(isHistoricalScreenQueryKey(['screen', 'overview', '24h'])).toBe(true);
+    expect(isHistoricalScreenQueryKey(['screen', 'geo', '1h'])).toBe(true);
+    expect(isHistoricalScreenQueryKey(['screen', 'topology', 'realtime'])).toBe(false);
+    expect(isHistoricalScreenQueryKey(['screen', 'overview'])).toBe(false);
+    expect(isHistoricalScreenQueryKey(['alerts', 'list', '24h'])).toBe(false);
+  });
+
+  it('keeps realtime/status and non-screen prefixes refreshing, skips historical screen windows', () => {
+    expect(shouldScreenSoftRefresh(['screen', 'overview', 'realtime'])).toBe(true);
+    expect(shouldScreenSoftRefresh(['screen', 'realtime-status'])).toBe(true);
+    expect(shouldScreenSoftRefresh(['alerts', 'latest'])).toBe(true);
+    expect(shouldScreenSoftRefresh(['screen', 'overview', '24h'])).toBe(false);
+    expect(shouldScreenSoftRefresh(['screen', 'traffic', '7d'])).toBe(false);
+    expect(shouldScreenSoftRefresh(['screen', 'geo', '24h'])).toBe(false);
+    expect(shouldScreenSoftRefresh(['other', 'x'])).toBe(false);
   });
 });

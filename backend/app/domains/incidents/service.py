@@ -728,41 +728,22 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
     if start_dt >= end_dt:
         raise ValidationAppError("时间范围非法", {"field": "start", "reason": "invalid_time_range"})
 
-    rows = list(
-        db.execute(
-            select(Alert).where(Alert.last_seen >= start_dt, Alert.last_seen < end_dt)
-        ).scalars().all()
-    )
-    total = len(rows)
-    by_severity = {s: 0 for s in SEVERITIES}
-    by_status = {s: 0 for s in ALERT_STATUSES}
-    sources: dict[str, int] = {}
-    engines: dict[str, int] = {}
-    open_count = unassigned = escalated = fp_count = new_24h = resolved_24h = 0
-    resolution_seconds: list[float] = []
-    day_ago = now - timedelta(hours=24)
-    for a in rows:
-        by_severity[a.severity] = by_severity.get(a.severity, 0) + 1
-        by_status[a.status] = by_status.get(a.status, 0) + 1
-        sources[a.source or "unknown"] = sources.get(a.source or "unknown", 0) + 1
-        engines[a.engine or "unknown"] = engines.get(a.engine or "unknown", 0) + 1
-        if a.status in OPEN_ALERT_STATUSES:
-            open_count += 1
-        if a.assignee_id is None:
-            unassigned += 1
-        if a.incident_id is not None:
-            escalated += 1
-        if a.status == "false_positive" or a.false_positive:
-            fp_count += 1
-        first_seen = ensure_utc(a.first_seen) or ensure_utc(a.created_at)
-        if first_seen is not None and first_seen >= day_ago:
-            new_24h += 1
-        resolved_at = ensure_utc(a.resolved_at)
-        if a.status == "resolved" and resolved_at is not None:
-            if resolved_at >= day_ago:
-                resolved_24h += 1
-            if first_seen is not None and resolved_at >= first_seen:
-                resolution_seconds.append((resolved_at - first_seen).total_seconds())
+    # Project only the scalar columns needed for the aggregates. Loading full
+    # ORM Alert rows pulled the large evidence/tags JSON blobs for every alert,
+    # making /alerts/stats take ~20s on real hosts with a few thousand alerts.
+    stmt = select(
+        Alert.severity,
+        Alert.status,
+        Alert.source,
+        Alert.engine,
+        Alert.assignee_id,
+        Alert.incident_id,
+        Alert.false_positive,
+        Alert.first_seen,
+        Alert.created_at,
+        Alert.resolved_at,
+        Alert.last_seen,
+    ).where(Alert.last_seen >= start_dt, Alert.last_seen < end_dt)
 
     span = (end_dt - start_dt).total_seconds()
     step = _bucket_seconds(span)
@@ -773,8 +754,51 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
         buckets[cursor] = {"bucket": to_iso(cursor), "count": 0, "by_severity": {}}
         cursor = cursor + timedelta(seconds=step)
         guard += 1
-    for a in rows:
-        ts = ensure_utc(a.last_seen)
+
+    total = 0
+    by_severity = {s: 0 for s in SEVERITIES}
+    by_status = {s: 0 for s in ALERT_STATUSES}
+    sources: dict[str, int] = {}
+    engines: dict[str, int] = {}
+    open_count = unassigned = escalated = fp_count = new_24h = resolved_24h = 0
+    resolution_seconds: list[float] = []
+    day_ago = now - timedelta(hours=24)
+    for (
+        severity,
+        status,
+        source,
+        engine,
+        assignee_id,
+        incident_id,
+        false_positive,
+        first_seen_raw,
+        created_at_raw,
+        resolved_at_raw,
+        last_seen_raw,
+    ) in db.execute(stmt):
+        total += 1
+        by_severity[severity] = by_severity.get(severity, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+        sources[source or "unknown"] = sources.get(source or "unknown", 0) + 1
+        engines[engine or "unknown"] = engines.get(engine or "unknown", 0) + 1
+        if status in OPEN_ALERT_STATUSES:
+            open_count += 1
+        if assignee_id is None:
+            unassigned += 1
+        if incident_id is not None:
+            escalated += 1
+        if status == "false_positive" or false_positive:
+            fp_count += 1
+        first_seen = ensure_utc(first_seen_raw) or ensure_utc(created_at_raw)
+        if first_seen is not None and first_seen >= day_ago:
+            new_24h += 1
+        resolved_at = ensure_utc(resolved_at_raw)
+        if status == "resolved" and resolved_at is not None:
+            if resolved_at >= day_ago:
+                resolved_24h += 1
+            if first_seen is not None and resolved_at >= first_seen:
+                resolution_seconds.append((resolved_at - first_seen).total_seconds())
+        ts = ensure_utc(last_seen_raw)
         if ts is None:
             continue
         key = _bucket_start(ts, step)
@@ -783,7 +807,7 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
             bucket = {"bucket": to_iso(key), "count": 0, "by_severity": {}}
             buckets[key] = bucket
         bucket["count"] += 1
-        bucket["by_severity"][a.severity] = bucket["by_severity"].get(a.severity, 0) + 1
+        bucket["by_severity"][severity] = bucket["by_severity"].get(severity, 0) + 1
     timeline = [buckets[k] for k in sorted(buckets.keys())]
 
     return {

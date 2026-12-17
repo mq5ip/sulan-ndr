@@ -12,6 +12,41 @@ def test_model_table_count_unchanged() -> None:
     assert len(Base.metadata.tables) == 61
 
 
+def test_flow_covering_indexes_support_geo_and_topology_queries() -> None:
+    """Geo/topology historical dashboards scan the index without per-row table lookups."""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    insp = inspect(engine)
+    names = {ix["name"] for ix in insp.get_indexes("flows")}
+    assert {"ix_flows_geo_cover", "ix_flows_topology_cover"}.issubset(names)
+    with engine.connect() as conn:
+        plan = "\n".join(
+            str(row[-1])
+            for row in conn.execute(
+                text(
+                    "EXPLAIN QUERY PLAN SELECT src_ip, dst_ip, sum(bytes_total), count(id) "
+                    "FROM flows WHERE start_time >= :s AND start_time < :e GROUP BY src_ip, dst_ip"
+                ),
+                {"s": "2026-01-01", "e": "2026-01-02"},
+            )
+        )
+        assert "COVERING INDEX ix_flows_geo_cover" in plan, plan
+        topo_plan = "\n".join(
+            str(row[-1])
+            for row in conn.execute(
+                text(
+                    "EXPLAIN QUERY PLAN SELECT src_ip, dst_ip, protocol, app_protocol, direction, "
+                    "sum(bytes_total), sum(packets_total), count(id), sum(alert_count), min(start_time), min(id) "
+                    "FROM flows WHERE start_time >= :s AND start_time < :e "
+                    "GROUP BY src_ip, dst_ip, protocol, app_protocol, direction"
+                ),
+                {"s": "2026-01-01", "e": "2026-01-02"},
+            )
+        )
+        assert "COVERING INDEX ix_flows_topology_cover" in topo_plan, topo_plan
+    engine.dispose()
+
+
 def test_perf_indexes_are_declared_and_migration_recreates_missing() -> None:
     """New databases ship the composite indexes; old ones get them on startup."""
     engine = create_engine("sqlite://")

@@ -14,6 +14,7 @@ import { findRoute, resolveActiveNav, screenNavRoutes } from '@/app/routes';
 import { normalizeSeverity, severityLabel } from '@/components/domain/SeverityBadge';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { useScreenTts } from '@/pages/screen/hooks';
+import { shouldScreenSoftRefresh } from '@/pages/screen/realtime';
 import { ScreenRealtimeStatusBar } from '@/pages/screen/components/RealtimeStatusBar';
 import { UpdateNoticeChip } from '@/components/UpdateNotice';
 import '@/pages/screen/screen.css';
@@ -149,7 +150,7 @@ export default function ScreenLayout() {
       setSyncing(true);
       try {
         await queryClient.invalidateQueries({
-          predicate: (q) => SCREEN_REFRESH_PREFIXES.includes(String(q.queryKey[0] ?? '')),
+          predicate: (q) => shouldScreenSoftRefresh(q.queryKey, SCREEN_REFRESH_PREFIXES),
         });
       } finally {
         if (!cancelled) {

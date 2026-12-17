@@ -128,7 +128,7 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
     "recovered_files": ("ix_recovered_files_first_seen", "ix_recovered_files_first_seen_id"),
     "iocs": ("ix_iocs_updated_at", "ix_iocs_last_seen_id"),
     "assets": ("ix_assets_updated_at",),
-    "flows": ("ix_flows_start_time_id",),
+    "flows": ("ix_flows_start_time_id", "ix_flows_geo_cover", "ix_flows_topology_cover"),
     "dns_records": ("ix_dns_records_query_time_id",),
     "tls_sessions": ("ix_tls_sessions_handshake_time_id",),
     "log_entries": ("ix_log_entries_event_time_id",),

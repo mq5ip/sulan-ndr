@@ -26,6 +26,21 @@ export function isScreenWindow(raw: unknown): raw is ScreenWindow {
   return typeof raw === 'string' && SCREEN_WINDOWS.some((w) => w.key === raw);
 }
 
+/**
+ * 是否为携带非实时时间窗（1h/6h/24h/7d/30d）的大屏历史查询。
+ * 大屏 history 查询按请求耗时可达 10s+，15s 软刷新会反复打断/重取它们；这类查询由切窗与手动刷新负责。
+ */
+export function isHistoricalScreenQueryKey(queryKey: readonly unknown[]): boolean {
+  if (queryKey[0] !== 'screen') return false;
+  return queryKey.some((part, idx) => idx > 0 && typeof part === 'string' && isScreenWindow(part) && part !== REALTIME_WINDOW);
+}
+
+/** 大屏 15s 软刷新谓词：保留各前缀刷新，但跳过历史时间窗的 screen 查询（仅实时窗口与状态查询自动刷新）。 */
+export function shouldScreenSoftRefresh(queryKey: readonly unknown[], prefixes: readonly string[] = ['screen', 'stats', 'alerts', 'incidents', 'dashboard']): boolean {
+  if (isHistoricalScreenQueryKey(queryKey)) return false;
+  return prefixes.includes(String(queryKey[0] ?? ''));
+}
+
 /** 把后端的 refresh_after_ms 归一化到 [2s, 10s]；缺失/非法回落 3000ms。 */
 export function normalizeRefreshMs(raw: unknown, fallback = REALTIME_POLL_FALLBACK_MS): number {
   const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;

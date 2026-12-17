@@ -90,6 +90,15 @@ class Flow(TimestampMixin, Base):
         Index("ix_flows_bytes_total", "bytes_total"),
         Index("ix_flows_risk_score", "risk_score"),
         Index("ix_flows_capture_task_id", "capture_task_id"),
+        # Covering indexes for the 24h/7d/30d Geo & Topology dashboards: SQLite
+        # can answer the GROUP BY from the index without touching the huge
+        # flows table for every row.
+        Index("ix_flows_geo_cover", "start_time", "src_ip", "dst_ip", "bytes_total"),
+        Index(
+            "ix_flows_topology_cover",
+            "start_time", "src_ip", "dst_ip", "protocol", "app_protocol",
+            "direction", "bytes_total", "packets_total", "alert_count",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

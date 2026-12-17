@@ -110,3 +110,11 @@
 | 表数量 | 60 | 60（T81 当时；当前 61，含 `app_signatures`） |
 
 API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/docs/API.md` 增加 t3 性能说明，未删除/重命名任何响应键或参数。
+
+## 8. v1.0.12 真机长窗口修复（2026-12-18）
+
+- **数据戳排除 raw flows**：`_db_stamp` 不再纳入 `flows`，避免采集持续写入使 24h/7d TTL 快照永不命中；alert/incident/asset 变更即时失效，flow 类结果按 TTL（默认 10s）刷新。
+- **覆盖索引**：`ix_flows_geo_cover(start_time,src_ip,dst_ip,bytes_total)` 与 `ix_flows_topology_cover(start_time,src_ip,dst_ip,protocol,app_protocol,direction,bytes_total,packets_total,alert_count)`，让 geo/topology 24h 聚合走覆盖索引、避免逐行回表；旧库启动自动 `CREATE INDEX IF NOT EXISTS`。
+- **告警统计只读标量列**：`/alerts/stats` 不再 `select(Alert)` 载入 evidence/tags 等大 JSON，仅投影聚合列；响应字段与语义不变。
+- **前端历史窗静默**：`ScreenLayout` 15s 软刷新跳过非 realtime 的 `screen` 查询，消除 24H overview 每 15s 重取；real-time 3s 轮询不变。
+- **验证边界**：本地回归（dashboard/cache/索引/告警统计/前端 typecheck+vitest+build）通过；真实主机耗时待 v1.0.12 升级后复验，不将本地合成数据结果视为生产 SLA。

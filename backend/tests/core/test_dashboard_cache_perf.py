@@ -65,6 +65,53 @@ def test_cached_snapshot_hits_within_ttl_and_realtime_bypasses(monkeypatch, db_s
     dashboards.clear_cache("perf-test:")
 
 
+def test_db_stamp_ignores_raw_flows_but_tracks_mutated_entities(db_session) -> None:
+    """Raw flows are inserted continuously by capture; including them in the
+    cache stamp made 24h/7d TTL snapshots unreachable and re-ran heavy scans on
+    every poll. Alert/incident/asset mutations must still invalidate at once."""
+    statements, listener = _record_statements()
+    try:
+        stamp = dashboards._db_stamp(db_session)
+    finally:
+        event.remove(engine, "before_cursor_execute", listener)
+    assert len(stamp) == 32
+    union = next(s for s in statements if "UNION ALL" in s.upper())
+    lowered = union.lower()
+    assert " from flows" not in lowered
+    assert "from alerts" in lowered
+    assert "from incidents" in lowered
+    assert "from assets" in lowered
+
+
+def test_cached_snapshot_hits_with_stable_stamp_and_misses_when_entities_change(
+    monkeypatch, db_session
+) -> None:
+    monkeypatch.setattr(dashboards, "cache_ttl", lambda: 60.0)
+    stamps = {"n": 0}
+
+    def bumping_stamp(db):
+        return f"stamp-{stamps['n']}"
+
+    monkeypatch.setattr(dashboards, "_db_stamp", bumping_stamp)
+    dashboards.clear_cache("perf-test:")
+    calls = {"n": 0}
+
+    def build():
+        calls["n"] += 1
+        return {"value": calls["n"]}
+
+    params = {"window": "24h", "start": "old", "end": "older"}
+    first = dashboards._cached(db_session, "perf-test:overview", params, build)
+    second = dashboards._cached(db_session, "perf-test:overview", params, build)
+    assert first == second == {"value": 1}
+    assert calls["n"] == 1
+    stamps["n"] += 1
+    third = dashboards._cached(db_session, "perf-test:overview", params, build)
+    assert third == {"value": 2}
+    assert calls["n"] == 2
+    dashboards.clear_cache("perf-test:")
+
+
 def test_realtime_threat_stats_uses_two_aggregate_statements(db_session) -> None:
     """Six separate COUNT/MAX queries collapse to one alert + one incident statement."""
     end = utcnow()

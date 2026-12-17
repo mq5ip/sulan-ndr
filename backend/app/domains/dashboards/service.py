@@ -314,10 +314,14 @@ def _db_stamp(db: Session) -> str:
     index-backed lookups, whereas COUNT(*) scanned every row of the big tables
     on each dashboard request (T81: ~200 ms per table at 200k alerts).
     """
+    # Raw Flow rows are intentionally excluded: capture inserts flows
+    # continuously, so including them changed the stamp every second and made
+    # TTL snapshots for 24h/7d Geo/Topology/Overview unreachable. Flow-based
+    # endpoints still refresh at the cache TTL; alert/incident/asset mutations
+    # still invalidate immediately.
     pairs = (
         (Alert, Alert.id, Alert.updated_at),
         (Incident, Incident.id, Incident.updated_at),
-        (Flow, Flow.id, Flow.start_time),
         (Asset, Asset.id, Asset.updated_at),
         (Ioc, Ioc.id, Ioc.updated_at),
         (RecoveredFile, RecoveredFile.id, RecoveredFile.first_seen),
