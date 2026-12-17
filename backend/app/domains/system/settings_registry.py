@@ -55,6 +55,8 @@ SETTINGS_REGISTRY: tuple[SettingDef, ...] = (
     # --- retention ---
     SettingDef("retention.flow_days", 30, "int", "retention", "流记录保留天数", min=1, max=365),
     SettingDef("retention.pcap_days", 7, "int", "retention", "PCAP 保留天数", min=1, max=365),
+    SettingDef("retention.pcap_max_mb", 20480, "int", "retention", "PCAP 总容量上限（MB，0=不限；超限按最旧优先清理）", min=0, max=1048576),
+    SettingDef("retention.pcap_disk_max_percent", 85, "int", "retention", "数据盘使用率阈值（%，达到后清理最旧 PCAP 至低于阈值 5 个百分点）", min=50, max=95),
     SettingDef("retention.log_days", 30, "int", "retention", "日志保留天数", min=1, max=365),
     SettingDef("retention.alert_days", 180, "int", "retention", "告警保留天数", min=7, max=3650),
     SettingDef("retention.file_days", 30, "int", "retention", "还原文件保留天数", min=1, max=365),

@@ -20,12 +20,16 @@ def test_get_settings_lists_registry(client, admin_headers, viewer_headers):
     assert by_key["site.name"]["value"] == SETTINGS_BY_KEY["site.name"].default
     assert by_key["signature.ids_version"]["readonly"] is True
     assert by_key["retention.flow_days"]["min"] == 1 and by_key["retention.flow_days"]["max"] == 365
+    assert by_key["retention.pcap_max_mb"]["value"] == 20480
+    assert by_key["retention.pcap_max_mb"]["min"] == 0 and by_key["retention.pcap_max_mb"]["max"] == 1048576
+    assert by_key["retention.pcap_disk_max_percent"]["value"] == 85
+    assert by_key["retention.pcap_disk_max_percent"]["min"] == 50 and by_key["retention.pcap_disk_max_percent"]["max"] == 95
     assert "response.protected_targets" in by_key
 
     # category filter
     r = client.get("/api/v1/system/settings?category=retention", headers=admin_headers)
     assert r.status_code == 200
-    assert r.json()["total"] == 6
+    assert r.json()["total"] == 8
     assert all(i["category"] == "retention" for i in r.json()["items"])
 
     r = client.get("/api/v1/system/settings?category=nope", headers=admin_headers)
@@ -83,6 +87,19 @@ def test_update_settings_validation(client, admin_headers):
     # out of range
     r = client.put("/api/v1/system/settings", headers=admin_headers, json={"items": [{"key": "security.session.access_minutes", "value": 1}]})
     assert r.status_code == 422
+    # PCAP quota boundaries: 0 disables the capacity cap; disk threshold is 50-95.
+    r = client.put("/api/v1/system/settings", headers=admin_headers, json={"items": [{"key": "retention.pcap_max_mb", "value": -1}]})
+    assert r.status_code == 422
+    r = client.put("/api/v1/system/settings", headers=admin_headers, json={"items": [{"key": "retention.pcap_disk_max_percent", "value": 49}]})
+    assert r.status_code == 422
+    r = client.put("/api/v1/system/settings", headers=admin_headers, json={"items": [{"key": "retention.pcap_disk_max_percent", "value": 96}]})
+    assert r.status_code == 422
+    r = client.put(
+        "/api/v1/system/settings",
+        headers=admin_headers,
+        json={"items": [{"key": "retention.pcap_max_mb", "value": 0}, {"key": "retention.pcap_disk_max_percent", "value": 95}]},
+    )
+    assert r.status_code == 200, r.text
     # bool must not be accepted as int
     r = client.put("/api/v1/system/settings", headers=admin_headers, json={"items": [{"key": "retention.flow_days", "value": True}]})
     assert r.status_code == 422

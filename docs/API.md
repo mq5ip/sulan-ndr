@@ -1511,6 +1511,8 @@ POST /api/v1/ai/providers
 | security.confirm_token_ttl_seconds | int | 120 | 30–600 | 确认令牌 TTL |
 | retention.flow_days | int | 30 | 1–365 | 流保留 |
 | retention.pcap_days | int | 7 | 1–365 | PCAP 保留 |
+| retention.pcap_max_mb | int | 20480 | 0–1048576（0=不限） | PCAP 总容量上限（MB）；超限时按创建时间最旧优先删除未被告警/攻击链引用的 PCAP（`capture.pcap_quota` 每 30s 检查，`capture.retention` 每 6h 也会执行） |
+| retention.pcap_disk_max_percent | int | 85 | 50–95 | 数据盘使用率达到该百分比时，清理最旧 PCAP 至低于阈值 5 个百分点（滞回）；引用中的证据 PCAP 始终保留 |
 | retention.log_days | int | 30 | 1–365 | 日志保留 |
 | retention.alert_days | int | 180 | 7–3650 | 告警保留 |
 | retention.file_days | int | 30 | 1–365 | 还原文件保留 |

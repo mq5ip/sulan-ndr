@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -42,6 +43,8 @@ BUSY_DELETE_STATUSES = ("pending", "running", "paused")
 STARTABLE_STATUSES = ("pending", "stopped")
 _LIVE_CHUNK_PACKETS = 200
 _LIVE_FLUSH_SECONDS = 3.0
+_PCAP_DISK_HYSTERESIS_PERCENT = 5
+_pcap_quota_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -2000,68 +2003,178 @@ def _setting_int(db: Session, key: str, default: int) -> int:
         return int(default)
 
 
-def run_retention() -> dict[str, int]:
-    """Scheduler job: apply flow/PCAP/file retention policies."""
-    removed = {"flows": 0, "pcaps": 0, "files": 0}
-    now = utcnow()
-    stale_paths: list[str] = []
+def _data_disk_usage() -> tuple[int, int, float] | None:
+    """Return (total_bytes, used_bytes, used_percent) for the data disk, or None."""
     try:
-        with session_scope() as db:
-            flow_days = _setting_int(db, "retention.flow_days", 30)
-            pcap_days = _setting_int(db, "retention.pcap_days", 7)
-            file_days = _setting_int(db, "retention.file_days", 30)
+        probe = storage.data_dir()
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        usage = shutil.disk_usage(str(probe))
+        total = int(usage.total)
+        used = int(usage.used)
+        percent = (used / total * 100.0) if total > 0 else 0.0
+        return total, used, percent
+    except OSError:
+        return None
 
-            if flow_days > 0:
-                cutoff = now - timedelta(days=flow_days)
-                old_flow_ids = list(db.scalars(select(Flow.id).where(Flow.start_time < cutoff)).all())
-                if old_flow_ids:
-                    db.execute(update(DnsRecord).where(DnsRecord.flow_id.in_(old_flow_ids)).values(flow_id=None))
-                    db.execute(update(TlsSession).where(TlsSession.flow_id.in_(old_flow_ids)).values(flow_id=None))
-                    db.execute(update(RecoveredFile).where(RecoveredFile.flow_id.in_(old_flow_ids)).values(flow_id=None))
-                    db.execute(delete(Flow).where(Flow.id.in_(old_flow_ids)))
-                    removed["flows"] = len(old_flow_ids)
 
-            if pcap_days > 0:
-                cutoff = now - timedelta(days=pcap_days)
-                ref_alerts = set(db.scalars(select(Alert.pcap_file_id).where(Alert.pcap_file_id.is_not(None))).all())
-                ref_nodes = set(db.scalars(select(AttackChainNode.ref_id).where(AttackChainNode.ref_type == "pcap", AttackChainNode.ref_id.is_not(None))).all())
-                old_pcaps = db.scalars(select(PcapFile).where(PcapFile.created_at < cutoff)).all()
-                for pf in old_pcaps:
-                    if pf.id in ref_alerts or str(pf.id) in ref_nodes:
-                        continue
-                    if pf.related_alert_id or pf.related_incident_id:
-                        continue
-                    path = pf.storage_path
-                    db.delete(pf)
-                    db.flush()
-                    others = db.scalar(select(func.count()).select_from(PcapFile).where(PcapFile.storage_path == path))
-                    if not others:
-                        stale_paths.append(path)
-                    removed["pcaps"] += 1
+def _pcap_is_referenced(pf: PcapFile, ref_alerts: set[int], ref_nodes: set[str]) -> bool:
+    if pf.id in ref_alerts or str(pf.id) in ref_nodes:
+        return True
+    return bool(pf.related_alert_id or pf.related_incident_id)
 
-            if file_days > 0:
-                cutoff = now - timedelta(days=file_days)
-                ref_files = set(db.scalars(select(Alert.file_id).where(Alert.file_id.is_not(None))).all())
-                old_files = db.scalars(select(RecoveredFile).where(RecoveredFile.created_at < cutoff)).all()
-                for rf in old_files:
-                    if rf.id in ref_files:
-                        continue
-                    path = rf.storage_path
-                    db.delete(rf)
-                    db.flush()
-                    others = db.scalar(select(func.count()).select_from(RecoveredFile).where(RecoveredFile.storage_path == path))
-                    if not others:
-                        stale_paths.append(path)
-                    removed["files"] += 1
-            db.commit()
-    except Exception:
-        logger.exception("capture retention run failed")
-        raise
+
+def _pcap_refs(db: Session) -> tuple[set[int], set[str]]:
+    ref_alerts = set(db.scalars(select(Alert.pcap_file_id).where(Alert.pcap_file_id.is_not(None))).all())
+    ref_nodes = set(
+        db.scalars(
+            select(AttackChainNode.ref_id).where(
+                AttackChainNode.ref_type == "pcap", AttackChainNode.ref_id.is_not(None)
+            )
+        ).all()
+    )
+    return ref_alerts, ref_nodes
+
+
+def _delete_pcap_row(db: Session, pf: PcapFile, stale_paths: list[str]) -> None:
+    path = pf.storage_path
+    db.delete(pf)
+    db.flush()
+    others = db.scalar(select(func.count()).select_from(PcapFile).where(PcapFile.storage_path == path))
+    if not others:
+        stale_paths.append(path)
+
+
+def _apply_pcap_quota(
+    db: Session,
+    ref_alerts: set[int],
+    ref_nodes: set[str],
+    removed: dict[str, int],
+    stale_paths: list[str],
+    pending_free_bytes: int = 0,
+) -> None:
+    """Enforce total PCAP size cap and data-disk usage threshold (oldest first)."""
+    max_mb = _setting_int(db, "retention.pcap_max_mb", 20480)
+    disk_max = _setting_int(db, "retention.pcap_disk_max_percent", 85)
+    if max_mb <= 0 and disk_max <= 0:
+        return
+    total_pcap = int(db.scalar(select(func.coalesce(func.sum(PcapFile.size_bytes), 0))) or 0)
+    need = 0
+    if max_mb > 0:
+        need = max(0, total_pcap - max_mb * 1024 * 1024)
+    usage = _data_disk_usage()
+    if usage is not None and disk_max > 0:
+        total_disk, used_disk, percent = usage
+        if percent >= disk_max:
+            effective_used = max(0, used_disk - max(0, pending_free_bytes))
+            target_percent = max(0.0, float(disk_max - _PCAP_DISK_HYSTERESIS_PERCENT))
+            target_used = int(total_disk * target_percent / 100.0)
+            need = max(need, max(0, effective_used - target_used))
+    if need <= 0:
+        return
+    candidates = db.scalars(select(PcapFile).order_by(PcapFile.created_at.asc(), PcapFile.id.asc())).all()
+    freed = 0
+    deleted = 0
+    for pf in candidates:
+        if freed >= need:
+            break
+        if _pcap_is_referenced(pf, ref_alerts, ref_nodes):
+            continue
+        size = max(int(pf.size_bytes or 0), 0)
+        _delete_pcap_row(db, pf, stale_paths)
+        freed += size
+        deleted += 1
+    removed["pcaps"] += deleted
+    if deleted:
+        logger.info("pcap quota removed %d file(s), freed ~%d bytes (need %d)", deleted, freed, need)
+    if freed < need:
+        logger.warning(
+            "pcap quota could not free enough space: need=%d freed=%d (referenced or insufficient pcap files)",
+            need,
+            freed,
+        )
+
+
+def _delete_stale_paths(stale_paths: Iterable[str]) -> None:
     for path in stale_paths:
         try:
             storage.delete_stored_file(path)
         except Exception:
             logger.warning("retention could not delete stored file %s", path, exc_info=True)
+
+
+def run_retention() -> dict[str, int]:
+    """Scheduler job: apply flow/PCAP/file retention policies and PCAP quotas."""
+    removed = {"flows": 0, "pcaps": 0, "files": 0}
+    now = utcnow()
+    stale_paths: list[str] = []
+    with _pcap_quota_lock:
+        try:
+            with session_scope() as db:
+                flow_days = _setting_int(db, "retention.flow_days", 30)
+                pcap_days = _setting_int(db, "retention.pcap_days", 7)
+                file_days = _setting_int(db, "retention.file_days", 30)
+
+                if flow_days > 0:
+                    cutoff = now - timedelta(days=flow_days)
+                    old_flow_ids = list(db.scalars(select(Flow.id).where(Flow.start_time < cutoff)).all())
+                    if old_flow_ids:
+                        db.execute(update(DnsRecord).where(DnsRecord.flow_id.in_(old_flow_ids)).values(flow_id=None))
+                        db.execute(update(TlsSession).where(TlsSession.flow_id.in_(old_flow_ids)).values(flow_id=None))
+                        db.execute(update(RecoveredFile).where(RecoveredFile.flow_id.in_(old_flow_ids)).values(flow_id=None))
+                        db.execute(delete(Flow).where(Flow.id.in_(old_flow_ids)))
+                        removed["flows"] = len(old_flow_ids)
+
+                ref_alerts, ref_nodes = _pcap_refs(db)
+                age_freed = 0
+                if pcap_days > 0:
+                    cutoff = now - timedelta(days=pcap_days)
+                    old_pcaps = db.scalars(select(PcapFile).where(PcapFile.created_at < cutoff)).all()
+                    for pf in old_pcaps:
+                        if _pcap_is_referenced(pf, ref_alerts, ref_nodes):
+                            continue
+                        age_freed += max(int(pf.size_bytes or 0), 0)
+                        _delete_pcap_row(db, pf, stale_paths)
+                        removed["pcaps"] += 1
+
+                _apply_pcap_quota(db, ref_alerts, ref_nodes, removed, stale_paths, pending_free_bytes=age_freed)
+
+                if file_days > 0:
+                    cutoff = now - timedelta(days=file_days)
+                    ref_files = set(db.scalars(select(Alert.file_id).where(Alert.file_id.is_not(None))).all())
+                    old_files = db.scalars(select(RecoveredFile).where(RecoveredFile.created_at < cutoff)).all()
+                    for rf in old_files:
+                        if rf.id in ref_files:
+                            continue
+                        path = rf.storage_path
+                        db.delete(rf)
+                        db.flush()
+                        others = db.scalar(select(func.count()).select_from(RecoveredFile).where(RecoveredFile.storage_path == path))
+                        if not others:
+                            stale_paths.append(path)
+                        removed["files"] += 1
+                db.commit()
+        except Exception:
+            logger.exception("capture retention run failed")
+            raise
+    _delete_stale_paths(stale_paths)
+    return removed
+
+
+def run_pcap_quota() -> dict[str, int]:
+    """Scheduler job: enforce PCAP total size cap and data-disk usage threshold."""
+    removed = {"pcaps": 0}
+    stale_paths: list[str] = []
+    with _pcap_quota_lock:
+        try:
+            with session_scope() as db:
+                ref_alerts, ref_nodes = _pcap_refs(db)
+                _apply_pcap_quota(db, ref_alerts, ref_nodes, removed, stale_paths)
+                db.commit()
+        except Exception:
+            logger.exception("capture pcap quota enforcement failed")
+            raise
+    _delete_stale_paths(stale_paths)
     return removed
 
 
@@ -2069,5 +2182,7 @@ def ensure_scheduler_jobs() -> None:
     try:
         if not scheduler.has_job("capture.retention"):
             scheduler.register("capture.retention", run_retention, 6 * 3600, initial_delay=600)
+        if not scheduler.has_job("capture.pcap_quota"):
+            scheduler.register("capture.pcap_quota", run_pcap_quota, 30, initial_delay=5)
     except Exception:  # pragma: no cover
         logger.exception("failed to register capture retention job")

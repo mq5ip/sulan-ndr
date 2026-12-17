@@ -59,7 +59,8 @@
 - PCAP 上传：校验/解析摘要，限制 `capture.max_upload_mb`（超限 413），相同 SHA256 返回已有记录（`200` + `duplicate:true`）；删除被告警或攻击链节点引用的 PCAP 返回 `409 CONFLICT` 与 `details.references`。
 - 切片：`GET /capture/flows/{id}/pcap` 按流生成切片 PCAP（`source=slice`、`related_flow_id`）；`service.slice_alert_pcap` 供告警/事件链路按流/五元组/时间窗切片（`related_alert_id`、`related_incident_id`）。
 - 事件：通过 `publish_after_commit` 发布 `flow.created`、`dns.created`、`tls.created`、`file.recovered` 与任务状态事件 `capture.status`（`topic=capture`）；下游检测、日志、告警等域消费。
-- 留存：调度任务 `capture.retention` 周期依据 `retention.flow_days`（30）、`retention.pcap_days`（7）、`retention.file_days`（30）清理，保留仍被引用的 PCAP/文件。
+- 留存：调度任务 `capture.retention`（每 6 小时）依据 `retention.flow_days`（30）、`retention.pcap_days`（7）、`retention.file_days`（30）清理，保留仍被引用的 PCAP/文件。
+- PCAP 容量与磁盘水位控制：`capture.pcap_quota` 调度任务每 30 秒（启动后 5 秒首跑）检查 `retention.pcap_max_mb`（默认 20480MB，0=不限）与 `retention.pcap_disk_max_percent`（默认 85%，50–95）；总容量超限时按创建时间从旧到新删除 PCAP，数据盘使用率达到阈值时清理至低于阈值 5 个百分点（滞回，避免临界抖动），`capture.retention` 执行时也会运行同一配额逻辑。被告警（`Alert.pcap_file_id`）、攻击链节点（`AttackChainNode.ref_type="pcap"`）或 `related_alert_id`/`related_incident_id` 引用的 PCAP 始终跳过；释放不足时记录告警日志。删除顺序为先提交数据库事务再删除磁盘文件，同路径仍被其他 PCAP 记录引用时不删文件。
 
 ## 6. API 概览（前缀 `/api/v1/capture`）
 

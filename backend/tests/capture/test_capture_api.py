@@ -785,6 +785,7 @@ def test_loop_replay_pause_resume_stop_delete(client, analyst_headers, viewer_he
 # ---------------------------------------------------------------------------
 def test_startup_hooks_stale_recovery_and_retention_job(client, analyst_headers, viewer_headers, db_session):
     assert scheduler.has_job("capture.retention")
+    assert scheduler.has_job("capture.pcap_quota")
 
     stale_running = CaptureTask(name="stale-running", mode="replay", status="running", replay_speed=1.0)
     stale_paused = CaptureTask(name="stale-paused", mode="demo", status="paused", replay_speed=1.0)
