@@ -33,8 +33,8 @@ import release_manifest as rm
 GITEE_API = "https://gitee.com/api/v5"
 GITHUB_API = "https://api.github.com"
 GITHUB_UPLOADS = "https://uploads.github.com"
-DEFAULT_GITEE_REPO = "Mr_Zhang1023/sulan-ndr"
-DEFAULT_GITHUB_REPO = "zhangxian12191219-commits/sulan-ndr"
+DEFAULT_GITEE_REPO = "mq5ip/sulan-ndr"
+DEFAULT_GITHUB_REPO = "mq5ip/sulan-ndr"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PUBLIC_KEY = REPO_ROOT / "src" / "backend" / "app" / "domains" / "system" / "trusted_release_key.pub"
 TAG_RE = re.compile(r"^v[0-9][0-9A-Za-z._+-]{0,63}$")

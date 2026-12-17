@@ -724,9 +724,9 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     rc = pub.main(["--provider", "gitee", "--dir", str(dirp), "--public-key", str(pub_path)])
     captured = capsys.readouterr()
     assert rc == 0, captured.err
-    assert sequence[0] == ("GET", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/tags/v1.0.0")
+    assert sequence[0] == ("GET", "https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/tags/v1.0.0")
     assert sequence[1][0] == "POST" and sequence[1][1].endswith("/tags")
-    assert sequence[2] == ("POST", "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases")
+    assert sequence[2] == ("POST", "https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases")
     assert tag_payloads == [{"refs": "main", "tag_name": "v1.0.0", "tag_message": "Release v1.0.0"}]
     assert release_payloads[0]["tag_name"] == "v1.0.0"
     assert release_payloads[0]["target_commitish"] == "main"

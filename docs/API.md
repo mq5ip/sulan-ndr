@@ -1211,7 +1211,7 @@ POST /api/v1/ai/providers
 
 ### 17.10 在线自动升级（t2 新增）
 
-在管理员确认下从 Gitee Releases 检查并拉取正式发布包，验证 Ed25519 分离签名、清单与 ZIP 完整性后，复用 §17.9 的离线升级队列/作业目录/root 助手链路（不新增数据库表；检查状态仅进程内缓存）。默认更新源为 `https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest`（仓库 `Mr_Zhang1023/sulan-ndr`）；环境变量 `NDR_ONLINE_UPGRADE_URL` 仅供测试/镜像覆盖，必须为 HTTPS 公网地址（经 `core.outbound.check_outbound_url` 校验，拒绝回环/私网/链路本地/元数据地址；重定向逐跳复验且最多 3 跳、目标必须 HTTPS）。
+在管理员确认下从 Gitee Releases 检查并拉取正式发布包，验证 Ed25519 分离签名、清单与 ZIP 完整性后，复用 §17.9 的离线升级队列/作业目录/root 助手链路（不新增数据库表；检查状态仅进程内缓存）。默认更新源为 `https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest`（仓库 `mq5ip/sulan-ndr`）；环境变量 `NDR_ONLINE_UPGRADE_URL` 仅供测试/镜像覆盖，必须为 HTTPS 公网地址（经 `core.outbound.check_outbound_url` 校验，拒绝回环/私网/链路本地/元数据地址；重定向逐跳复验且最多 3 跳、目标必须 HTTPS）。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|

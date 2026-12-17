@@ -681,7 +681,7 @@
 ### 20.3 隔离 release 真实后端浏览器 E2E（临时脚本 `output/capture/topen-tmp/e2e.py`，运行后已删除）
 - **环境**：临时目录 `output/capture/topen-tmp/data`、独立 SQLite、`NDR_ENV=production`、`NDR_EDITION=release`、`NDR_SEED_DEMO=false`、`NDR_DEMO_MODE=false`、随机端口、随机隔离管理员口令（仅内存，不写入日志/文档）、隔离库管理员 `must_change_password=0`；隔离后端托管本轮 `src/frontend/dist`（`index-xG3Jliex.js`/`index-Dnmq5ZNP.css`）；Playwright + Chromium 1223；隔离用户 `viewer_e2e`（viewer）经真实后端创建；正式 `data/ndr.db` 与正式 admin 未触碰。
 - **真实后端验证（非模拟）**：
-  - admin `GET /api/v1/system/upgrade/online/status` 200：`available=false`、`reason=not_linux`、`signature.status=unavailable`、`source.url=https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest`、`source.default=true`、`source.repository=Mr_Zhang1023/sulan-ndr`、`update_available=false`（Windows 开发机预期形态）。
+  - admin `GET /api/v1/system/upgrade/online/status` 200：`available=false`、`reason=not_linux`、`signature.status=unavailable`、`source.url=https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest`、`source.default=true`、`source.repository=mq5ip/sulan-ndr`、`update_available=false`（Windows 开发机预期形态）。
   - viewer `GET status` 200；viewer `POST /online/check` 403 `FORBIDDEN`、`POST /online/upgrade` 403 `FORBIDDEN`（服务端权限拦截）。
   - admin `POST /online/upgrade` 无令牌 → 428 `CONFIRMATION_REQUIRED`（`reason=missing`）；`POST /api/v1/system/confirmations` → 201 `action=system.online_upgrade`、`target=system`、`purpose=ui:system.online_upgrade`、`expires_in_seconds=120`；带真实令牌 `POST /online/upgrade` → 409 `OFFLINE_UPGRADE_UNSUPPORTED`（`reason=not_linux`）；复用同一令牌 → 428（`reason=used`），验证一次性消费。
   - 真实 UI 状态（截图 `topen-online-real-status-1440.png`）：`online-upgrade-unavailable` 显示「在线升级当前不可用…not_linux」、更新源 URL 正常、「立即升级」禁用、离线不支持 CLI 区块可见。

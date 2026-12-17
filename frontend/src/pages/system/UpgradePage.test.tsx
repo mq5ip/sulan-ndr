@@ -139,10 +139,10 @@ function makeOnlineLatest(overrides: Partial<OnlineUpgradeLatest> = {}): OnlineU
 }
 
 const ONLINE_SOURCE = {
-  url: 'https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest',
+  url: 'https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest',
   default: true,
   override: false,
-  repository: 'Mr_Zhang1023/sulan-ndr',
+  repository: 'mq5ip/sulan-ndr',
   host: 'gitee.com',
 };
 
@@ -486,7 +486,7 @@ describe('UpgradePage', () => {
       render(wrap(<UpgradePage />));
       await screen.findByTestId('online-upgrade-content');
       expect(screen.getByTestId('online-source-url').textContent).toContain(
-        'https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest',
+        'https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest',
       );
       expect(screen.getByTestId('online-signature-status').textContent).toContain('尚未校验');
       expect(screen.getByTestId('online-not-checked')).toBeTruthy();

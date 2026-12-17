@@ -7,9 +7,9 @@
 
 ## 1. 信任模型与产物
 
-- **主发布源**：Gitee Releases — `https://gitee.com/Mr_Zhang1023/sulan-ndr/releases`。
-- **镜像与 CI**：GitHub Releases — `https://github.com/zhangxian12191219-commits/sulan-ndr/releases`。
-- **在线升级默认源**：`https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest`；
+- **主发布源**：Gitee Releases — `https://gitee.com/mq5ip/sulan-ndr/releases`。
+- **镜像与 CI**：GitHub Releases — `https://github.com/mq5ip/sulan-ndr/releases`。
+- **在线升级默认源**：`https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest`；
   可通过环境变量 `NDR_ONLINE_UPGRADE_URL` 覆盖（仅管理员/部署方设置，仍需通过签名校验与 SSRF 守卫）。
 - **信任根**：`src/backend/app/domains/system/trusted_release_key.pub`（Ed25519 公钥，随源码与发布包分发）。
   - 后端在任何下载/升级前先用该公钥校验 `update-manifest.json.sig` 对 `update-manifest.json` **精确字节**的签名；

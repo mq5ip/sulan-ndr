@@ -42,8 +42,8 @@ from . import offline_upgrade
 logger = logging.getLogger("ndr.online_upgrade")
 
 # --- contract constants ---
-DEFAULT_RELEASE_API_URL = "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest"
-GITEE_REPOSITORY = "Mr_Zhang1023/sulan-ndr"
+DEFAULT_RELEASE_API_URL = "https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest"
+GITEE_REPOSITORY = "mq5ip/sulan-ndr"
 ENV_SOURCE_URL = "NDR_ONLINE_UPGRADE_URL"
 MANIFEST_ASSET_NAME = "update-manifest.json"
 SIGNATURE_ASSET_NAME = "update-manifest.json.sig"

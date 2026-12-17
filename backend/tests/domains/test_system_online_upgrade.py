@@ -416,7 +416,7 @@ def test_online_status_permissions_shape_and_feature(
         "url": online_upgrade.DEFAULT_RELEASE_API_URL,
         "default": True,
         "override": False,
-        "repository": "Mr_Zhang1023/sulan-ndr",
+        "repository": "mq5ip/sulan-ndr",
         "host": "gitee.com",
     }
     assert body["signature"] == {
@@ -553,14 +553,14 @@ def test_online_default_source_and_override(
     client, viewer_headers, online_home, tmp_path, monkeypatch
 ):
     assert online_upgrade.DEFAULT_RELEASE_API_URL == (
-        "https://gitee.com/api/v5/repos/Mr_Zhang1023/sulan-ndr/releases/latest"
+        "https://gitee.com/api/v5/repos/mq5ip/sulan-ndr/releases/latest"
     )
     body = _status(client, viewer_headers).json()
     assert body["source"] == {
         "url": online_upgrade.DEFAULT_RELEASE_API_URL,
         "default": True,
         "override": False,
-        "repository": "Mr_Zhang1023/sulan-ndr",
+        "repository": "mq5ip/sulan-ndr",
         "host": "gitee.com",
     }
     # whitespace-only override falls back to default
@@ -580,7 +580,7 @@ def test_online_default_source_and_override(
         "url": "https://mirror.example.com/api/releases/latest",
         "default": False,
         "override": True,
-        "repository": "Mr_Zhang1023/sulan-ndr",
+        "repository": "mq5ip/sulan-ndr",
         "host": "mirror.example.com",
     }
     assert body["available"] is True
