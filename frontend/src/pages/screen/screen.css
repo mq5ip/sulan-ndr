@@ -302,7 +302,68 @@ html[data-reduce-motion='true'] .tj-live-dot {
   animation: tj-screen-detail-in 180ms ease-out 1;
 }
 .tj-screen-detail__body {
-  min-height: 420px;
+  min-height: min(420px, 62dvh);
+}
+
+/* ---------------------------------------------------------------------------
+ * 响应式重排：大屏仍为 12 列，窄屏堆叠为单/双列；矮屏压缩顶栏与底栏。
+ * ------------------------------------------------------------------------- */
+.tj-screen-root .tj-screen-header {
+  height: clamp(52px, 7vh, 72px);
+}
+.tj-screen-root .tj-screen-nav {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+.tj-screen-root .tj-screen-nav-link {
+  white-space: nowrap;
+}
+
+@media (max-width: 1500px) {
+  .tj-screen-root .tj-screen-brand-sub { display: none; }
+}
+@media (max-width: 1180px) {
+  .tj-screen-root .tj-screen-nav-num { display: none; }
+  .tj-screen-root .tj-screen-tts > span:not(.tj-live-dot) { display: none; }
+  .tj-screen-root .tj-screen-clock { display: none; }
+}
+@media (max-width: 900px) {
+  .tj-screen-root .tj-screen-header {
+    height: auto;
+    min-height: 52px;
+    flex-wrap: wrap;
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+  .tj-screen-root .tj-screen-nav {
+    order: 3;
+    width: 100%;
+    height: 40px;
+    justify-content: center;
+  }
+  .tj-screen-root .tj-screen-alert { display: none; }
+  .tj-screen-root .tj-screen-return > button { font-size: 0; gap: 0; padding: 8px; }
+  .tj-screen-root .tj-screen-footer-sync,
+  .tj-screen-root .tj-screen-footer-ws { display: none; }
+}
+@media (max-width: 640px) {
+  .tj-screen-root .tj-screen-brand > div > div:first-child > span:first-child { font-size: 20px; }
+  .tj-screen-root .tj-screen-nav-link { padding-left: 8px; padding-right: 8px; font-size: 13px; }
+  .tj-screen-root .tj-screen-fullscreen { display: none; }
+  .tj-screen-root .tj-screen-footer-meta { display: none; }
+}
+@media (max-height: 700px) {
+  .tj-screen-root .tj-screen-header { height: 52px; }
+  .tj-screen-root .tj-screen-footer { height: 28px; }
+  .tj-screen-root .tj-screen-content { padding-top: 6px; padding-bottom: 6px; }
+}
+@media (max-width: 1279px) {
+  .tj-screen-grid {
+    grid-auto-rows: minmax(260px, auto);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 @keyframes tj-screen-detail-in {
   from { opacity: 0; transform: translateY(8px) scale(0.99); }

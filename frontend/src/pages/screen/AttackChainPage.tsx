@@ -340,6 +340,8 @@ function GraphView({
           aria-label="攻击链路径图：节点按 Kill Chain 阶段分列，连线表示攻击推进关系"
           width="100%"
           height="100%"
+          viewBox={'0 0 ' + String(Math.max(1, Math.round(dims.viewportWidth))) + ' ' + String(Math.max(1, Math.round(dims.viewportHeight)))}
+          preserveAspectRatio="xMidYMid meet"
           className="block h-full w-full"
         >
         <defs>
@@ -847,13 +849,13 @@ export default function AttackChainPage() {
       </ScreenHeader>
 
       {initialLoading ? (
-        <div className="grid min-h-0 flex-1 grid-cols-12 gap-3" data-testid="attack-chain-loading" aria-busy="true">
-          <div className="col-span-3 flex min-h-0 min-w-0">
+        <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12" data-testid="attack-chain-loading" aria-busy="true">
+          <div className="col-span-1 flex min-h-0 min-w-0 xl:col-span-3">
             <ScreenPanel className="flex-1">
               <ScreenSkeleton rows={8} />
             </ScreenPanel>
           </div>
-          <div className="col-span-6 flex min-h-0 min-w-0 flex-col gap-3">
+          <div className="col-span-1 flex min-h-0 min-w-0 flex-col gap-3 md:col-span-2 xl:col-span-6">
             <ScreenPanel className="shrink-0">
               <ScreenSkeleton rows={2} className="py-2" />
             </ScreenPanel>
@@ -861,7 +863,7 @@ export default function AttackChainPage() {
               <ScreenSkeleton rows={5} />
             </ScreenPanel>
           </div>
-          <div className="col-span-3 flex min-h-0 min-w-0 flex-col gap-3">
+          <div className="col-span-1 flex min-h-0 min-w-0 flex-col gap-3 xl:col-span-3">
             <ScreenPanel className="flex-1">
               <ScreenSkeleton rows={6} />
             </ScreenPanel>
@@ -918,9 +920,9 @@ export default function AttackChainPage() {
           />
         </ScreenPanel>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-12 gap-3" data-testid="attack-chain-grid">
+        <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12" data-testid="attack-chain-grid">
           {/* 左：事件选择 */}
-          <div className="col-span-3 flex min-h-0 min-w-0 flex-col">
+          <div className="col-span-1 flex min-h-0 min-w-0 flex-col xl:col-span-3">
             <ScreenPanel
               className="flex-1"
               bodyClassName="flex min-h-0 flex-col"
@@ -1057,7 +1059,7 @@ export default function AttackChainPage() {
           </div>
 
           {/* 中：摘要 + 阶段泳道 + 路径图 */}
-          <div className="col-span-6 flex min-h-0 min-w-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 min-w-0 flex-col gap-3 md:col-span-2 xl:col-span-6">
             <ScreenPanel bodyClassName="px-4 py-2.5" className="shrink-0" data-testid="attack-chain-summary">
               <div className="flex items-center justify-between gap-4">
                 <div className="min-w-0 flex-1">
@@ -1288,7 +1290,7 @@ export default function AttackChainPage() {
           </div>
 
           {/* 右：节点证据 + 事件时间线 */}
-          <div className="col-span-3 flex min-h-0 min-w-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 min-w-0 flex-col gap-3 xl:col-span-3">
             <ScreenPanel
               className="flex-[1.25]"
               bodyClassName="flex min-h-0 flex-col"

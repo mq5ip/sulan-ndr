@@ -29,7 +29,7 @@ const consoleRoutes = allRoutes.filter((r) => !screenPaths.has(r.path));
  *  - /login          公开（已登录则回到 next / 控制台）
  *  - /change-password 需登录，允许 must_change_password 停留
  *  - 控制台            AuthGate + AppLayout（含 403 原地页、404 公开）
- *  - /screen/*         AuthGate + ScreenLayout（1920×1080 固定画布）
+ *  - /screen/*         AuthGate + ScreenLayout（响应式视口，弹性重排）
  *  - /broadcasts       → /notifications?tab=broadcasts
  */
 export const routes: RouteObject[] = [

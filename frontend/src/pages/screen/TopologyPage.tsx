@@ -62,7 +62,7 @@ import {
   truncateText,
 } from './utils';
 
-// 图形坐标空间（1920×1080 固定画布：左面板约 1350×790）
+// 图形坐标空间（抽象布局单位：中心点与环半径；ECharts 自适应容器尺寸）
 const CX = 660;
 const CY = 380;
 const R_PROBE = 84;
@@ -710,7 +710,7 @@ export default function TopologyPage() {
         </button>
       </ScreenHeader>
 
-      <div className="grid min-h-0 flex-1 grid-cols-12 gap-3">
+      <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-12">
         {/* 图谱主面板 */}
         <ScreenPanel
           title="访问关系图"
@@ -720,7 +720,7 @@ export default function TopologyPage() {
               ? undefined
               : `${formatNumber(filtered.nodes.length)} 节点 · ${formatNumber(filtered.edges.length)} 条关系`
           }
-          className="col-span-9"
+          className="col-span-1 xl:col-span-9"
           bodyClassName="relative min-h-0 flex-1"
           actions={
             <div className="flex items-center gap-2">
@@ -842,7 +842,7 @@ export default function TopologyPage() {
         </ScreenPanel>
 
         {/* 右侧详情与统计 */}
-        <div className="col-span-3 flex min-h-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
           {/* 选择详情 */}
           <ScreenPanel
             title={selectedNode ? '节点详情' : selectedEdge ? '关系详情' : '选择节点或关系'}

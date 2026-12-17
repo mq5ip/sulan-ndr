@@ -734,3 +734,30 @@
 ### 21.4 未验证边界
 - 本轮未执行浏览器实测：工作区没有运行中的 NDR 前后端服务，调试浏览器禁止导航 DSH 自身 origin；四主题 × 视口矩阵、真实滚轮/触摸跟手与刷新后缩放保持需在集成环境由人工或 E2E 任务补验。本轮证据为单测 85/85 + typecheck + 静态 token/布局复核，未把静态证据冒充实机证据。
 - 既有的 `ScreenRealtimeStatusBar` 慢查询 3s 轮询性能问题属 T1 报告中的后端/缓存范围，不在本任务 in-scope 内，未作改动。
+
+---
+
+## 22. 态势大屏响应式重排与国家名中文映射（2026-12-17）
+
+### 22.1 响应式断点与布局契约
+ - `ScreenLayout` 移除固定 `SCREEN_WIDTH=1920` / `SCREEN_HEIGHT=1080` 缩放画布与 `transform: scale()`，改为 `100vw × 100dvh` 弹性视口；`data-testid="screen-layout"`、头部/导航/轮播/四角/主题行为保持不变。
+ - 四个大屏页面在 `xl`（≥1280px）恢复 12 栅格（总览 3/5/4、地理 9/3、拓扑 9/3、攻击链 3/6/3）；窄于 `xl` 时改为单列（攻击链 `md` 起两列），`.tj-screen-grid` 采用 `grid-auto-rows: minmax(260px, auto)` + 内部纵向滚动，避免横向滚动。
+ - 字号 `text-screen-*` 改为 `calc(clamp(min, vw, max) * var(--tj-font-scale, 1))`，1920px 处回落原字号；页眉/页脚内边距与标题框高度使用 `clamp()` / `vh`，顶部间距随视口收缩。
+ - `<=1500px` 隐藏品牌副标题；`<=1180px` 隐藏导航序号、时钟与语音播报文字；`<=900px` 页眉换行、导航整行、隐藏告警计数与底部同步信息；`<=640px` 进一步压缩品牌/导航与底部元信息并隐藏全屏按钮；`<=700px` 高度档位压缩页眉/页脚/内容内边距。
+ - `EChart` 保持 `width:100% / height:100%` 与 `ResizeObserver` 自适配；`ScreenChart` 的 `height` 支持数字或 CSS 长度（大屏环形图用 `clamp(180px, 22vh, 238px)`）；攻击链 SVG 显式 `viewBox`（取 `useZoomPan` 实测像素尺寸）+`preserveAspectRatio="xMidYMid meet"`，保证 T81 缩放/平移/复位/键盘/滚轮手势坐标不变，数据刷新不重置视口。
+
+### 22.2 国家名中文映射验证
+ - 新增 `src/frontend/src/pages/screen/countryZh.ts`：`countryNameZh(code?)` 对 ISO 3166-1 alpha-2 代码（大小写/空白不敏感）返回简体中文名，249 个官方代码全覆盖；未知、空值与占位码 `XX` 返回 `null`，无新依赖。
+ - `GeoPage` 的 `selectedLocationText`、`countryLabels`、国家明细与选中点徽标优先使用 `countryNameZh(country_code)`，无映射回退 GeoIP `country_name` 或原代码；城市始终保留 GeoIP 原文（例如 `中国 · Beijing`、`美国 · New York`），不翻译城市。
+ - 新增 `GeoPage.test.ts` 5 例：CN/US/DE/HK/TW 映射与大小写空白、未知/空值回退、展示层优先级、城市原文保留、内部点与 GeoIP 未命中语义；无 skip/xfail。
+
+### 22.3 本轮自动化证据
+| 命令 | 结果 |
+| --- | --- |
+| `npm --prefix src/frontend run typecheck` | exit 0（无输出） |
+| `npm --prefix src/frontend test -- src/pages/screen src/charts` | exit 0；15 个测试文件 / 90 个用例全部通过（React Router Future Flag Warning 为既有 stderr） |
+| `npm --prefix src/frontend run build` | exit 0；2683 modules，8.49s，仅有既有主包 >1500 kB 体积提示 |
+
+### 22.4 未验证边界
+ - 本轮未启动前后端服务，也未做浏览器视口矩阵实测；响应式断点与窄屏/矮屏无溢出结论来自 CSS/网格静态复核与单测，不冒充实机证据；四主题 × 多分辨率截图、真实滚轮/触摸跟手仍需在集成环境人工补验。
+ - `PlaceholderScreen` 已无路由引用，仅同步了过时画布文案；未改变其结构。

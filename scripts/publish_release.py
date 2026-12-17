@@ -341,6 +341,11 @@ def _remote_asset_map(provider: str, assets: Any) -> dict[str, int]:
         size = asset.get("size")
         if not isinstance(name, str) or not name.strip():
             raise PublishError(f"{provider} 远端资产缺少有效名称，拒绝继续")
+        # Gitee 会为新 Release 自动生成 vX.Y.Z.zip / vX.Y.Z.tar.gz 源码归档，
+        # 其资产条目没有 size 字段，也不是本发布流程的产物；对账时忽略，
+        # 避免把平台自动资产误判为同名冲突而阻塞产品资产上传。
+        if provider == "gitee" and re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+[.](?:zip|tar[.]gz)", name):
+            continue
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
             raise PublishError(f"{provider} 远端资产 {name} 缺少有效大小，拒绝继续")
         if name in mapping:

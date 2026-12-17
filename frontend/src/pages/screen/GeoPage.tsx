@@ -24,6 +24,7 @@ import { ViewportControls } from './components/ViewportControls';
 import { useZoomPan } from './useZoomPan';
 import { screenQueryRefetchInterval } from './realtime';
 import { resolveGeoState } from './geoState';
+import { countryNameZh } from './countryZh';
 import { THREAT_META, normalizeThreatLevel, severityHex, truncateText, type ThreatTone } from './utils';
 import {
   WORLD_GRATICULE,
@@ -98,10 +99,19 @@ function arcKey(a: GeoArc, idx: number): string {
   return a.src_ip + '->' + a.dst_ip + '#' + idx;
 }
 
-function selectedLocationText(p: GeoPoint): string {
+/** 展示层国家名：优先 ISO 代码中文映射，其次 GeoIP 原始 country_name，最后代码本身。 */
+export function displayCountryName(code?: string | null, fallback?: string | null): string {
+  const c = ccLabel(code);
+  if (c === '??') return '未知';
+  return countryNameZh(c) ?? fallback ?? c;
+}
+
+export function selectedLocationText(p: GeoPoint): string {
   if (isInternalPoint(p)) return '内部网络（不参与地理落点）';
-  if (!p.country_name || ccLabel(p.country_code) === '??') return '未知（GeoIP 未命中）';
-  return p.city ? p.country_name + ' · ' + p.city : p.country_name;
+  const country = countryNameZh(p.country_code) ?? p.country_name;
+  if (!country || ccLabel(p.country_code) === '??') return '未知（GeoIP 未命中）';
+  // 城市名保持 GeoIP 原文，不做翻译。
+  return p.city ? country + ' · ' + p.city : country;
 }
 
 function arcSeverityRank(sev?: string | null): number {
@@ -209,9 +219,7 @@ export default function GeoPage() {
   }, [countries, points]);
 
   const countryName = (code?: string | null): string => {
-    const c = ccLabel(code);
-    if (c === '??') return '未知';
-    return countryNames.get(c) ?? c;
+    return displayCountryName(code, countryNames.get(ccLabel(code)) ?? null);
   };
 
   /** 按严重级 + 会话数排序后的攻击弧线（仅公网↔公网且两端有经纬度） */
@@ -378,7 +386,7 @@ export default function GeoPage() {
         </button>
       </ScreenHeader>
 
-      <div className="grid min-h-0 flex-1 grid-cols-12 gap-3">
+      <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-12">
         {/* 地图主面板 */}
         <ScreenPanel
           title="全球攻击态势"
@@ -389,7 +397,7 @@ export default function GeoPage() {
               : `${formatNumber(mapPoints.length)} 个落点 · ${formatNumber(arcs.length)} 条攻击弧线`
           }
           tone={isDemo ? 'gold' : 'cyan'}
-          className="col-span-9"
+          className="col-span-1 xl:col-span-9"
           bodyClassName="flex min-h-0 flex-1 flex-col"
           actions={
             <>
@@ -736,7 +744,9 @@ export default function GeoPage() {
                           {isInternalPoint(selectedPoint) ? (
                             <ScreenBadge tone="muted">内部网络</ScreenBadge>
                           ) : (
-                            <ScreenBadge tone="muted">{ccLabel(selectedPoint.country_code)}</ScreenBadge>
+                            <ScreenBadge tone="muted">
+                              {countryNameZh(selectedPoint.country_code) ?? ccLabel(selectedPoint.country_code)}
+                            </ScreenBadge>
                           )}
                           {!hasPointCoords(selectedPoint) && !isInternalPoint(selectedPoint) ? (
                             <ScreenBadge tone="gold" dot>未知位置</ScreenBadge>
@@ -835,7 +845,7 @@ export default function GeoPage() {
         </ScreenPanel>
 
         {/* 右栏：实时攻击流 / 国家排行 / 未知位置 */}
-        <div className="col-span-3 flex min-h-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
           <ScreenPanel
             title="实时攻击流"
             eyebrow="LIVE ATTACK STREAM"

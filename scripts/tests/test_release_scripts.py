@@ -463,6 +463,22 @@ def test_plan_reconcile_classifies_matched_missing_conflict_and_extras(tmp_path)
             pub.plan_reconcile("github", ctx["files"], bad_assets)
 
 
+def test_plan_reconcile_ignores_gitee_auto_source_archives(tmp_path):
+    ctx = _ctx_with_files(tmp_path, [("a.zip", 3)])
+    plan = pub.plan_reconcile(
+        "gitee",
+        ctx["files"],
+        [
+            {"name": "v1.0.6.zip"},
+            {"name": "v1.0.6.tar.gz"},
+            {"name": "a.zip", "size": 3},
+        ],
+    )
+    assert [item["name"] for item in plan["matched"]] == ["a.zip"]
+    assert plan["missing"] == []
+    assert plan["extras"] == []
+
+
 def test_publish_gitee_partial_reconciles_and_uploads_only_missing(tmp_path, monkeypatch, capsys):
     ctx = _ctx_with_files(tmp_path, [("a.zip", 3), ("b.zip", 4)])
     calls = []

@@ -20,7 +20,7 @@ export function PlaceholderScreen({ code, title, description, note }: Placeholde
         </div>
         <div className="flex shrink-0 items-center gap-2.5">
           <Tag tone="outline">大屏占位</Tag>
-          <Tag tone="cyan">1920 × 1080</Tag>
+          <Tag tone="cyan">响应式视口</Tag>
         </div>
       </div>
       <div className="mt-6 grid min-h-0 flex-1 grid-cols-12 gap-4">
@@ -29,7 +29,7 @@ export function PlaceholderScreen({ code, title, description, note }: Placeholde
           <Radar size={72} strokeWidth={1} className="animate-spin-slow text-cyan-400 opacity-80" aria-hidden="true" />
           <p className="mt-6 font-display text-screen-h2 text-ink-1">{title} · 主视觉区</p>
           <p className="mt-2 max-w-[560px] text-center text-screen-small text-ink-3">
-            {note ?? '主视觉与核心指标将由前端工程师在后续任务中接入本区域；此处保持 1920×1080 画布网格与四角鎏金描边规范。'}
+            {note ?? '主视觉与核心指标将由前端工程师在后续任务中接入本区域；此处按视口弹性重排，遵循自适应网格与四角鎏金描边规范。'}
           </p>
           <div className="mt-8 flex items-center gap-6 font-mono text-screen-small text-ink-4">
             <span className="h-px w-16 bg-line-2" aria-hidden="true" />

@@ -14,7 +14,7 @@ export interface SeverityDatum {
 
 export interface SeverityDonutProps {
   data: SeverityDatum[];
-  height?: number;
+  height?: number | string;
   loading?: boolean;
   empty?: boolean;
   emptyText?: string;

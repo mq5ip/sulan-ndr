@@ -17,9 +17,6 @@ import { useScreenTts } from '@/pages/screen/hooks';
 import { ScreenRealtimeStatusBar } from '@/pages/screen/components/RealtimeStatusBar';
 import '@/pages/screen/screen.css';
 
-/** 大屏画布逻辑尺寸（16:9） */
-export const SCREEN_WIDTH = 1920;
-export const SCREEN_HEIGHT = 1080;
 /** 软刷新间隔（15s）：失效 ['screen' | 'stats' | 'alerts' | 'incidents' | 'dashboard'] 前缀的查询 */
 export const SCREEN_REFRESH_MS = 15_000;
 export const SCREEN_REFRESH_PREFIXES = ['screen', 'stats', 'alerts', 'incidents', 'dashboard'];
@@ -74,9 +71,10 @@ const WS_FOOTER: Record<string, { label: string; dot: string; text: string }> = 
 };
 
 /**
- * 态势大屏布局：1920×1080 固定画布等比缩放居中（16:9 黑边）。
- * 顶栏 72px（品牌 / 四屏切换 / 时钟 / 示警总数 / 全屏 / 返回控制台）
- * 底栏 40px（数据同步、WS 状态、最新告警滚动）
+ * 态势大屏布局：弹性填满视口（100vw × 100dvh），随容器重排而非固定画布缩放。
+ * 顶栏（品牌 / 四屏切换 / 时钟 / 示警总数 / 全屏 / 返回控制台）与底栏
+ * （数据同步、WS 状态、最新告警滚动）使用 clamp() 自适应；窄屏/矮屏由
+ * screen.css 的媒体查询进一步收起次要信息。
  * 路由切换 200ms 淡入；每 15s 软刷新；大屏不出现滚动条。
  */
 export default function ScreenLayout() {
@@ -86,8 +84,6 @@ export default function ScreenLayout() {
   const activeNav = resolveActiveNav(pathname);
   useDocumentTitle(route?.title ?? '态势大屏');
 
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [scale, setScale] = useState(1);
   const now = useNow(1000);
   const wsStatus = useWsStatus();
   const ws = WS_FOOTER[wsStatus] ?? WS_FOOTER.idle;
@@ -126,26 +122,6 @@ export default function ScreenLayout() {
     };
   }, [queryClient]);
 
-  // 画布等比缩放居中
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const update = () => {
-      const w = el.clientWidth;
-      const h = el.clientHeight;
-      if (w <= 0 || h <= 0) return;
-      setScale(Math.min(w / SCREEN_WIDTH, h / SCREEN_HEIGHT));
-    };
-    update();
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    window.addEventListener('resize', update);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener('resize', update);
-    };
-  }, []);
-
   // 大屏期间锁定 dataset.page
   useEffect(() => {
     const prev = document.documentElement.dataset.page;
@@ -164,17 +140,11 @@ export default function ScreenLayout() {
   const tickerItems = latestAlerts.slice(0, 8);
 
   return (
-    <div className="fixed inset-0 flex items-center justify-center overflow-hidden bg-black" data-testid="screen-layout">
-      {/* 缩放画布 */}
-      <div
-        ref={containerRef}
-        className="absolute inset-0 flex items-center justify-center"
-        aria-hidden
-      />
-      <div
-        className="relative shrink-0 select-none overflow-hidden bg-bg-0 text-ink-2"
-        style={{ width: SCREEN_WIDTH, height: SCREEN_HEIGHT, transform: `scale(${scale})`, transformOrigin: 'center center' }}
-      >
+    <div
+      className="tj-screen-root fixed inset-0 flex select-none flex-col overflow-hidden bg-bg-0 text-ink-2"
+      style={{ width: '100vw', height: '100dvh' }}
+      data-testid="screen-layout"
+    >
         {/* 背景：径向天青辉光 + 48px 淡网格 + 暗角 */}
         <div className="pointer-events-none absolute inset-0 tj-grid-bg opacity-70" aria-hidden />
         <div
@@ -189,10 +159,10 @@ export default function ScreenLayout() {
           <span className="tj-corner-bl" />
         </div>
 
-        <div className="relative z-10 flex h-full flex-col">
-          {/* 顶栏 72px */}
-          <header className="flex h-[72px] shrink-0 items-center gap-6 border-b border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_72%,transparent)] px-10">
-            <Link to="/dashboard" className="flex shrink-0 items-center gap-3.5 rounded-sm focus-visible:outline-none" title="返回控制台" aria-label="溯澜 NDR · 返回控制台">
+        <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+          {/* 顶栏 */}
+          <header className="tj-screen-header flex shrink-0 items-center gap-[clamp(8px,1.5vw,24px)] border-b border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_72%,transparent)] px-[clamp(12px,2vw,40px)]">
+            <Link to="/dashboard" className="tj-screen-brand flex shrink-0 items-center gap-[clamp(8px,1vw,14px)] rounded-sm focus-visible:outline-none" title="返回控制台" aria-label="溯澜 NDR · 返回控制台">
               <CompassMark size={40} />
               <div className="min-w-0">
                 <div className="flex items-baseline gap-3">
@@ -201,11 +171,11 @@ export default function ScreenLayout() {
                     <span className="ml-2 font-mono text-[14px] font-medium tracking-[0.34em] text-cyan-400">NDR</span>
                   </span>
                 </div>
-                <div className="mt-2 font-mono text-[10px] tracking-[0.3em] text-ink-4">SULAN · REAL-TIME SITUATION AWARENESS</div>
+                <div className="tj-screen-brand-sub mt-2 font-mono text-[10px] tracking-[0.3em] text-ink-4">SULAN · REAL-TIME SITUATION AWARENESS</div>
               </div>
             </Link>
 
-            <nav className="mx-auto flex h-full items-stretch gap-1" aria-label="大屏切换">
+            <nav className="tj-screen-nav mx-auto flex h-full items-stretch gap-1" aria-label="大屏切换">
               {screenNavRoutes.map((r, i) => {
                 const active = activeNav?.path === r.path;
                 return (
@@ -214,11 +184,11 @@ export default function ScreenLayout() {
                     to={r.path}
                     aria-current={active ? 'page' : undefined}
                     className={cn(
-                      'relative flex items-center gap-2.5 px-5 text-screen-h2 tracking-[0.08em] transition-colors focus-visible:outline-none',
+                      'tj-screen-nav-link relative flex items-center gap-2.5 px-[clamp(8px,1.4vw,20px)] text-screen-h2 tracking-[0.08em] transition-colors focus-visible:outline-none',
                       active ? 'text-ink-1' : 'text-ink-3 hover:text-ink-2',
                     )}
                   >
-                    <span className={cn('font-mono text-[12px] tracking-[0.12em]', active ? 'text-cyan-400' : 'text-ink-4')}>
+                    <span className={cn('tj-screen-nav-num font-mono text-[12px] tracking-[0.12em]', active ? 'text-cyan-400' : 'text-ink-4')}>
                       {String(i + 1).padStart(2, '0')}
                     </span>
                     <span className={cn('font-display', active && 'font-semibold')}>{r.title}</span>
@@ -230,15 +200,15 @@ export default function ScreenLayout() {
               })}
             </nav>
 
-            <div className="flex shrink-0 items-center gap-5">
-              <div className="text-right" aria-label="当前时间">
+            <div className="tj-screen-actions flex shrink-0 items-center gap-[clamp(8px,1.2vw,20px)]">
+              <div className="tj-screen-clock text-right" aria-label="当前时间">
                 <div className="tj-nums font-mono text-[26px] font-medium leading-none tracking-[0.06em] text-ink-1">{formatTime(now)}</div>
                 <div className="mt-1.5 font-mono text-[11px] tracking-[0.12em] text-ink-4">
                   {formatDate(now)} · {weekdayLabel(now)}
                 </div>
               </div>
               <div
-                className="min-w-[96px] rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_10%,transparent)] px-3.5 py-1.5 text-right"
+                className="tj-screen-alert min-w-[76px] rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_10%,transparent)] px-[clamp(6px,0.8vw,14px)] py-1.5 text-right"
                 title="告警总数（GET /alerts total）"
               >
                 <div className="text-[11px] tracking-[0.22em] text-ink-3">示警总数</div>
@@ -265,7 +235,7 @@ export default function ScreenLayout() {
                 }
                 data-testid="screen-tts-toggle"
                 className={cn(
-                  'relative flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-caption transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40',
+                  'tj-screen-tts relative flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-caption transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40',
                   tts.enabled
                     ? 'border-[color-mix(in_srgb,var(--tj-cyan-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)] text-cyan-400'
                     : 'border-line-1 text-ink-3 hover:border-line-2 hover:text-ink-1',
@@ -280,26 +250,28 @@ export default function ScreenLayout() {
               <button
                 type="button"
                 onClick={toggleFullscreen}
-                className="flex h-9 w-9 items-center justify-center rounded-md border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 focus-visible:outline-none"
+                className="tj-screen-fullscreen flex h-9 w-9 items-center justify-center rounded-md border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 focus-visible:outline-none"
                 aria-label={isFullscreen ? '退出全屏' : '进入全屏'}
                 title={isFullscreen ? '退出全屏' : '进入全屏'}
               >
                 {isFullscreen ? <Minimize2 size={16} aria-hidden /> : <Maximize2 size={16} aria-hidden />}
               </button>
+              <span className="tj-screen-return">
               <Button variant="secondary" size="md" icon={<ArrowLeft size={14} />} onClick={() => { window.location.assign('/dashboard'); }}>
                 返回控制台
               </Button>
+              </span>
             </div>
           </header>
 
           {/* 内容区：路由切换 200ms 淡入 */}
-          <div key={pathname} className="relative min-h-0 flex-1 animate-tj-fade-in overflow-hidden px-10 py-6">
+          <div key={pathname} className="tj-screen-content relative min-h-0 flex-1 animate-tj-fade-in overflow-hidden px-[clamp(12px,2vw,40px)] py-[clamp(8px,1.5vh,24px)]">
             <Outlet />
           </div>
 
           {/* 底栏 40px */}
-          <footer className="flex h-10 shrink-0 items-center gap-4 border-t border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_72%,transparent)] px-10 text-screen-small">
-            <div className="flex shrink-0 items-center gap-2 text-ink-3">
+          <footer className="tj-screen-footer flex h-[clamp(30px,4.5vh,40px)] shrink-0 items-center gap-[clamp(8px,1.2vw,16px)] border-t border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_72%,transparent)] px-[clamp(12px,2vw,40px)] text-screen-small">
+            <div className="tj-screen-footer-sync flex shrink-0 items-center gap-2 text-ink-3">
               <RefreshCw size={13} className={cn('text-cyan-400', syncing && 'animate-spin')} aria-hidden />
               <span>
                 数据同步 <span className="font-mono text-ink-2">15s</span>
@@ -309,12 +281,12 @@ export default function ScreenLayout() {
                 上次更新 <span className="tj-nums font-mono text-ink-2">{lastSyncAt ? formatTime(lastSyncAt) : '—'}</span>
               </span>
             </div>
-            <div className="flex shrink-0 items-center gap-2" role="status" aria-label={`实时连接：${ws.label}`}>
+            <div className="tj-screen-footer-ws flex shrink-0 items-center gap-2" role="status" aria-label={`实时连接：${ws.label}`}>
               <span className={cn('h-2 w-2 rounded-full', ws.dot)} aria-hidden />
               <span className={ws.text}>{ws.label}</span>
             </div>
             <ScreenRealtimeStatusBar />
-            <div className="flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
+            <div className="tj-screen-footer-ticker flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
               <span className="flex shrink-0 items-center gap-1.5 text-cyan-400">
                 <Radio size={13} aria-hidden /> 最新告警
               </span>
@@ -336,7 +308,7 @@ export default function ScreenLayout() {
                 )}
               </div>
             </div>
-            <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] tracking-[0.12em]">
+            <div className="tj-screen-footer-meta flex shrink-0 items-center gap-3 font-mono text-[11px] tracking-[0.12em]">
               <span
                 data-testid="screen-mode-badge"
                 title={demoMode ? '演示模式：后端处于演示/合成数据模式（NDR_DEMO_MODE）' : '实时模式：数据来自真实采集与检测管线'}
@@ -357,7 +329,6 @@ export default function ScreenLayout() {
             </div>
           </footer>
         </div>
-      </div>
     </div>
   );
 }

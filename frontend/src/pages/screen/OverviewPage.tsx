@@ -611,9 +611,9 @@ export default function OverviewPage() {
           <ScreenError message={overviewError} onRetry={() => void overviewQ.refetch()} retrying={overviewQ.isFetching} />
         </ScreenPanel>
       ) : (
-        <div className="grid min-h-0 flex-1 grid-cols-12 gap-3">
+      <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12">
           {/* 左栏 */}
-          <div className="col-span-3 flex min-h-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
             <ScreenPanel
               title="告警等级分布"
               subtitle="按严重级"
@@ -624,7 +624,7 @@ export default function OverviewPage() {
               <SeverityDonut
                 key={chartRenderMode(loadingOverview, severityEmpty)}
                 data={severityData}
-                height={238}
+                height="clamp(180px, 22vh, 238px)"
                 loading={loadingOverview}
                 empty={severityEmpty}
                 emptyText="时间窗内暂无告警"
@@ -702,7 +702,7 @@ export default function OverviewPage() {
           </div>
 
           {/* 中栏 */}
-          <div className="col-span-5 flex min-h-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-5">
             <ScreenPanel
               title="流量趋势"
               eyebrow="TRAFFIC TREND"
@@ -812,7 +812,7 @@ export default function OverviewPage() {
           </div>
 
           {/* 右栏 */}
-          <div className="col-span-4 flex min-h-0 flex-col gap-3">
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
             <ScreenPanel
               title="实时告警流"
               eyebrow="LIVE ALERT STREAM"
