@@ -56,7 +56,9 @@
   overflow: visible;
 }
 
-.tj-topology-grid {
+/* 仅 SVG 背景网格 rect：必须限定在 .tj-topology-svg 内。
+   布局栅格使用独立类名 .tj-topology-layout-grid，避免 pointer-events:none 被外层容器继承。 */
+.tj-topology-svg .tj-topology-grid {
   pointer-events: none;
 }
 .tj-topology-grid-dot {
@@ -359,9 +361,9 @@
   position: absolute;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   margin: 0;
-  padding: 0 9px 0 14px;
+  padding: 0 10px 0 15px;
   overflow: hidden;
   appearance: none;
   text-align: left;
@@ -434,10 +436,10 @@
   flex: 0 0 auto;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border: 1px solid color-mix(in srgb, var(--topo-accent) 32%, transparent);
-  border-radius: 7px;
+  border-radius: 8px;
   color: var(--topo-accent);
   background: color-mix(in srgb, var(--topo-accent) 14%, transparent);
   box-shadow: inset 0 0 8px color-mix(in srgb, var(--topo-accent) 14%, transparent);
@@ -448,22 +450,47 @@
   flex: 1 1 auto;
   min-width: 0;
   flex-direction: column;
-  gap: 1px;
+  gap: 4px;
 }
 .tj-topology-node-title {
   overflow: hidden;
   color: var(--tj-text-1);
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.2;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* 第二行：分区短标（外网 / 内网 / 探针）+ IP · 主机名，确保内外网归属在卡片上一眼可辨 */
+.tj-topology-node-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.tj-topology-node-zone {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  height: 15px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--topo-accent) 44%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--topo-accent) 16%, transparent);
+  color: var(--topo-accent);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
 .tj-topology-node-sub {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
-  color: var(--tj-text-4);
-  font-size: 10px;
-  line-height: 1.3;
+  color: var(--tj-text-3);
+  font-size: 10.5px;
+  line-height: 1.2;
   font-family: 'JetBrains Mono', Consolas, monospace;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -609,4 +636,61 @@ html[data-reduce-motion='true'] .tj-topology-expand {
 .tj-topology-legend-line--risk {
   height: 2px;
   background: repeating-linear-gradient(90deg, var(--tj-cinnabar-500) 0 4px, transparent 4px 7px);
+}
+
+/* ---------- 响应式布局（仅拓扑页）：中窄屏单列不叠压，标题栏换行不裁切 ---------- */
+/* 大屏共享网格在 <1280px 会用固定行轨 + 内部滚动；拓扑页单列时两行高度不同，
+   必须让行轨按子面板内容的真实高度伸展，由外层网格统一纵向滚动，避免图谱压住详情。 */
+@media (max-width: 1279px) {
+  .tj-screen-grid.tj-topology-layout-grid {
+    grid-auto-rows: max-content;
+    align-content: start;
+  }
+
+  .tj-topology-page [data-testid="screen-header"] {
+    height: auto;
+    min-height: 52px;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+  }
+  .tj-topology-page [data-testid="screen-header"] > div:first-child {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .tj-topology-page [data-testid="screen-header"] > div:last-child {
+    flex: 1 1 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 8px;
+  }
+  .tj-topology-page [data-testid="screen-header"] label {
+    flex: 1 1 190px;
+    min-width: 0;
+  }
+  .tj-topology-page [data-testid="screen-header"] label input {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 639px) {
+  .tj-topology-page [data-testid="screen-header"] {
+    gap: 6px 12px;
+  }
+  /* 窄屏只保留标题与操作；副标题不参与挤压按钮。 */
+  .tj-topology-page [data-testid="screen-header"] p {
+    display: none;
+  }
+  .tj-topology-page [data-testid="screen-header"] > div:last-child {
+    gap: 6px;
+  }
+  .tj-topology-page [data-testid="screen-header"] label {
+    flex: 1 1 150px;
+  }
+  /* 只收紧拓扑页窄屏时间窗按钮的横向内边距，让暂停/全屏不必独占一行；按钮高度与命中语义不变。 */
+  .tj-topology-page [data-testid="screen-header"] [aria-label="统计时间窗"] button {
+    padding-inline: 6px;
+  }
 }

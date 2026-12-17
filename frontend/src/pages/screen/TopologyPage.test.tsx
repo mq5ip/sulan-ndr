@@ -1,4 +1,6 @@
 import { act } from 'react';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -569,5 +571,288 @@ describe('TopologyPage 分层访问关系图', () => {
     expect(document.querySelector('[data-edge-hit="' + K_BACK + '"]')).toBeNull();
     expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy();
     expect(screen.queryByTestId('topology-node-' + INT1)).toBeNull();
+  });
+
+  it('默认展示可点选的访问关系清单；节点详情列出全部关联 IP、方向、关系类型、流量/会话/告警与探针归属', async () => {
+    await mountReady();
+    const K_PROBE = edgeKeyOf(BASE_EDGES[2]);
+    const inspector = screen.getByTestId('topology-inspector-panel');
+    expect(within(inspector).getByText('选择节点或关系')).toBeTruthy();
+    const list = within(inspector).getByTestId('topology-relation-list');
+    expect(within(list).getByTestId('topology-relation-' + K_RISK)).toBeTruthy();
+    expect(within(list).getByTestId('topology-relation-' + K_DNS)).toBeTruthy();
+    expect(within(list).getByTestId('topology-relation-' + K_BACK)).toBeTruthy();
+    expect(within(list).getByTestId('topology-relation-' + K_PROBE)).toBeTruthy();
+
+    // 全图仅 1 条探针，但只有探针端点的 1 条关系可直接归属；其余 3 条明确标注未提供归属
+    const summary = within(inspector).getByTestId('topology-probe-summary').textContent ?? '';
+    expect(summary).toMatch(/可直接归属\s*1\s*条/);
+    expect(summary).toMatch(/未提供归属\s*3\s*条/);
+    expect(summary).toContain('核心探针');
+
+    const riskRow = within(list).getByTestId('topology-relation-' + K_RISK);
+    expect(riskRow.textContent).toContain('203.0.113.9');
+    expect(riskRow.textContent).toContain('核心数据库');
+    expect(riskRow.textContent).toContain('外→内');
+    expect(riskRow.textContent).toContain(formatBytes(5_000_000));
+    expect(riskRow.textContent).toContain('会话 20');
+    expect(riskRow.textContent).toContain('涉警 7');
+    expect(riskRow.textContent).toContain('未提供探针归属');
+    const probeRow = within(list).getByTestId('topology-relation-' + K_PROBE);
+    expect(probeRow.textContent).toContain('探针观测');
+    expect(probeRow.textContent).toContain('核心探针');
+
+    // 从清单点选探针关系：可确认是来源探针，不显示未归属提示
+    fireEvent.click(probeRow);
+    expect(within(inspector).getByText('关系详情')).toBeTruthy();
+    expect(within(inspector).getByTestId('topology-edge-probe').textContent).toContain('来源探针 · 核心探针');
+    expect(within(inspector).queryByTestId('topology-edge-probe-note')).toBeNull();
+
+    // 从清单点选普通涉警关系：明示未提供归属与接口边界
+    fireEvent.click(screen.getByRole('button', { name: /清除选中/ }));
+    fireEvent.click(within(screen.getByTestId('topology-relation-list')).getByTestId('topology-relation-' + K_RISK));
+    expect(within(inspector).getByText('关系详情')).toBeTruthy();
+    expect(within(inspector).getByTestId('topology-edge-relation').textContent).toContain('外→内');
+    expect(within(inspector).getByTestId('topology-edge-probe').textContent).toContain('未提供探针归属');
+    expect(within(inspector).getByTestId('topology-edge-probe-note').textContent).toContain('拓扑接口未返回该流量的采集探针归属');
+
+    // 查看目的节点：INT1 的全部 3 条直连关系（含被访问与主动访问）
+    fireEvent.click(within(inspector).getByRole('button', { name: /查看目的节点/ }));
+    expect(within(inspector).getByText('节点详情')).toBeTruthy();
+    expect(within(inspector).getAllByText(/^告警 \d+$/)).toHaveLength(1);
+    const neighbors = within(inspector).getByTestId('topology-neighbor-list');
+    expect(neighbors.querySelectorAll('button[data-testid^="topology-neighbor-"]')).toHaveLength(3);
+    const nbRisk = within(neighbors).getByTestId('topology-neighbor-' + K_RISK);
+    expect(nbRisk.getAttribute('data-direction')).toBe('incoming');
+    expect(nbRisk.getAttribute('aria-pressed')).toBe('false');
+    expect(nbRisk.textContent).toContain('被访问');
+    expect(nbRisk.textContent).toContain('203.0.113.9');
+    expect(nbRisk.textContent).toContain('外→内');
+    expect(nbRisk.textContent).toContain(formatBytes(5_000_000));
+    expect(nbRisk.textContent).toContain('会话 20');
+    expect(nbRisk.textContent).toContain('涉警 7');
+    expect(nbRisk.textContent).toContain('未提供探针归属');
+    const nbProbe = within(neighbors).getByTestId('topology-neighbor-' + K_PROBE);
+    expect(nbProbe.textContent).toContain('被访问');
+    expect(nbProbe.textContent).toContain('核心探针');
+    expect(nbProbe.textContent).toContain('探针观测');
+    expect(nbProbe.textContent).toContain(formatBytes(40_000_000));
+    expect(nbProbe.textContent).toContain('会话 600');
+    const nbBack = within(neighbors).getByTestId('topology-neighbor-' + K_BACK);
+    expect(nbBack.getAttribute('data-direction')).toBe('outgoing');
+    expect(nbBack.textContent).toContain('访问');
+    expect(nbBack.textContent).not.toContain('被访问');
+    expect(nbBack.textContent).toContain('办公终端');
+    expect(nbBack.textContent).toContain('10.10.2.20');
+    expect(nbBack.textContent).toContain('内→内');
+    expect(nbBack.textContent).toContain('会话 8');
+
+    // 点邻居行切换到该关系详情
+    fireEvent.click(nbRisk);
+    expect(within(inspector).getByText('关系详情')).toBeTruthy();
+    expect(within(inspector).getByText('涉警 7')).toBeTruthy();
+    expect(within(inspector).getByText('TLS')).toBeTruthy();
+    expect(within(inspector).getByTestId('topology-edge-probe').textContent).toContain('未提供探针归属');
+
+    // 详情内返回目的节点，再用对端箭头切换节点：INT1 → INT2
+    fireEvent.click(within(inspector).getByRole('button', { name: /查看目的节点/ }));
+    fireEvent.click(within(inspector).getByRole('button', { name: '切换到节点 办公终端' }));
+    expect(within(inspector).getByText('节点详情')).toBeTruthy();
+    expect(node(INT2).getAttribute('aria-pressed')).toBe('true');
+    expect(node(INT1).getAttribute('aria-pressed')).toBe('false');
+    const wsNeighbors = within(inspector).getByTestId('topology-neighbor-list');
+    expect(wsNeighbors.querySelectorAll('button[data-testid^="topology-neighbor-"]')).toHaveLength(2);
+    const outRow = within(wsNeighbors).getByTestId('topology-neighbor-' + K_BACK);
+    // K_BACK 的源是 INT1、目的是 INT2：站在 INT2 视角它是入方向，但不能把方向误标成内→外
+    expect(outRow.getAttribute('data-direction')).toBe('incoming');
+    expect(outRow.textContent).toContain('被访问');
+    expect(outRow.textContent).not.toContain('内→外');
+    expect(outRow.textContent).toContain('10.10.1.5');
+    expect(outRow.textContent).toContain('内→内');
+    expect(within(inspector).getByRole('button', { name: '切换到节点 核心数据库' })).toBeTruthy();
+  });
+
+  it('搜索资产名 / 探针名 / 完整 IP 时聚焦命中并带出直接关联节点与关系，可清空搜索恢复', async () => {
+    await mountReady();
+    const input = screen.getByLabelText('按网段或 IP 过滤拓扑') as HTMLInputElement;
+    expect(input.getAttribute('aria-label')).toBe('按网段或 IP 过滤拓扑');
+    expect(input.getAttribute('placeholder')).toContain('搜索 IP / 资产 / 探针');
+    const K_PROBE = edgeKeyOf(BASE_EDGES[2]);
+    const clearSearch = () => {
+      const noteEl = screen.getByTestId('topology-search-note');
+      fireEvent.click(within(noteEl).getByRole('button', { name: /清空搜索/ }));
+    };
+
+    // 资产名：命中「核心数据库」→ 带出 EXT1 / INT2 / PROBE1 与 3 条关系，非直连的 EXT2 不出现
+    fireEvent.change(input, { target: { value: '核心数据库' } });
+    await waitFor(() => expect(screen.queryByTestId('topology-node-' + EXT2)).toBeNull(), { timeout: 2000 });
+    expect(node(INT1)).toBeTruthy();
+    expect(node(EXT1)).toBeTruthy();
+    expect(node(INT2)).toBeTruthy();
+    expect(node(PROBE1)).toBeTruthy();
+    expect(hit(K_RISK)).toBeTruthy();
+    expect(hit(K_BACK)).toBeTruthy();
+    expect(hit(K_PROBE)).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_DNS + '"]')).toBeNull();
+    const labelNote = screen.getByTestId('topology-search-note').textContent ?? '';
+    expect(labelNote).toContain('聚焦');
+    expect(labelNote).toContain('核心数据库');
+    expect(labelNote).toContain('个直接关联节点');
+    expect(labelNote).toContain('3 条关系');
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('4 节点 · 3 条关系');
+
+    clearSearch();
+    await waitFor(() => expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy(), { timeout: 2000 });
+    expect(screen.queryByTestId('topology-search-note')).toBeNull();
+    expect(input.value).toBe('');
+
+    // 探针名：命中 PROBE1 → 只带出其直接相连的 INT1 与探针关系
+    fireEvent.change(input, { target: { value: '核心探针' } });
+    await waitFor(() => expect(screen.queryByTestId('topology-node-' + EXT1)).toBeNull(), { timeout: 2000 });
+    expect(node(PROBE1)).toBeTruthy();
+    expect(node(INT1)).toBeTruthy();
+    expect(screen.queryByTestId('topology-node-' + INT2)).toBeNull();
+    expect(screen.queryByTestId('topology-node-' + EXT2)).toBeNull();
+    expect(hit(K_PROBE)).toBeTruthy();
+    expect(document.querySelector('[data-edge-hit="' + K_RISK + '"]')).toBeNull();
+    const probeNote = screen.getByTestId('topology-search-note').textContent ?? '';
+    expect(probeNote).toContain('聚焦');
+    expect(probeNote).toContain('核心探针');
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('2 节点 · 1 条关系');
+
+    clearSearch();
+    await waitFor(() => expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy(), { timeout: 2000 });
+
+    // 完整 IP 不是网段前缀：同样带出直接邻居；IPv4 网段前缀才走严格过滤
+    fireEvent.change(input, { target: { value: '10.10.1.5' } });
+    await waitFor(() => expect(screen.queryByTestId('topology-node-' + EXT2)).toBeNull(), { timeout: 2000 });
+    expect(node(INT1)).toBeTruthy();
+    expect(node(EXT1)).toBeTruthy();
+    expect(node(INT2)).toBeTruthy();
+    expect(node(PROBE1)).toBeTruthy();
+    expect(screen.getByTestId('topology-search-note').textContent).toContain('聚焦');
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('4 节点 · 3 条关系');
+
+    clearSearch();
+    await waitFor(() => expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy(), { timeout: 2000 });
+
+    fireEvent.change(input, { target: { value: '10.10.1' } });
+    await waitFor(() => expect(screen.queryByTestId('topology-node-' + EXT1)).toBeNull(), { timeout: 2000 });
+    expect(node(INT1)).toBeTruthy();
+    expect(screen.queryByTestId('topology-node-' + INT2)).toBeNull();
+    expect(screen.queryByTestId('topology-node-' + PROBE1)).toBeNull();
+    expect(document.querySelector('[data-edge-hit]')).toBeNull();
+    const scopeNote = screen.getByTestId('topology-search-note').textContent ?? '';
+    expect(scopeNote).toContain('网段过滤');
+    expect(scopeNote).toContain('仅保留两端都在网段内的关系');
+    expect(screen.getByTestId('topology-graph-panel').textContent).toContain('1 节点 · 0 条关系');
+    expect(screen.getByTestId('topology-inspector-panel').textContent).toContain('当前关系筛选范围内没有可列出的访问关系');
+
+    clearSearch();
+    await waitFor(() => expect(screen.getByTestId('topology-node-' + EXT2)).toBeTruthy(), { timeout: 2000 });
+    expect(screen.getByTestId('topology-inspector-panel').textContent).toContain('访问关系清单');
+  });
+
+  it('节点关联清单不受图面折叠与 6 条悬停摘要限制，10 个对端全部列出且可点选', async () => {
+    const hub: TopologyNode = {
+      id: 'asset:hub', kind: 'asset', label: '枢纽服务器', ip: '10.20.0.1', hostname: 'hub-01',
+      device_type: 'server', alert_count: 30, risk_score: 70, risk_level: 'high', is_internal: true,
+    };
+    const leaves: TopologyNode[] = Array.from({ length: 10 }, (_, i) => ({
+      id: 'ip:203.0.113.' + (i + 1), kind: 'ip', label: '203.0.113.' + (i + 1),
+      ip: '203.0.113.' + (i + 1), alert_count: i, is_internal: false,
+    }));
+    const edges: TopologyEdge[] = leaves.map((leaf, i) => ({
+      source: leaf.id, target: hub.id, bytes: 10_000_000 * (10 - i), packets: 100,
+      flows: 10 + i, app_protocol: 'TLS', alert_count: i, direction: 'inbound',
+    }));
+    mocks.topology.mockImplementation(() => Promise.resolve(makeResponse({ nodes: [hub, ...leaves], edges, window: 'realtime' })));
+    renderPage();
+    await screen.findByTestId('topology-node-' + hub.id);
+    // 图面默认仅显示 external 前 6 个告警最高的端点
+    expect(externalNodeCount(document.body)).toBe(6);
+    fireEvent.click(node(hub.id));
+    const inspector = screen.getByTestId('topology-inspector-panel');
+    expect(within(inspector).getByText('节点详情')).toBeTruthy();
+    const list = within(inspector).getByTestId('topology-neighbor-list');
+    expect(list.querySelectorAll('button[data-testid^="topology-neighbor-"]')).toHaveLength(10);
+    expect(list.textContent).toContain('共');
+    leaves.forEach((leaf, i) => {
+      const row = within(list).getByTestId('topology-neighbor-' + leaf.id + '->' + hub.id);
+      expect(row.textContent).toContain(leaf.ip as string);
+      expect(row.textContent).toContain('被访问');
+      expect(row.textContent).toContain('外→内');
+      expect(row.textContent).toContain(formatBytes(10_000_000 * (10 - i)));
+      expect(row.textContent).toContain('会话 ' + (10 + i));
+      if (i > 0) expect(row.textContent).toContain('涉警 ' + i);
+      expect(row.textContent).toContain('未提供探针归属');
+    });
+
+    // 点选一个图面被折叠（第 1 个端点 alert 最低，默认不可见）的邻居：进入关系详情并自动展开
+    const hiddenLeaf = leaves[0];
+    expect(screen.queryByTestId('topology-node-' + hiddenLeaf.id)).toBeNull();
+    fireEvent.click(within(list).getByTestId('topology-neighbor-' + hiddenLeaf.id + '->' + hub.id));
+    expect(within(inspector).getByText('关系详情')).toBeTruthy();
+    await waitFor(() => expect(screen.getByTestId('topology-node-' + hiddenLeaf.id)).toBeTruthy());
+    expect(externalNodeCount(document.body)).toBe(10);
+    expect(screen.queryByTestId('topology-expand-external')).toBeNull();
+    // 选中关系后右栏切换为该条关系的详情（清单仅用于未选中状态）
+    expect(screen.queryByTestId('topology-relation-list')).toBeNull();
+    expect(within(inspector).getByText('未提供探针归属')).toBeTruthy();
+  });
+});
+
+const topologyCss = readFileSync(resolve(__dirname, 'topology/topology.css'), 'utf-8');
+
+describe('TopologyPage pointer-events 交互契约', () => {
+  it('SVG 背景网格的 pointer-events:none 不再命中页面布局或任何交互控件', async () => {
+    const extras: TopologyNode[] = Array.from({ length: 6 }, (_, i) => {
+      const ip = `198.51.100.${10 + i}`;
+      return { id: `ip:${ip}`, kind: 'ip', label: ip, ip, alert_count: 0, is_internal: false };
+    });
+    mocks.topology.mockImplementation(() =>
+      Promise.resolve(makeResponse({ nodes: [...BASE_NODES, ...extras], edges: BASE_EDGES })),
+    );
+    const style = document.createElement('style');
+    style.textContent = topologyCss;
+    document.head.appendChild(style);
+    try {
+      const { container } = await mountReady();
+      const page = screen.getByTestId('topology-page');
+      const layout = container.querySelector('.tj-screen-grid.tj-topology-layout-grid');
+      expect(layout).not.toBeNull();
+      expect(layout?.classList.contains('tj-topology-grid')).toBe(false);
+      expect(window.getComputedStyle(layout as Element).pointerEvents).not.toBe('none');
+
+      // 背景 rect 仍是唯一的 .tj-topology-grid，并继续不拦截指针；布局改用独立类名。
+      const background = container.querySelector('svg.tj-topology-svg > rect.tj-topology-grid');
+      expect(background).not.toBeNull();
+      expect(container.querySelectorAll('.tj-topology-grid')).toHaveLength(1);
+      expect(container.querySelector('.tj-topology-grid')).toBe(background);
+      expect(window.getComputedStyle(background as Element).pointerEvents).toBe('none');
+
+      // 真实加载拓扑 CSS 后读取 computed pointer-events：所有鼠标入口都不能继承 none。
+      const edgeHit = hit(K_RISK);
+      const interactive: Record<string, Element> = {
+        图谱节点: node(INT1),
+        访问关系筛选: within(screen.getByTestId('topology-relation-filter')).getByRole('button', { name: /^全部/ }),
+        搜索框: screen.getByLabelText('按网段或 IP 过滤拓扑'),
+        右侧关系清单: screen.getByTestId('topology-relation-' + K_RISK),
+        展开节点: screen.getByTestId('topology-expand-external'),
+      };
+      expect(page.contains(layout)).toBe(true);
+      Object.entries(interactive).forEach(([label, el]) => {
+        expect(window.getComputedStyle(el).pointerEvents, label).not.toBe('none');
+      });
+      expect(window.getComputedStyle(edgeHit).pointerEvents).toBe('stroke');
+
+      // 防止布局类名与 SVG 背景类名重新合流为同一条全局禁用规则。
+      expect(topologyCss).toContain('.tj-topology-svg .tj-topology-grid {');
+      expect(topologyCss).toContain('.tj-screen-grid.tj-topology-layout-grid {');
+      expect(topologyCss).not.toMatch(/^\s*\.tj-topology-grid\s*\{/m);
+      expect(topologyCss).not.toContain('.tj-screen-grid.tj-topology-grid {');
+    } finally {
+      style.remove();
+    }
   });
 });

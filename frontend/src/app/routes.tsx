@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { lazy, type ReactNode } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import {
   Activity,
@@ -30,36 +30,38 @@ import {
 } from 'lucide-react';
 import type { Role } from '@/types/api';
 
-import OverviewPage from '@/pages/screen/OverviewPage';
-import TopologyPage from '@/pages/screen/TopologyPage';
-import GeoPage from '@/pages/screen/GeoPage';
-import AttackChainPage from '@/pages/screen/AttackChainPage';
-import DashboardPage from '@/pages/dashboard/DashboardPage';
-import CapturePage from '@/pages/capture/CapturePage';
-import DetectionPage from '@/pages/detection/DetectionPage';
-import EventsPage from '@/pages/events/EventsPage';
-import EventDetailPage from '@/pages/events/EventDetailPage';
-import AlertsPage from '@/pages/alerts/AlertsPage';
-import AlertDetailPage from '@/pages/alerts/AlertDetailPage';
-import SearchPage from '@/pages/search/SearchPage';
-import AssetsPage from '@/pages/assets/AssetsPage';
-import AssetDetailPage from '@/pages/assets/AssetDetailPage';
-import IntelPage from '@/pages/intel/IntelPage';
-import AiPage from '@/pages/ai/AiPage';
-import ReportsPage from '@/pages/reports/ReportsPage';
-import ResponsePage from '@/pages/response/ResponsePage';
-import NotificationsPage from '@/pages/notifications/NotificationsPage';
-import LogsPage from '@/pages/logs/LogsPage';
-import DistributedPage from '@/pages/distributed/DistributedPage';
-import NetworkPage from '@/pages/network/NetworkPage';
-import SystemPage from '@/pages/system/SystemPage';
-import UpgradePage from '@/pages/system/UpgradePage';
-import HostMonitorPage from '@/pages/system/HostMonitorPage';
-import UsersPage from '@/pages/system/UsersPage';
-import AuditPage from '@/pages/system/AuditPage';
-import AboutPage from '@/pages/about/AboutPage';
-import AccountSecurityPage from '@/pages/account/AccountSecurityPage';
-import AccountAppearancePage from '@/pages/account/AccountAppearancePage';
+// 路由级懒加载：首屏只下载当前路由所需的页面 chunk，其余页面在导航时按需加载。
+// 每条路由仍保留 element: <XxxPage />，路由元数据与权限/导航契约不变。
+const OverviewPage = lazy(() => import('@/pages/screen/OverviewPage'));
+const TopologyPage = lazy(() => import('@/pages/screen/TopologyPage'));
+const GeoPage = lazy(() => import('@/pages/screen/GeoPage'));
+const AttackChainPage = lazy(() => import('@/pages/screen/AttackChainPage'));
+const DashboardPage = lazy(() => import('@/pages/dashboard/DashboardPage'));
+const CapturePage = lazy(() => import('@/pages/capture/CapturePage'));
+const DetectionPage = lazy(() => import('@/pages/detection/DetectionPage'));
+const EventsPage = lazy(() => import('@/pages/events/EventsPage'));
+const EventDetailPage = lazy(() => import('@/pages/events/EventDetailPage'));
+const AlertsPage = lazy(() => import('@/pages/alerts/AlertsPage'));
+const AlertDetailPage = lazy(() => import('@/pages/alerts/AlertDetailPage'));
+const SearchPage = lazy(() => import('@/pages/search/SearchPage'));
+const AssetsPage = lazy(() => import('@/pages/assets/AssetsPage'));
+const AssetDetailPage = lazy(() => import('@/pages/assets/AssetDetailPage'));
+const IntelPage = lazy(() => import('@/pages/intel/IntelPage'));
+const AiPage = lazy(() => import('@/pages/ai/AiPage'));
+const ReportsPage = lazy(() => import('@/pages/reports/ReportsPage'));
+const ResponsePage = lazy(() => import('@/pages/response/ResponsePage'));
+const NotificationsPage = lazy(() => import('@/pages/notifications/NotificationsPage'));
+const LogsPage = lazy(() => import('@/pages/logs/LogsPage'));
+const DistributedPage = lazy(() => import('@/pages/distributed/DistributedPage'));
+const NetworkPage = lazy(() => import('@/pages/network/NetworkPage'));
+const SystemPage = lazy(() => import('@/pages/system/SystemPage'));
+const UpgradePage = lazy(() => import('@/pages/system/UpgradePage'));
+const HostMonitorPage = lazy(() => import('@/pages/system/HostMonitorPage'));
+const UsersPage = lazy(() => import('@/pages/system/UsersPage'));
+const AuditPage = lazy(() => import('@/pages/system/AuditPage'));
+const AboutPage = lazy(() => import('@/pages/about/AboutPage'));
+const AccountSecurityPage = lazy(() => import('@/pages/account/AccountSecurityPage'));
+const AccountAppearancePage = lazy(() => import('@/pages/account/AccountAppearancePage'));
 
 export type NavGroupId = 'screen' | 'monitor' | 'analyze' | 'respond' | 'platform';
 

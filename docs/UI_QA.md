@@ -824,3 +824,121 @@
 ### 26.4 验证与未验证边界
 - 自动化：后端 analytics/capture 318 passed，GeoIP/dashboards 51 passed，审计分页 11 passed，新增锁重试 3 passed；前端 typecheck exit 0，全量 93 files / 719 tests passed，build exit 0（2693 modules）。
 - 未验证边界：尚未在真实浏览器中实测各表单页滚轮与四主题矩阵；Geo 慢查询优化与采集恢复需部署新版本到运行中的测试主机后再做端到端复核。
+
+---
+
+## 27. 2026-12-18 访问关系图可读性重设计（v1.0.11 / t1）
+
+### 27.1 范围与契约
+- 本轮只修改访问关系图：`pages/screen/TopologyPage.tsx`、`TopologyPage.test.tsx`、`pages/screen/topology/` 的 `topologyInsights.ts` / `topologyInsights.test.ts` / `topologyLayout.ts` / `TopologyGraph.tsx` / `topology.css`，以及本节追加；未改版本号、其它页面、共享 `ScreenUI/ScreenLayout/screen.css`，未提交或发布。
+- 三栏分层 SVG、箭头方向/线宽/涉警流光、实时/暂停/时间窗/含探针/缩放/平移/复位/双击下钻、四主题、加载/错误/空态全部保留。既有 `data-testid` 不删不改；搜索框 `aria-label="按网段或 IP 过滤拓扑"` 保持，placeholder 扩为“搜索 IP / 资产 / 探针 / 网段”。新增 `topology-search-note`、`topology-relation-list`、`topology-relation-*`、`topology-probe-summary`、`topology-neighbor-list`、`topology-neighbor-*`、`topology-risk-chips`、`topology-edge-relation`、`topology-edge-probe`、`topology-edge-probe-note` 等增量钩子。
+- `TopologyPage.test.tsx` 仍覆盖既有网段过滤/实时/时间窗/含探针/缩放/风险/空态契约，并新增 3 个 DOM 交互用例（14 → 17）；`topologyInsights.test.ts` 新增 12 个纯函数用例，`topologyLayout.test.ts`(16)、`topologyView.test.ts`(13) 保持通过。
+
+### 27.2 默认可读性与交互重设计
+- 节点卡片主行显示资产名（回退 IP），副行显示“内网 / 外网 / 探针”分区徽标 + IP · hostname（无 hostname 回退设备类型）；节点 aria-label、键盘操作、tooltip 保留并补充分区。`CARD_HEIGHT` 56→60、`ROW_GAP` 12→14，给两行身份信息留空间。
+- 未选中时右栏不再只是空态：`relationIndex` 按“涉警数↓ → 字节↓ → key”排序汇总当前范围关系，默认最多 60 条；每行直接显示“谁 → 谁”、关系类型、字节、会话、涉警、探针归属/未归属，整行可点选进入关系详情。面板顶部另给出 `probeAttributionSummary`（可直接归属 N 条 / 未提供归属 M 条 / 可确认探针）。
+- 选中节点时显示 `neighborsOfNode` 的全部关联访问：方向徽标（访问/被访问，按真实边方向而非对端位置）、对端资产名与 IP、关系类型、流量/会话/涉警、探针归属；点行进入关系详情，点右侧独立箭头切换到对端节点。自动包含当前布局折叠隐藏的对端，列表项高亮当前关系；不回改被选边。
+- 选中关系时详情新增“关系类型”（含中文说明）与“探针归属”字段；未归属时明确显示“未提供探针归属”及原因说明，不显示伪造探针。
+- 搜索抽为纯函数 `searchTopology`：空查询不过滤；多词 AND，匹配 IP、资产名、hostname、device_type、节点 ID、分区/类型中英文关键词。普通词走焦点模式（命中节点 + 1 跳直接关联节点 + 任一端命中的关系）；仅单个完整/点分 IPv4 前缀且无节点完整匹配时沿用严格网段过滤（仅两端均在范围内的关系）。顶部 note 给出命中/带出节点数和关系数，并提供“清空搜索”；无结果空态与“清空过滤”保留。
+- 右侧风险节点改为可换行的紧凑 chips（IP/资产名 + 告警数，选中高亮），Top 流量面板保留原结构；新增样式只引用 `--tj-*` 主题 token，六类关系色与原主题兼容。
+
+### 27.3 探针归属边界（不编造）
+- 现有 `/dashboards/topology` 后端按 `src_ip/dst_ip/protocol/app_protocol/direction` 聚合，返回的边只有 `source/target/bytes/packets/flows/protocol/app_protocol/alert_count/direction/severity`，没有“实际采集探针/上报探针”字段（`src/backend/app/domains/dashboards/service.py:1053-1313`）。本轮按范围不改后端。
+- 因此 `edgeProbeAttribution` 只对端点 `kind === "probe"` 的关系给出可确认归属（来源/目的探针，双探针显示两端，自环只记一次）；缺端点或普通资产间关系一律为“未提供探针归属”，不按图中探针名字猜测。清单行、关系详情与探针概要都标明这一语义。若要逐条流真实显示上报探针，需后端在拓扑边补充探针标识后由前端接入。
+
+### 27.4 响应式修复
+- `<1280px` 的共享 `.tj-screen-grid` 原会把拓扑单列行压成较矮的固定行轨，导致图谱压住右栏/下方 inspector。现仅给拓扑页增加作用域类 `.tj-topology-page` / `.tj-topology-grid`：单列行轨改为 `max-content`、由外层网格统一纵向滚动；`<xl` 图谱最小高 340px（`sm` 起 520px），inspector 不再用 flex 压缩而随关联清单自然展开；`xl` 仍是 12 栅格、图 8/右列 4，保持内部滚动。
+- 拓扑页 header 在 `<1280px` 允许换行；`<640px` 隐藏说明副标题、收紧间距和时间窗按钮横向 padding，使搜索在首行、新鲜度一行、时间窗/暂停/全屏同一行，无横向溢出。只影响拓扑页面，未改共享组件。
+
+### 27.5 自动化证据（2026-12-18 最终独立重跑）
+| 命令 | 最终实跑结果 |
+| --- | --- |
+| `npm --prefix src/frontend run typecheck` | exit 0（`tsc --noEmit` 无输出） |
+| `npm --prefix src/frontend test -- src/pages/screen/TopologyPage.test.tsx src/pages/screen/topology/topologyLayout.test.ts src/pages/screen/topology/topologyView.test.ts src/pages/screen/topology/topologyInsights.test.ts` | exit 0；4 个文件 / 58 个用例全部通过（TopologyPage 17、insights 12、layout 16、view 13；仅既有 React Router Future Flag 警告在 stderr） |
+| `npm --prefix src/frontend test` | **最终 exit 0：102 个文件 / 763 个用例全部通过**（Duration 168.00s，含拓扑 4 个文件；仅既有 React Router Future Flag 警告）。过程记录：首次全量 100 文件 / 757 用例中唯一失败在非 t1 的 `src/api/normalize.test.ts:59`（recent_alerts 被补默认字段）；该文件及实现不在 t1 范围，未由 t1 修改；已通知 `frontend-overview`。其修复 `normalize.ts`（仅收口已存在字段，不补缺失字段）后，本成员独立重跑 `npm --prefix src/frontend test -- src/api/normalize.test.ts` → 1 文件 / 16 用例通过，再独立重跑全量得到上述 exit 0。 |
+| `npm --prefix src/frontend run build` | 全量测试结束后单独执行，最终复跑 exit 0；vite 构建成功，`TopologyPage-CT-Yj2Rf.js` 63.86 kB（gzip 20.08 kB），built in 11.11s |
+
+### 27.6 临时夹具预览与截图（非 E2E）
+- 只做了页面级视觉自查：临时 Vite 入口 + 固定 11 节点 / 14 关系夹具（mock `dashboardsApi.topology`），外层用“预览外壳占位（非产品顶栏/底栏）”近似真实内容区高度；用 Headless Edge + CDP `Emulation.setDeviceMetricsOverride` 设置真实 CSS 视口，程序化切换主题、选节点/关系、输入搜索后截图。临时入口、驱动与夹具均已删除，不参与产品构建。
+- 截图均保留在 `output/capture/`，人工逐张查看：
+  - 1440×900：`topology-v111-xuanqing-1440.png`（默认关系清单）、`topology-v111-xuanqing-node-1440.png`（核心数据库节点，6 条关联访问在 DOM 中）、`topology-v111-xuanqing-edge-1440.png`（203.0.113.9 → 核心数据库关系详情）、`topology-v111-xuanqing-search-1440.png`（搜索“核心探针”）、`topology-v111-haoyue-1440.png`（浅色）、`topology-v111-liujin-1440.png`、`topology-v111-qinglan-1440.png`。
+  - 宽屏：`topology-v111-xuanqing-1920.png`（1920×1080）、`topology-v111-xuanqing-1280.png`（1280×800）。
+  - 单列响应式：`topology-v111-xuanqing-1024.png`（1024×768）、`topology-v111-xuanqing-768.png`（768×1024）、`topology-v111-xuanqing-390.png` 与 `topology-v111-haoyue-390.png`（390×844 深/浅主题）；`topology-v111-xuanqing-node-1024-detail.png`、`topology-v111-xuanqing-node-390-detail.png` 为选中节点后将外层网格滚到 inspector 的截图，可见全部 6 条关联访问及方向/关系/流量/会话/涉警/探针归属。
+- CDP 实测量：1440×900 header 52px、grid 706px、inspector 397px；1280×800 grid 620px；1024×768 header 92px、单列行轨 `520px + 1575.38px`、grid 可视 553px / 可滚 2107px、graph bottom 689 < inspector top 701（不再重叠）；768×1024 graph bottom 771 < inspector top 783；390×844 header 由 196px 降到 158px、grid 可视 519px / 可滚 1988px、行轨 `340px + 1636.25px`、graph bottom 615 < inspector top 627。各测量点 `headerOverflow=0`、`gridOverflowX=0`、文档宽等于视口宽。
+- 已目视结论：四主题默认态、节点详情、关系详情、搜索聚焦均无重叠/明显错位，浅色与深色主题的前景/关系色/探针金标可读；1440 右栏清单需在面板内滚动阅读更多（DOM 全量）；1024 图占满首屏后，外层纵向滚动可看到 inspector 且全部 6 条关联访问清晰可点。
+
+### 27.7 未验证边界
+- 未启动真实 NDR 前后端服务，未用真实采集数据、真实 WebSocket 推送或真实认证会话验证；截图是 mock 夹具的静态页面级预览，不构成 E2E/实机联调。实时刷新、暂停计时、时间窗切换、含探针开关、全屏、真实登录/主题切换的实际交互仍须在集成环境补验。
+- 仅用程序化 `.click()` / 原生 input value setter 触发选中与搜索；未做真实鼠标滚轮/拖拽/双标捏合/触摸、键盘 Tab 全链路、reduced-motion 与 80 节点真实数据性能的浏览器验证。
+- 390px 窄屏下分层图会按宽度自动缩到约 0.33 倍，节点文字过小，只适合当总览；实际窄屏操作应使用其下方可读的访问关系清单（无横向溢出）。极端小屏/旧 WebView/真实大屏拼接与外部产品顶/底栏叠加未测。
+- 全量 vitest 首次曾因非 t1 的 `src/api/normalize.test.ts:59` 并发回归失败；`frontend-overview` 修复后已由本成员独立重跑该文件（16/16）与全量（102 文件 / 763 用例全通过）。未修改其它页面/API 实现来掩盖失败。
+
+---
+
+## 28. 2026-12-18 态势总览“页面运行出错”根因修复与前端首屏优化（v1.0.11 / t2）
+
+### 28.1 根因与复现边界
+- “页面运行出错”来自 `pages/errors/RouteErrorPage.tsx:12`（路由级 `errorElement`）；`/screen/overview` 使用没有本地错误边界的 `ScreenLayout`，总览渲染异常会冒泡到该页并显示 `error.message`。本轮没有拿到线上 1.0.9 主机该次错误的 message/堆栈或原始 overview/traffic 响应，也没有可复现的真实会话，因此不能把线上具体报错文案逐字归因。用与后端 `dashboards/service.py` 一致的规范响应在 jsdom 中渲染正常，未把规范数据误判为根因。
+- 数据形状审查确认两个可实际复现的崩溃面：① API 归一化此前只保证外层容器是数组/对象，数组元素内的 `severity/status/title/alert_type/...` 仍可能是数字、对象或 null，`normalizeSeverity().toLowerCase()`、`StatusPill` 的 `status.toLowerCase()`、`truncateText(alert_type)` 的 `.slice` 以及 React child 渲染都会抛 TypeError；② 数组容器合法而混入 null/标量元素时，`sourceItems`、`top_alert_types`、`app_protocol_distribution`、`top_risky_assets`、`severity_distribution`、`trends`、`timeline` 在逐项读属性时抛出 `Cannot read properties of null (reading 'source')`（新增回归测试先失败、修复后通过）。
+- 隔离环境临时类型 fuzz：对规范响应体 70 个字段路径 × 5 种替换值（null/string/number/object/array）逐例重新渲染并外包错误边界捕获；修复前记录 50 条崩溃，修复后 `FUZZCRASH` 为 0。临时 fuzz 用例与日志已删除，不参与构建。
+
+### 28.2 总览与共享组件健壮性修复
+- `src/frontend/src/api/normalize.ts`：`normalizeOverview` / `normalizeTraffic` 对数组元素做字段收口：字符串字段非 string → 安全默认，数值非有限 → 0/`undefined`，`tags` 非数组 → 空数组；`coercePresent` 只收口**已存在**的字段、缺失字段保持缺失，保留最小对象透传契约（`normalize.test.ts:59`）。null/标量数组元素继续被过滤。
+- `src/frontend/src/pages/screen/OverviewPage.tsx`：新增 `objectRows` 并在 `mergeAlerts`、流量趋势、告警趋势、来源、告警类型、应用协议、风险资产、严重度分布统一过滤 null/标量元素；图表与列表空态按过滤后的行数判断；`liveAlertFromEvent` 的 id/title/severity/status 等增加类型守卫，保留安全回退文案（“（无标题告警）”“（无标题事件）”“未知主机”等）。
+- 共享渲染 helpers 防漂移：`components/domain/SeverityBadge.tsx`、`StatusPill.tsx`、`MitreBadge.tsx`、`Chips.tsx` 对未知输入使用 `typeof` 守卫并回退既有默认值，避免非字符串输入在 `.toLowerCase()` / `.trim()` 处抛错；合法输入与既有文案/DOM 契约不变。
+- 新增回归：`src/frontend/src/api/normalize.overview.test.ts`（2 例）锁定标量收口与过滤；`src/frontend/src/pages/screen/OverviewPage.robustness.test.tsx`（4 例）覆盖规范数据、容器非数组/对象、元素 null/字段错型、overview 与 traffic 同时 null，且断言无错误边界触发。
+
+### 28.3 首屏加载与轮询低风险优化
+- 路由级懒加载：`app/routes.tsx` 的页面元素改为 `React.lazy` 动态 import；`router.tsx` 的 `GatedRoute` 保持 `RequireRole` 权限守卫，按 `RequireRole → RouteChunkErrorBoundary(resetKey=pathname) → Suspense(RouteLoading) → route.element` 包裹。30 个页面路径、4 个 `/screen/*` 路由、默认重定向、404、`RouteErrorPage` 契约不变；资源加载失败显示可重试兜底，非 chunk 错误继续冒泡给 `RouteErrorPage`，切换路径清除错误态。新增 `components/RouteChunkBoundary.test.tsx`（5 例）与 `router.lazy.test.tsx`（5 例）。
+- `vite.config.ts` 的 `manualChunks` 显式按 node_modules 路径分包并兼容 Windows 路径分隔符：echarts/zrender → `echarts`；react-dom/router/scheduler/tslib → `react`；@tanstack query/table → `query`。此前 echarts 虽是独立 chunk，但被共用的 `tslib` 合并进了 echarts chunk，入口引用 helper 导致 `index.html` 仍 modulepreload 整包 echarts；现在 `tslib` 归入 react，`index.html` 只预加载 index/react/query/CSS，echarts 只在打开图表页时加载。
+- 总览实时订阅使用 `OVERVIEW_LIVE_EVENT_TYPES` 剔除每 5 秒一次的 `stats.tick`：该节拍只表示采集统计，不代表总览数据变化，原先会触发 useScreenLive 对 screen 查询失效，使 overview/traffic 每 5 秒丢缓存重取并重置 3s 轮询；alert/incident/attack_chain/probe/capture 等真实变化事件仍触发失活，实时新鲜度不回退。回归第 1 例断言订阅清单含 `alert.created` 且不含 `stats.tick`。
+
+### 28.4 最终自动化验证（2026-12-18 本快照）
+| 命令 | 实跑结果 |
+| --- | --- |
+| `npm --prefix src/frontend run typecheck` | exit 0（`tsc --noEmit` 无输出） |
+| `npx vitest run src/api/normalize.test.ts src/api/normalize.overview.test.ts src/pages/screen/OverviewPage.robustness.test.tsx src/components/RouteChunkBoundary.test.tsx src/router.lazy.test.tsx --reporter=verbose`（workdir `src/frontend`） | exit 0；5 个文件 / 32 例全部通过 |
+| `npx vitest run --reporter=dot`（workdir `src/frontend`，确认无其他成员测试后单独重跑） | exit 0；98 个文件 / 750 例全部通过，37.43s（仅既有 React Router future flag 警告） |
+| `npm --prefix src/frontend run build`（清掉历史并发构建残留 dist 后单独重建） | exit 0；built in 10.02s，dist 115 个文件，`echarts-*.js` 1 个；`index.html` 不再引用 echarts |
+- 27.5 / 27.7 记录的 `normalize.test.ts:59` 失败在本轮已修复（`coercePresent` 只改写已存在字段）；27.7 的 102 文件/763 例是 t1 独立重跑记录，t2 临时 scratch 测试清理后同树再跑为 98 文件/750 例全部通过（当前测试文件枚举也是 98），集成后仍须再跑。
+
+### 28.5 构建产物前后对比（同一台机器、zlib level 9 同口径实测）
+| 资源 | 改前 | 改后 | 说明 |
+| --- | --- | --- | --- |
+| 入口 `index-*.js` | 2,070,924 B / gzip 571,597 B | 402,518 B / gzip 124,692 B | 页面代码移出入口；gzip -78.2% |
+| `react-*.js` | 208,647 / 68,098 | 211,732 / 69,256 | 归入 tslib 后略增 |
+| `query-*.js` | 93,959 / 26,220 | 92,979 / 25,707 | 基本不变 |
+| `echarts-*.js` | 770,316 / 257,072，**入口预加载** | 768,377 / 256,188，**懒加载、不在 index.html** | 不进首屏 |
+| 首屏初始 JS 合计 | 3,143,846 / 922,987 | 707,229 / 219,655 | raw **-77.50%**，gzip **-76.20%** |
+| 首屏 CSS `index-*.css` | 116,874 B | 101,735 B / gzip 17,655 B | raw -12.95% |
+- 改后新增的 `OverviewPage-BGGc3Ov1.js` 27,391 B / gzip 8,552 B 为路由懒加载 chunk，仅打开总览时加载；本表仅比较构建产物字节，不等同于实机 LCP/INP。
+
+### 28.6 未验证边界
+- 未在真实浏览器中连真实 NDR 前后端/真实登录态/真实 WebSocket 复现并点击错误页；单测为 jsdom + mock ECharts/dashboards/realtime。真实接口若返回与规范完全不同的顶层类型，也仍需集成环境观察；本轮仅证明已构造的形状漂移与空元素可安全降级。
+- 无线上原始 error.message/响应，无法证实线上 `Cannot read properties of undefined (reading 'length')` 文案已被逐字消除；需发布后以真实主机验证。
+- 懒加载资源失败兜底、路由切换清错仅由单测模拟 dynamic import reject 验证，未在真实静态服务器上断网/删 chunk 实测；部署必须一并发布新的带 hash 的 assets，避免旧 index.html 引用不存在的 chunk。
+- 性能只量化了构建产物字节，未做真实网络限速下的 LCP/INP/TTI 或浏览器 Profile；未改后端查询/缓存实现（t3 负责），未做真实大数据表格压力测试。
+- 全量绿灯属于当前工作树快照；其他成员并行修改后须在集成阶段独立重跑 typecheck/全量 vitest/build。
+
+---
+
+## 29. 2026-12-18 访问关系图 pointer-events 同名类冲突阻断修复（v1.0.11 / t7）
+
+### 29.1 根因与修复
+- t4 真实 Chromium 验收反馈：`src/frontend/src/pages/screen/topology/topology.css:59` 的 `.tj-topology-grid { pointer-events:none }` 原本用于 `TopologyGraph.tsx:655` 的 SVG 背景网格 rect，但 `TopologyPage.tsx` 最外层布局栅格也同时挂了 `tj-topology-grid`。祖先容器的 `pointer-events:none` 被节点按钮、搜索框、关系筛选、关系清单和展开按钮继承，导致整个页面的鼠标命中被阻断（`getComputedStyle(node).pointerEvents === "none"`，`elementsFromPoint` 不含控件）。
+- 修复采用“布局类与 SVG 背景类彻底分离 + 背景规则收窄”双保险：`TopologyPage.tsx:350` 布局栅格改为 `tj-screen-grid tj-topology-layout-grid ...`；`topology.css` 的背景规则限定为 `.tj-topology-svg .tj-topology-grid { pointer-events:none; }`，并同步 `@media (max-width:1279px)` 单列行轨选择器为 `.tj-screen-grid.tj-topology-layout-grid`。`TopologyGraph.tsx` 的背景 rect 类名与样式语义保持不变（仍不拦截指针），没有改动接口、文案、`data-testid`、既有交互逻辑或其它页面。
+
+### 29.2 回归测试
+- `TopologyPage.test.tsx` 新增「TopologyPage pointer-events 交互契约」用例：测试内把真实 `topology.css` 注入 jsdom `<style>`（结束后 `finally` 移除），用 `getComputedStyle` 校验计算值。布局容器、图谱节点按钮、关系筛选「全部」chip、搜索输入框、右侧关系清单行、展开节点按钮的 `pointer-events` 均不得为 `none`；边 hit path 为 `stroke`；SVG 背景 rect 仍为 `none` 且是页面中唯一 `.tj-topology-grid` 元素。DOM 断言要求布局使用新类且不含旧类。
+- 同一用例还以 CSS 源文本防止复发：必须有 `.tj-topology-svg .tj-topology-grid {` 与 `.tj-screen-grid.tj-topology-layout-grid {`，不得出现行首独立的 `.tj-topology-grid {` 或旧的 `.tj-screen-grid.tj-topology-grid {` 规则。原有 58 个拓扑用例未删减、未弱化。
+
+### 29.3 实跑结果（本成员独立运行）
+| 命令 | 结果 |
+| --- | --- |
+| `npm --prefix src/frontend run typecheck` | exit 0（`tsc --noEmit` 无输出） |
+| `npx --prefix src/frontend vitest run --root src/frontend src/pages/screen/TopologyPage.test.tsx src/pages/screen/topology --reporter=dot` | exit 0；4 个文件 / 59 个用例全部通过（TopologyPage 18、insights 12、layout 16、view 13）；Duration 9.63s；仅有既有 Tailwind content 配置 warning 与 React Router Future Flag warning |
+- 按 t7 约束，本次未运行全量 vitest 或 build（qa-browser 正做验收，避免并行构建冲突）；集成后仍须由验收方独立全量/构建与真实浏览器复验。
+
+### 29.4 未验证边界
+- 本成员未重跑真实 Chromium 的真实鼠标命中/E2E；回归证明的是加载实际 CSS 后 jsdom 计算的 `pointer-events` 与源码规则隔离，真实浏览器中的元素命中、拖拽/滚轮/触摸仍需 t4/qa-browser 复验。
+- 本修复未修改 `TopologyGraph.tsx`；背景 rect 的 `pointer-events:none` 语义和 SVG 自身 `pointer-events:none` 由既有样式保留，边命中仍依靠 `.tj-topology-edge-hit { pointer-events:stroke }`。

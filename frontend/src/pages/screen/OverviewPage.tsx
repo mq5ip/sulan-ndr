@@ -40,7 +40,7 @@ import { RiskScore } from '@/components/domain/RiskScore';
 import { SeverityBadge, normalizeSeverity, severityLabel } from '@/components/domain/SeverityBadge';
 import { StatusPill } from '@/components/domain/StatusPill';
 import { useWsStatus } from '@/realtime/hooks';
-import type { AlertOut, Severity } from '@/types/api';
+import type { Severity } from '@/types/api';
 import type { IncidentLite, ScreenWindow } from '@/types/screen';
 import { formatBytes, formatCompactNumber, formatNumber, formatRelativeTime, formatTime } from '@/lib/format';
 import { cn } from '@/lib/cn';
@@ -59,7 +59,7 @@ import {
 import { DetailViewIcon } from './components/ViewportControls';
 import { ScreenDetailDialog } from './components/ScreenDetailDialog';
 import { ScreenChart, chartRenderMode } from './components/ScreenChart';
-import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
+import { SCREEN_LIVE_EVENT_TYPES, usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
 import { buildTrafficTrendOption } from './overviewTrafficOption';
 import { screenQueryRefetchInterval } from './realtime';
 import {
@@ -81,6 +81,18 @@ interface LiveAlert {
   dst_ip?: string | null;
   created_at?: string | null;
   incident_id?: number | null;
+}
+
+/** 总览页订阅的 WS 事件：从大屏统一下发清单中剔除 `stats.tick`。
+ * 后端 core.stats_tick 每 5 秒广播一次 stats.tick（只表示采集统计节拍，不代表总览数据变化）；
+ * 若订阅它，useScreenLive 会在每次 tick（600ms 合并后）invalidate 所有 `screen` 查询，
+ * 令 overview/traffic 每 5 秒丢缓存重取，并重置 realtime 的 3s 轮询计时。
+ * 真实数据变更仍由 alert/incident/attack_chain/probe/capture 等事件触发失效。 */
+export const OVERVIEW_LIVE_EVENT_TYPES: string[] = SCREEN_LIVE_EVENT_TYPES.filter((type) => type !== 'stats.tick');
+
+/** 仅保留对象元素：数组容器合法但混入 null/标量时，逐项读取属性仍会抛 TypeError（fuzz 实测）。 */
+function objectRows<T extends object>(value: readonly T[] | null | undefined): T[] {
+  return Array.isArray(value) ? value.filter((item): item is T => item !== null && typeof item === 'object') : [];
 }
 
 function splitBytes(bytes: number | null | undefined): { value: string; unit: string } {
@@ -108,17 +120,22 @@ function liveAlertFromEvent(data: unknown): LiveAlert | null {
   };
 }
 
-function toLiveAlert(a: AlertOut): LiveAlert {
+/** 接口告警 → 可渲染 LiveAlert：逐字段校验类型（接口字段类型漂移时不把对象/数字当字符串渲染）。
+ *  无合法数字 id 的记录无法生成详情链接，直接丢弃。 */
+function toLiveAlert(a: unknown): LiveAlert | null {
+  if (!a || typeof a !== 'object') return null;
+  const r = a as Record<string, unknown>;
+  if (typeof r.id !== 'number' || !Number.isFinite(r.id)) return null;
   return {
-    id: a.id,
-    alert_uid: a.alert_uid,
-    title: a.title,
-    severity: a.severity,
-    status: a.status,
-    src_ip: a.src_ip,
-    dst_ip: a.dst_ip,
-    created_at: a.created_at,
-    incident_id: a.incident_id,
+    id: r.id,
+    alert_uid: typeof r.alert_uid === 'string' ? r.alert_uid : undefined,
+    title: typeof r.title === 'string' && r.title ? r.title : '（无标题告警）',
+    severity: typeof r.severity === 'string' ? r.severity : 'info',
+    status: typeof r.status === 'string' ? r.status : undefined,
+    src_ip: typeof r.src_ip === 'string' ? r.src_ip : null,
+    dst_ip: typeof r.dst_ip === 'string' ? r.dst_ip : null,
+    created_at: typeof r.created_at === 'string' ? r.created_at : null,
+    incident_id: typeof r.incident_id === 'number' && Number.isFinite(r.incident_id) ? r.incident_id : null,
   };
 }
 
@@ -141,9 +158,10 @@ function AlertStream({
   retrying: boolean;
 }) {
   const navigate = useNavigate();
+  const list = Array.isArray(alerts) ? alerts : [];
   if (error) return <ScreenError message={error} onRetry={onRetry} retrying={retrying} />;
   if (loading) return <ScreenSkeleton rows={7} />;
-  if (alerts.length === 0) {
+  if (list.length === 0) {
     return (
       <ScreenEmpty
         title="暂无告警"
@@ -155,7 +173,7 @@ function AlertStream({
   return (
     <div className="tj-screen-scroll h-full overflow-y-auto px-2 pb-2" data-testid="overview-alert-stream">
       <ul className="flex flex-col gap-1">
-        {alerts.map((a) => {
+        {list.map((a) => {
           const sev = normalizeSeverity(a.severity);
           const timeLabel = a.created_at ? formatRelativeTime(a.created_at) : '—';
           return (
@@ -197,7 +215,12 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
   const reduced = usePrefersReducedMotion();
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
-  const count = incidents.length;
+  // 运行时数据可能不是数组 / 含非对象项：先收口为可渲染列表，空则走空态。
+  const list = useMemo(
+    () => (Array.isArray(incidents) ? incidents : []).filter((inc): inc is IncidentLite => Boolean(inc) && typeof inc === 'object'),
+    [incidents],
+  );
+  const count = list.length;
 
   useEffect(() => {
     if (count === 0) setIndex(0);
@@ -229,8 +252,17 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
       />
     );
   }
-  const cur = incidents[Math.min(index, count - 1)];
+  const cur = list[Math.min(index, count - 1)];
   const sev = normalizeSeverity(cur.severity);
+  const curId = typeof cur.id === 'number' || typeof cur.id === 'string' ? cur.id : 'unknown';
+  const title = typeof cur.title === 'string' && cur.title ? cur.title : '（无标题事件）';
+  const attackType = typeof cur.attack_type === 'string' ? cur.attack_type : '';
+  const attackStage = typeof cur.attack_stage === 'string' ? cur.attack_stage : '';
+  const srcIp = typeof cur.src_ip === 'string' && cur.src_ip ? cur.src_ip : '—';
+  const dstIp = typeof cur.dst_ip === 'string' && cur.dst_ip ? cur.dst_ip : '—';
+  const lastSeen = typeof cur.last_seen === 'string' ? cur.last_seen : '';
+  const riskScore = typeof cur.risk_score === 'number' && Number.isFinite(cur.risk_score) ? cur.risk_score : null;
+  const alertCount = typeof cur.alert_count === 'number' && Number.isFinite(cur.alert_count) ? cur.alert_count : null;
   const go = (delta: number) => setIndex((i) => (i + delta + count) % count);
   return (
     <div
@@ -242,9 +274,9 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
       data-testid="overview-incident-carousel"
     >
       <button
-        key={cur.id}
+        key={curId}
         type="button"
-        onClick={() => navigate(`/events/${cur.id}`)}
+        onClick={() => navigate(`/events/${curId}`)}
         className="tj-carousel-enter group flex min-h-0 flex-1 flex-col rounded-md border border-line-1 bg-bg-2/60 p-3 text-left transition-colors hover:border-[color-mix(in_srgb,var(--tj-cyan-500)_40%,transparent)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
       >
         <div className="flex items-center justify-between gap-2">
@@ -252,34 +284,34 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
             <SeverityBadge severity={sev} size="sm" />
             <StatusPill status={cur.status} />
           </div>
-          <span className="font-mono text-[11px] text-ink-4">#{cur.id}</span>
+          <span className="font-mono text-[11px] text-ink-4">#{curId}</span>
         </div>
         <div className="mt-2 line-clamp-2 font-display text-[17px] font-semibold leading-snug tracking-[0.03em] text-ink-1 group-hover:text-cyan-400">
-          {cur.title}
+          {title}
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-ink-3">
-          {cur.attack_type ? (
+          {attackType ? (
             <span className="inline-flex items-center gap-1 text-gold-500">
-              <Crosshair size={12} aria-hidden /> {cur.attack_type}
+              <Crosshair size={12} aria-hidden /> {attackType}
             </span>
           ) : null}
-          {cur.attack_stage ? (
-            <span className="text-ink-3">阶段 · {phaseLabel(cur.attack_stage)}</span>
+          {attackStage ? (
+            <span className="text-ink-3">阶段 · {phaseLabel(attackStage)}</span>
           ) : null}
-          {typeof cur.risk_score === 'number' ? <RiskScore score={cur.risk_score} size="sm" /> : null}
-          {typeof cur.alert_count === 'number' ? <span>告警 {cur.alert_count} 条</span> : null}
+          {riskScore !== null ? <RiskScore score={riskScore} size="sm" /> : null}
+          {alertCount !== null ? <span>告警 {alertCount} 条</span> : null}
         </div>
         <div className="mt-auto flex items-center justify-between gap-3 pt-3 font-mono text-[11px] text-ink-4">
-          <span className="truncate">{(cur.src_ip || '—') + ' → ' + (cur.dst_ip || '—')}</span>
-          <span className="shrink-0">{cur.last_seen ? formatRelativeTime(cur.last_seen) : ''}</span>
+          <span className="truncate">{srcIp + ' → ' + dstIp}</span>
+          <span className="shrink-0">{lastSeen ? formatRelativeTime(lastSeen) : ''}</span>
         </div>
       </button>
 
       <div className="mt-2 flex shrink-0 items-center justify-between">
         <div className="flex items-center gap-1.5" role="tablist" aria-label="事件轮播指示">
-          {incidents.slice(0, 8).map((inc, i) => (
+          {list.slice(0, 8).map((inc, i) => (
             <button
-              key={inc.id}
+              key={typeof inc.id === 'number' || typeof inc.id === 'string' ? inc.id : i}
               type="button"
               aria-label={`查看第 ${i + 1} 个事件`}
               aria-current={i === index ? 'true' : undefined}
@@ -357,6 +389,7 @@ export default function OverviewPage() {
 
   useScreenLive({
     window: win,
+    types: OVERVIEW_LIVE_EVENT_TYPES,
     onEvent: (event) => {
       if (event.type !== 'alert.created' && event.type !== 'alert.updated') return;
       const incoming = liveAlertFromEvent(event.data);
@@ -396,7 +429,8 @@ export default function OverviewPage() {
   }, [win]);
 
   const mergedAlerts = useMemo<LiveAlert[]>(() => {
-    const base = (overview?.recent_alerts ?? []).map(toLiveAlert);
+    const rows = objectRows(overview?.recent_alerts);
+    const base = rows.map(toLiveAlert).filter((a): a is LiveAlert => a !== null);
     const baseIds = new Set(base.map((a) => a.id));
     const injected = liveAlerts.filter((a) => !baseIds.has(a.id));
     return [...injected, ...base].slice(0, 30);
@@ -429,12 +463,12 @@ export default function OverviewPage() {
 
   // ---- 流量趋势图（双轴： Mbps + 会话数） ----
   const trafficOption = useMemo<TjChartOption>(() => {
-    const timeline = traffic?.timeline ?? [];
+    const timeline = objectRows(traffic?.timeline);
     return buildTrafficTrendOption({ timeline, winSec, win });
   }, [traffic?.timeline, winSec, win]);
 
   const trendOption = useMemo(() => {
-    const rows = overview?.trends ?? [];
+    const rows = objectRows(overview?.trends);
     const anim = chartAnimation(true);
     return {
       ...anim,
@@ -482,37 +516,49 @@ export default function OverviewPage() {
   // ---- 列表数据 ----
   const sourceItems = useMemo(
     () =>
-      (overview?.top_sources ?? []).slice(0, 6).map((s, i) => ({
-        key: `${s.source}-${i}`,
-        label: s.source || '未知来源',
-        value: s.count,
-        onClick: () => navigate(`/alerts?source=${encodeURIComponent(s.source || '')}`),
-      })),
+      objectRows(overview?.top_sources).slice(0, 6).map((s, i) => {
+        const source = typeof s.source === 'string' ? s.source : '';
+        return {
+          key: `${source}-${i}`,
+          label: source || '未知来源',
+          value: typeof s.count === 'number' && Number.isFinite(s.count) ? s.count : 0,
+          onClick: () => navigate(`/alerts?source=${encodeURIComponent(source)}`),
+        };
+      }),
     [overview?.top_sources, navigate],
   );
   const alertTypeItems = useMemo(
     () =>
-      (overview?.top_alert_types ?? []).slice(0, 6).map((t, i) => ({
-        key: `${t.alert_type}-${i}`,
-        label: truncateText(t.alert_type || '未分类', 16),
-        title: t.engine ? `${t.alert_type} · ${t.engine}` : t.alert_type,
-        value: t.count,
-        sub: t.engine ?? undefined,
-        onClick: () => navigate(`/alerts?alert_type=${encodeURIComponent(t.alert_type || '')}`),
-      })),
+      objectRows(overview?.top_alert_types).slice(0, 6).map((t, i) => {
+        const alertType = typeof t.alert_type === 'string' ? t.alert_type : '';
+        const engine = typeof t.engine === 'string' ? t.engine : '';
+        return {
+          key: `${alertType}-${i}`,
+          label: truncateText(alertType || '未分类', 16),
+          title: engine ? `${alertType} · ${engine}` : alertType,
+          value: typeof t.count === 'number' && Number.isFinite(t.count) ? t.count : 0,
+          sub: engine || undefined,
+          onClick: () => navigate(`/alerts?alert_type=${encodeURIComponent(alertType)}`),
+        };
+      }),
     [overview?.top_alert_types, navigate],
   );
   const appProtoItems = useMemo(
     () =>
-      (traffic?.app_protocol_distribution ?? []).slice(0, 6).map((p, i) => ({
-        key: `${p.app_protocol}-${i}`,
-        label: p.app_protocol || '未知',
-        value: p.flows,
-      })),
+      objectRows(traffic?.app_protocol_distribution).slice(0, 6).map((p, i) => {
+        const protocol = typeof p.app_protocol === 'string' ? p.app_protocol : '';
+        return {
+          key: `${protocol}-${i}`,
+          label: protocol || '未知',
+          value: typeof p.flows === 'number' && Number.isFinite(p.flows) ? p.flows : 0,
+        };
+      }),
     [traffic?.app_protocol_distribution],
   );
-  const riskyAssets = overview?.top_risky_assets ?? [];
-  const severityData = overview?.severity_distribution ?? [];
+  const riskyAssets = objectRows(overview?.top_risky_assets);
+  const severityData = objectRows(overview?.severity_distribution);
+  const trafficEmpty = objectRows(traffic?.timeline).length === 0;
+  const trendEmpty = objectRows(overview?.trends).length === 0;
   const severityEmpty = severityData.length === 0 || severityData.every((s) => !s.count);
   const [selectedSeverity, setSelectedSeverity] = useState<Severity | null>(null);
   const [detailPanel, setDetailPanel] = useState<'traffic' | 'trend' | null>(null);
@@ -693,10 +739,15 @@ export default function OverviewPage() {
                           {i + 1}
                         </span>
                         <span className="min-w-0 flex-1">
-                          <span className="block truncate font-mono text-[13px] text-ink-1 group-hover:text-cyan-400">{a.ip}</span>
-                          <span className="block truncate text-caption text-ink-4">{a.hostname || '未知主机'} · 告警 {a.alert_count ?? 0}</span>
+                          <span className="block truncate font-mono text-[13px] text-ink-1 group-hover:text-cyan-400">
+                            {typeof a.ip === 'string' && a.ip ? a.ip : '—'}
+                          </span>
+                          <span className="block truncate text-caption text-ink-4">
+                            {typeof a.hostname === 'string' && a.hostname ? a.hostname : '未知主机'} · 告警{' '}
+                            {typeof a.alert_count === 'number' && Number.isFinite(a.alert_count) ? a.alert_count : 0}
+                          </span>
                         </span>
-                        <RiskScore score={a.risk_score ?? 0} size="sm" />
+                        <RiskScore score={typeof a.risk_score === 'number' && Number.isFinite(a.risk_score) ? a.risk_score : 0} size="sm" />
                       </button>
                     </li>
                   ))}
@@ -737,7 +788,7 @@ export default function OverviewPage() {
                 option={trafficOption}
                 height="100%"
                 loading={trafficQ.isLoading && !traffic}
-                empty={!traffic || (traffic.timeline?.length ?? 0) === 0}
+                empty={!traffic || trafficEmpty}
                 emptyText="时间窗内暂无流量数据"
                 ariaLabel="流量趋势图"
               />
@@ -765,7 +816,7 @@ export default function OverviewPage() {
                 option={trendOption}
                 height="100%"
                 loading={loadingOverview}
-                empty={!overview || (overview.trends?.length ?? 0) === 0}
+                empty={!overview || trendEmpty}
                 emptyText="时间窗内暂无告警趋势"
                 ariaLabel="告警与事件趋势图"
               />
@@ -890,7 +941,7 @@ export default function OverviewPage() {
           option={trafficOption}
           height={520}
           loading={trafficQ.isLoading && !traffic}
-          empty={!traffic || (traffic.timeline?.length ?? 0) === 0}
+          empty={!traffic || trafficEmpty}
           emptyText="时间窗内暂无流量数据"
           ariaLabel="流量趋势图（详细查看）"
         />
@@ -907,7 +958,7 @@ export default function OverviewPage() {
           option={trendOption}
           height={520}
           loading={loadingOverview}
-          empty={!overview || (overview.trends?.length ?? 0) === 0}
+          empty={!overview || trendEmpty}
           emptyText="时间窗内暂无告警趋势"
           ariaLabel="告警与事件趋势图（详细查看）"
         />

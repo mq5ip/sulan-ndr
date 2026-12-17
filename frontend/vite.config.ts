@@ -43,10 +43,37 @@ export default defineConfig({
     chunkSizeWarningLimit: 1500,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom', 'react-router-dom'],
-          echarts: ['echarts'],
-          query: ['@tanstack/react-query', '@tanstack/react-table'],
+        // 显式按模块路径分包（echarts 子路径 import 同样归入 echarts）。
+        // 注意：tslib 被 echarts 与 react-remove-scroll 共用，若不显式归属，Rollup 会把它并入
+        // echarts chunk，入口再 import 这几个 helper 时就会连带静态预加载整包 echarts。
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, '/');
+          if (!normalized.includes('/node_modules/')) return undefined;
+          if (normalized.includes('/node_modules/echarts/') || normalized.includes('/node_modules/zrender/')) {
+            return 'echarts';
+          }
+          if (normalized.includes('/node_modules/tslib/')) {
+            return 'react';
+          }
+          if (
+            normalized.includes('/node_modules/react/') ||
+            normalized.includes('/node_modules/react-dom/') ||
+            normalized.includes('/node_modules/react-router/') ||
+            normalized.includes('/node_modules/react-router-dom/') ||
+            normalized.includes('/node_modules/@remix-run/router/') ||
+            normalized.includes('/node_modules/scheduler/')
+          ) {
+            return 'react';
+          }
+          if (
+            normalized.includes('/node_modules/@tanstack/react-query/') ||
+            normalized.includes('/node_modules/@tanstack/query-core/') ||
+            normalized.includes('/node_modules/@tanstack/react-table/') ||
+            normalized.includes('/node_modules/@tanstack/table-core/')
+          ) {
+            return 'query';
+          }
+          return undefined;
         },
       },
     },

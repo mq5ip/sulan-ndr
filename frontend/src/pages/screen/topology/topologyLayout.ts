@@ -125,8 +125,9 @@ export const GRAPH_PADDING_Y = 16;
 export const LANE_WIDTH = 292;
 export const LANE_GAP = 96;
 export const CARD_WIDTH = 244;
-export const CARD_HEIGHT = 56;
-export const ROW_GAP = 12;
+// 2026-12 可读性重设计：卡片加高到 60、行距 14，给“分区标签 + IP / 资产名”两行信息留出呼吸空间。
+export const CARD_HEIGHT = 60;
+export const ROW_GAP = 14;
 export const LANE_HEADER_HEIGHT = 88;
 export const LANE_BOTTOM_PAD = 14;
 export const LANE_FOOTER_SPACE = 30;

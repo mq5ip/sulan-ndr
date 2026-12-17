@@ -185,6 +185,20 @@ def db_session(client):
         db.close()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_capture_live_telemetry():
+    """Keep process-global capture telemetry from leaking across reused DB ids."""
+    from app.domains.capture import service as capture_service
+
+    def _clear() -> None:
+        with capture_service._live_stats_lock:
+            capture_service._live_stats.clear()
+
+    _clear()
+    yield
+    _clear()
+
+
 def login(client: TestClient, username: str, password: str):
     return client.post("/api/v1/auth/login", json={"username": username, "password": password})
 

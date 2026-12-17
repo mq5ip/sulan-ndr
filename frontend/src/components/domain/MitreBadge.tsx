@@ -37,8 +37,8 @@ const TACTIC_IDS: Record<string, string> = {
   TA0040: 'impact',
 };
 
-export function tacticLabel(tactic: string | null | undefined): string {
-  if (!tactic) return '';
+export function tacticLabel(tactic: unknown): string {
+  if (typeof tactic !== 'string' || !tactic) return '';
   const raw = tactic.trim();
   const upper = raw.toUpperCase();
   const key = TACTIC_IDS[upper] ?? raw.toLowerCase().replace(/[\s-]+/g, '_');
@@ -57,7 +57,7 @@ export interface MitreBadgeProps {
 
 /** MitreBadge：T 编号 + 中文战术名 */
 export function MitreBadge({ technique, tactic, className, compact = false }: MitreBadgeProps) {
-  const tech = (technique ?? '').trim();
+  const tech = typeof technique === 'string' ? technique.trim() : '';
   const tacticText = tacticLabel(tactic);
   if (!tech && !tacticText) return null;
   const parts: string[] = [];

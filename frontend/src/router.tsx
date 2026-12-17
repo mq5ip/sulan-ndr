@@ -1,4 +1,5 @@
-import { createBrowserRouter, Navigate, type RouteObject } from 'react-router-dom';
+import { Suspense } from 'react';
+import { createBrowserRouter, Navigate, useLocation, type RouteObject } from 'react-router-dom';
 import AppLayout from '@/layouts/AppLayout';
 import ScreenLayout from '@/layouts/ScreenLayout';
 import LoginPage from '@/pages/login/LoginPage';
@@ -7,13 +8,25 @@ import NotFoundPage from '@/pages/errors/NotFoundPage';
 import RouteErrorPage from '@/pages/errors/RouteErrorPage';
 import { AuthGate, PublicOnly, RequireRole } from '@/app/guards';
 import { allRoutes, screenNavRoutes, type RouteDef } from '@/app/routes';
+import { RouteChunkErrorBoundary, RouteLoading } from '@/components/RouteChunkBoundary';
 
-function gated(route: RouteDef) {
+/**
+ * 权限守卫 + 路由级 Suspense + chunk 加载失败兜底。
+ * 兜底边界只接管懒加载资源失败；页面渲染错误继续抛给 RouteErrorPage。
+ */
+export function GatedRoute({ route }: { route: RouteDef }) {
+  const { pathname } = useLocation();
   return (
-    <RequireRole key={route.path} minRole={route.minRole}>
-      {route.element}
+    <RequireRole minRole={route.minRole}>
+      <RouteChunkErrorBoundary resetKey={pathname}>
+        <Suspense fallback={<RouteLoading />}>{route.element}</Suspense>
+      </RouteChunkErrorBoundary>
     </RequireRole>
   );
+}
+
+function gated(route: RouteDef) {
+  return <GatedRoute key={route.path} route={route} />;
 }
 
 function toRouteObject(route: RouteDef): RouteObject {

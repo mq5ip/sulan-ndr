@@ -29,19 +29,20 @@ export const SEVERITY_HEX: Record<Severity, string> = {
   info: 'var(--tj-sev-info)',
 };
 
-export function normalizeSeverity(value: string | null | undefined): Severity {
-  const v = (value ?? '').toLowerCase();
+/** 入参声明为 unknown：接口字段可能是数字/对象/数组，不能假设是字符串（否则 .toLowerCase 抛错让整页进错误边界）。 */
+export function normalizeSeverity(value: unknown): Severity {
+  const v = typeof value === 'string' ? value.toLowerCase() : '';
   return (SEVERITY_ORDER as string[]).includes(v) ? (v as Severity) : 'info';
 }
 
-export function severityLabel(value: string | null | undefined): string {
-  if (!value) return '信息';
+export function severityLabel(value: unknown): string {
+  if (typeof value !== 'string' || !value) return '信息';
   const v = value.toLowerCase();
   return (SEVERITY_LABEL as Record<string, string>)[v] ?? value;
 }
 
 /** 严重级序数：critical=5 … info=1（用于排序/比较） */
-export function severityRank(value: string | null | undefined): number {
+export function severityRank(value: unknown): number {
   const idx = SEVERITY_ORDER.indexOf(normalizeSeverity(value));
   return idx < 0 ? 0 : SEVERITY_ORDER.length - idx;
 }
@@ -68,7 +69,7 @@ export function SeverityBadge({ severity, size = 'sm', withDot = true, className
   const text = label ?? SEVERITY_LABEL[sev];
   return (
     <span
-      title={`严重级：${text}（${severity ?? 'info'}）`}
+      title={`严重级：${text}（${typeof severity === 'string' && severity ? severity : 'info'}）`}
       style={{ '--sev': `var(${SEVERITY_VAR[sev]})` } as CSSProperties}
       className={cn(
         'inline-flex shrink-0 items-center whitespace-nowrap rounded-sm border font-medium',

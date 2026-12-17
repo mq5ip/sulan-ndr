@@ -488,6 +488,26 @@ def test_task_restart_policy_defaults_and_start_sets_on_boot(client, analyst_hea
 # ---------------------------------------------------------------------------
 # startup recovery (E-02)
 # ---------------------------------------------------------------------------
+def test_stale_recovery_ignores_registered_dead_runner(client, db_session):
+    task = CaptureTask(
+        name="stale-dead-handle", mode="replay", status="running", is_simulated=False,
+        restart_policy="none", interface=None, config={},
+    )
+    db_session.add(task)
+    db_session.commit()
+    task_id = int(task.id)
+    handle = _register_fake_runner(task_id)
+    handle.thread = _FakeThread(alive=False)
+    try:
+        assert service.recover_stale_tasks() == 1
+        db_session.expire_all()
+        row = db_session.get(CaptureTask, task_id)
+        assert row.status == "failed"
+        assert "服务重启" in (row.last_error or "")
+    finally:
+        service._drop_runner(task_id)
+
+
 def test_startup_recovery_autostarts_live_on_boot_only(client, db_session, monkeypatch, live_env):
     monkeypatch.setenv("NDR_CAPTURE_AUTO_CREATE", "0")
     specs = {

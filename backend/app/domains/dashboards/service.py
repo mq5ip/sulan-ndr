@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import and_, case, func, literal, or_, select, union_all
+from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core import (
@@ -194,6 +194,44 @@ def _bucket_index(ts: Any, win: dict[str, Any], count: int) -> int | None:
     return idx if 0 <= idx < count else None
 
 
+def _bucket_sql_expr(db: Session, column: Any, win: dict[str, Any], n: int) -> Any | None:
+    """Portable SQL expression for a timeline bucket ordinal (None = unsupported dialect)."""
+    dialect = db.get_bind().dialect.name
+    step = int(win["step"])
+    try:
+        if dialect == "sqlite":
+            epoch = cast(cast(func.strftime("%s", column), Integer) - int(win["start"].timestamp()), Integer)
+        elif dialect in ("postgresql", "postgres"):
+            epoch = cast(func.floor(func.extract("epoch", column) - int(win["start"].timestamp())), Integer)
+        else:
+            return None
+        return cast(epoch / step, Integer).label("bucket")
+    except Exception:
+        logger.debug("SQL bucket expression unavailable", exc_info=True)
+        return None
+
+
+def _timeline_counts(db: Session, column: Any, win: dict[str, Any], n: int, *conds: Any) -> list[int] | None:
+    """Aggregate timeline buckets in SQL; fall back to scalar timestamps on other dialects."""
+    bounds = (column >= win["start"], column < win["end"], *conds)
+    try:
+        bucket = _bucket_sql_expr(db, column, win, n)
+        if bucket is None:
+            return None
+        rows = db.execute(
+            select(bucket, func.count()).where(*bounds, bucket >= 0, bucket < n).group_by(bucket)
+        ).all()
+        counts = [0] * n
+        for idx, count in rows:
+            counts[int(idx)] = int(count or 0)
+        return counts
+    except Exception:
+        # Some dialects/backends cannot evaluate the epoch expression over a
+        # DateTime column; callers fall back to a scalar timestamp-only load.
+        logger.debug("SQL timeline aggregation unavailable; using scalar fallback", exc_info=True)
+        return None
+
+
 def _window_meta(win: dict[str, Any]) -> dict[str, Any]:
     realtime = bool(win.get("realtime"))
     meta = {
@@ -311,14 +349,15 @@ def _db_stamp(db: Session) -> str:
 def _cache_key(endpoint: str, params: dict[str, Any], stamp: str) -> str:
     """Build the snapshot cache key.
 
-    Named relative windows (1h/6h/24h/...) are anchored to ``now`` at build
-    time, so their absolute ``start``/``end`` change on every request. Those
-    boundaries are dropped from the key so repeated polls share one snapshot
-    until the TTL expires or the data stamp changes. Custom absolute ranges
-    keep their boundaries (distinct ranges must never share a snapshot).
+    Named relative windows (1h/6h/24h/...) and realtime windows are anchored
+    to ``now`` at build time, so their absolute ``start``/``end`` change on
+    every request. Those boundaries are dropped from the key so repeated polls
+    share one snapshot until the TTL expires or the data stamp changes.
+    Custom absolute ranges keep their boundaries (distinct ranges must never
+    share a snapshot). All other endpoint parameters remain part of the key.
     """
     normalized = dict(params)
-    if normalized.get("window") in WINDOW_SECONDS:
+    if normalized.get("window") in WINDOW_SECONDS or normalized.get("window") == "realtime":
         normalized.pop("start", None)
         normalized.pop("end", None)
     return endpoint + ":" + json.dumps(normalized, sort_keys=True, default=str) + ":" + stamp
@@ -330,9 +369,10 @@ def _cached(
     if realtime:
         # Realtime snapshots must always be fresh: bypass the TTL cache entirely,
         # but still coalesce concurrent identical realtime rebuilds.
-        rt_key = "rt:" + endpoint + ":" + json.dumps(
-            {k: params.get(k) for k in ("window", "start", "end")}, sort_keys=True, default=str
-        )
+        # Normalize rolling boundaries, but keep every endpoint-specific option
+        # (limit, include_probes, incident filters, ...) so callers never share
+        # a builder result computed for different parameters.
+        rt_key = "rt:" + _cache_key(endpoint, params, "realtime")
         return _singleflight(rt_key, builder)
     ttl = cache_ttl()
     if ttl <= 0:
@@ -508,11 +548,47 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
 
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
-        alert_rows = _alert_rows(db, win)
-        alerts_total = len(alert_rows)
-        alerts_open = sum(1 for r in alert_rows if r.status in OPEN_ALERT_STATUSES)
-        alerts_critical = sum(1 for r in alert_rows if r.severity == "critical")
-        alerts_high = sum(1 for r in alert_rows if r.severity == "high")
+        # Aggregate in SQL instead of materialising every alert row. The grouped
+        # result is bounded by distinct dimension tuples, not by event volume.
+        alert_groups = db.execute(
+            select(
+                Alert.severity, Alert.status, Alert.source, Alert.engine, Alert.alert_type,
+                func.count(),
+                # Tie-break equal-count rankings by first event, matching the
+                # original ordered raw scan without materialising alert rows.
+                func.min(Alert.first_seen), func.min(Alert.id),
+            )
+            .where(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+            .group_by(Alert.severity, Alert.status, Alert.source, Alert.engine, Alert.alert_type)
+        ).all()
+        alerts_total = 0
+        alerts_open = 0
+        alerts_critical = 0
+        alerts_high = 0
+        severity_counts: Counter[str] = Counter()
+        src_counts: Counter[str] = Counter()
+        type_counts: Counter[tuple[str, str]] = Counter()
+        src_first: dict[str, tuple[str, int]] = {}
+        type_first: dict[tuple[str, str], tuple[str, int]] = {}
+        for severity, status, source, engine, alert_type, count, first_seen, first_id in alert_groups:
+            c = int(count or 0)
+            alerts_total += c
+            if status in OPEN_ALERT_STATUSES:
+                alerts_open += c
+            if severity == "critical":
+                alerts_critical += c
+            if severity == "high":
+                alerts_high += c
+            severity_counts[severity or "info"] += c
+            source_key = source or "unknown"
+            type_key = (alert_type or "unknown", engine or "unknown")
+            first_key = (first_seen.isoformat() if first_seen is not None else "", int(first_id or 0))
+            src_counts[source_key] += c
+            if source_key not in src_first or first_key < src_first[source_key]:
+                src_first[source_key] = first_key
+            type_counts[type_key] += c
+            if type_key not in type_first or first_key < type_first[type_key]:
+                type_first[type_key] = first_key
 
         conv = db.execute(
             select(
@@ -555,34 +631,43 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
         n = len(buckets)
         alerts_per = [0] * n
         incidents_per = [0] * n
-        for r in alert_rows:
-            idx = _bucket_index(r.first_seen, win, n)
-            if idx is not None:
-                alerts_per[idx] += 1
-        inc_rows = db.execute(
-            select(Incident.first_seen, Incident.status).where(
+        alert_timeline = _timeline_counts(db, Alert.first_seen, win, n)
+        if alert_timeline is None:
+            for ts in db.scalars(select(Alert.first_seen).where(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)):
+                idx = _bucket_index(ts, win, n)
+                if idx is not None:
+                    alerts_per[idx] += 1
+        else:
+            alerts_per = alert_timeline
+        incident_timeline = _timeline_counts(
+            db, Incident.first_seen, win, n,
+            Incident.last_seen >= start_dt, Incident.last_seen < end_dt,
+        )
+        if incident_timeline is None:
+            for ts in db.scalars(select(Incident.first_seen).where(Incident.last_seen >= start_dt, Incident.last_seen < end_dt)):
+                idx = _bucket_index(ts, win, n)
+                if idx is not None:
+                    incidents_per[idx] += 1
+        else:
+            incidents_per = incident_timeline
+        inc_groups = db.execute(
+            select(Incident.status, func.count()).where(
                 Incident.last_seen >= start_dt, Incident.last_seen < end_dt
-            )
+            ).group_by(Incident.status)
         ).all()
-        for r in inc_rows:
-            idx = _bucket_index(r.first_seen, win, n)
-            if idx is not None:
-                incidents_per[idx] += 1
+        inc_counts = Counter({status: int(count or 0) for status, count in inc_groups})
         trends = [
             {"bucket": to_iso(buckets[i]), "alerts": alerts_per[i], "incidents": incidents_per[i]}
             for i in range(n)
         ]
 
-        src_counts = Counter((r.source or "unknown") for r in alert_rows)
         top_sources = [
-            {"source": s, "count": c} for s, c in src_counts.most_common(10)
+            {"source": s, "count": c}
+            for s, c in sorted(src_counts.items(), key=lambda kv: (-kv[1], src_first[kv[0]]))[:10]
         ]
-        type_counts = Counter(
-            (r.alert_type or "unknown", r.engine or "unknown") for r in alert_rows
-        )
         top_alert_types = [
             {"alert_type": t, "count": c, "engine": e}
-            for (t, e), c in type_counts.most_common(10)
+            for (t, e), c in sorted(type_counts.items(), key=lambda kv: (-kv[1], type_first[kv[0]]))[:10]
         ]
 
         risky_assets = db.execute(
@@ -603,8 +688,8 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
             for r in risky_assets
         ]
 
-        incidents_active = sum(1 for r in inc_rows if r.status in ACTIVE_INCIDENT_STATUSES)
-        incidents_new = sum(1 for r in inc_rows if r.status == "open")
+        incidents_active = sum(c for s, c in inc_counts.items() if s in ACTIVE_INCIDENT_STATUSES)
+        incidents_new = int(inc_counts.get("open", 0))
         result = {
             "kpi": {
                 "alerts_total": alerts_total,
@@ -625,7 +710,9 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
                 "files_malicious": files_malicious,
             },
             "trends": trends,
-            "severity_distribution": _severity_distribution(alert_rows),
+            "severity_distribution": [
+                {"severity": s, "count": int(severity_counts.get(s, 0))} for s in ALL_SEVERITIES
+            ],
             "top_sources": top_sources,
             "top_alert_types": top_alert_types,
             "recent_alerts": _recent_alerts(db, win=win),
@@ -649,6 +736,11 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
 
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
+        flow_window = (Flow.start_time >= start_dt, Flow.start_time < end_dt)
+        # A single streaming scan is intentional on SQLite: eight independent
+        # GROUP BY queries each re-read the whole window and benchmark ~1.7x
+        # slower than accumulating these dimensions in one Python pass.
+        # Do not replace this with per-dimension SQL without re-benchmarking.
         rows = db.execute(
             select(
                 Flow.id,
@@ -663,9 +755,9 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
                 Flow.start_time,
                 Flow.src_asset_id,
                 Flow.dst_asset_id,
-            ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
-        ).all()
-        flows_n = len(rows)
+            ).where(*flow_window)
+        )
+        flows_n = 0
         total_bytes = 0
         total_packets = 0
         proto_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -681,6 +773,7 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         bucket_packets = [0] * n
         bucket_flows = [0] * n
         for r in rows:
+            flows_n += 1
             b = int(r.bytes_total or 0)
             p = int(r.packets_total or 0)
             total_bytes += b
@@ -744,8 +837,10 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         top_assets: list[dict[str, Any]] = []
         if asset_acc:
             asset_rows = {
-                a.id: a
-                for a in db.scalars(select(Asset).where(Asset.id.in_(list(asset_acc.keys())))).all()
+                r.id: r
+                for r in db.execute(
+                    select(Asset.id, Asset.ip, Asset.hostname).where(Asset.id.in_(list(asset_acc.keys())))
+                ).all()
             }
             ordered = sorted(
                 asset_acc.items(), key=lambda kv: (-(kv[1][0] + kv[1][1]), kv[0])
@@ -794,21 +889,27 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
         now_dt = utcnow()
+        # One raw pass over the window keeps SQLite page latency low. Fourteen
+        # grouped subqueries benchmark ~2.2x slower here (repeated table scans
+        # and temporary sorts); see src/docs/PERFORMANCE.md before changing.
         alert_rows = _alert_rows(db, win)
         alerts_total = len(alert_rows)
-        alerts_open = sum(1 for r in alert_rows if r.status in OPEN_ALERT_STATUSES)
-        alerts_critical = sum(1 for r in alert_rows if r.severity == "critical")
-        alerts_high = sum(1 for r in alert_rows if r.severity == "high")
-        fp_count = sum(
-            1
-            for r in alert_rows
-            if r.false_positive or r.status == "false_positive"
-        )
-        resolved_durations = [
-            (ensure_utc(r.resolved_at) - ensure_utc(r.first_seen)).total_seconds()
-            for r in alert_rows
-            if r.resolved_at is not None and r.first_seen is not None and r.status == "resolved"
-        ]
+        alerts_open = 0
+        alerts_critical = 0
+        alerts_high = 0
+        fp_count = 0
+        resolved_durations: list[float] = []
+        for r in alert_rows:
+            if r.status in OPEN_ALERT_STATUSES:
+                alerts_open += 1
+            if r.severity == "critical":
+                alerts_critical += 1
+            elif r.severity == "high":
+                alerts_high += 1
+            if r.false_positive or r.status == "false_positive":
+                fp_count += 1
+            if r.status == "resolved" and r.resolved_at is not None and r.first_seen is not None:
+                resolved_durations.append((ensure_utc(r.resolved_at) - ensure_utc(r.first_seen)).total_seconds())
         mttr = _f(sum(resolved_durations) / len(resolved_durations), 1) if resolved_durations else None
 
         new_24h = int(
@@ -819,12 +920,13 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
             )
             or 0
         )
-        inc_rows = db.execute(
-            select(Incident.last_seen, Incident.status).where(
-                Incident.last_seen >= start_dt, Incident.last_seen < end_dt
-            )
-        ).all()
-        active_incidents = sum(1 for r in inc_rows if r.status in ACTIVE_INCIDENT_STATUSES)
+        inc_window = (Incident.last_seen >= start_dt, Incident.last_seen < end_dt)
+        inc_counts: Counter = Counter()
+        for status, count in db.execute(
+            select(Incident.status, func.count(Incident.id)).where(*inc_window).group_by(Incident.status)
+        ).all():
+            inc_counts[status] += int(count or 0)
+        active_incidents = sum(c for s, c in inc_counts.items() if s in ACTIVE_INCIDENT_STATUSES)
         ioc_hits = int(
             db.scalar(
                 select(func.coalesce(func.sum(Ioc.hit_count), 0)).where(Ioc.is_active.is_(True))
@@ -850,40 +952,24 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
             {"bucket": to_iso(buckets[i]), "count": tl_count[i], "critical": tl_crit[i], "high": tl_high[i]}
             for i in range(n)
         ]
-
-        # distributions
-        source_counts = Counter((r.source or "unknown") for r in alert_rows)
-        source_distribution = [{"source": s, "count": c} for s, c in source_counts.most_common()]
-        engine_counts = Counter((r.engine or "unknown") for r in alert_rows)
-        engine_distribution = [{"engine": s, "count": c} for s, c in engine_counts.most_common()]
-
+        severity_counts = Counter((r.severity or "info") for r in alert_rows)
+        source_counts: Counter = Counter()
+        engine_counts: Counter = Counter()
         type_acc: dict[str, list[Any]] = {}
-        for r in alert_rows:
-            key = r.alert_type or "unknown"
-            entry = type_acc.setdefault(key, [0, None])
-            entry[0] += 1
-            entry[1] = _max_severity([entry[1], r.severity])
-        attack_type_top = [
-            {"attack_type": k, "count": v[0], "severity": v[1]}
-            for k, v in sorted(type_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
-        ]
-
         mitre_acc: Counter = Counter()
-        for r in alert_rows:
-            if r.mitre_tactic:
-                mitre_acc[(r.mitre_tactic, r.mitre_technique or None)] += 1
-        mitre_distribution = [
-            {"tactic": k[0], "technique": k[1], "count": c} for k, c in mitre_acc.most_common(20)
-        ]
-
-        phase_acc = Counter(r.kill_chain_phase for r in alert_rows if r.kill_chain_phase)
-        kill_chain_distribution = [
-            {"phase": p, "count": c} for p, c in phase_acc.most_common()
-        ]
-
+        phase_acc: Counter = Counter()
         src_acc: dict[str, list[Any]] = {}
         dst_acc: dict[str, list[Any]] = {}
         for r in alert_rows:
+            source_counts[r.source or "unknown"] += 1
+            engine_counts[r.engine or "unknown"] += 1
+            entry = type_acc.setdefault(r.alert_type or "unknown", [0, None])
+            entry[0] += 1
+            entry[1] = _max_severity([entry[1], r.severity])
+            if r.mitre_tactic:
+                mitre_acc[(r.mitre_tactic, r.mitre_technique or None)] += 1
+            if r.kill_chain_phase:
+                phase_acc[r.kill_chain_phase] += 1
             if r.src_ip:
                 entry = src_acc.setdefault(r.src_ip, [0, None])
                 entry[0] += 1
@@ -892,14 +978,28 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
                 entry = dst_acc.setdefault(r.dst_ip, [0, None])
                 entry[0] += 1
                 entry[1] = _max_severity([entry[1], r.severity])
+        source_distribution = [{"source": s, "count": c} for s, c in source_counts.most_common()]
+        engine_distribution = [{"engine": s, "count": c} for s, c in engine_counts.most_common()]
+        attack_type_top = [
+            {"attack_type": k, "count": v[0], "severity": v[1]}
+            for k, v in sorted(type_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        ]
+        mitre_distribution = [
+            {"tactic": k[0], "technique": k[1], "count": c} for k, c in mitre_acc.most_common(20)
+        ]
+        kill_chain_distribution = [
+            {"phase": p, "count": c} for p, c in phase_acc.most_common()
+        ]
         top_attackers = [
             {"ip": ip, "count": v[0], "max_severity": v[1]}
             for ip, v in sorted(src_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
         ]
         target_items = sorted(dst_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
-        asset_map: dict[str, Asset] = {}
+        asset_map: dict[str, Any] = {}
         if target_items:
-            for a in db.scalars(select(Asset).where(Asset.ip.in_([ip for ip, _ in target_items]))).all():
+            for a in db.execute(
+                select(Asset.id, Asset.ip, Asset.hostname).where(Asset.ip.in_([ip for ip, _ in target_items]))
+            ).all():
                 asset_map[a.ip] = a
         top_targets = []
         for ip, v in target_items:
@@ -927,7 +1027,9 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
                 "ioc_hits": ioc_hits,
             },
             "timeline": timeline,
-            "severity_distribution": _severity_distribution(alert_rows),
+            "severity_distribution": [
+                {"severity": s, "count": int(severity_counts.get(s, 0))} for s in ALL_SEVERITIES
+            ],
             "source_distribution": source_distribution,
             "engine_distribution": engine_distribution,
             "attack_type_top": attack_type_top,
@@ -973,31 +1075,38 @@ def topology(
 
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
-        rows = db.execute(
+        # Group protocol/app/direction in SQL. For each (src,dst) pair we only
+        # need sums plus small label histograms, not every raw flow record.
+        grouped = db.execute(
             select(
                 Flow.src_ip,
                 Flow.dst_ip,
-                Flow.protocol,
-                Flow.app_protocol,
-                Flow.direction,
-                Flow.bytes_total,
-                Flow.packets_total,
-                Flow.alert_count,
+                Flow.protocol, Flow.app_protocol, Flow.direction,
+                func.coalesce(func.sum(Flow.bytes_total), 0),
+                func.coalesce(func.sum(Flow.packets_total), 0),
+                func.count(Flow.id),
+                func.coalesce(func.sum(Flow.alert_count), 0),
+                # Earliest raw event orders tie labels/counters exactly like the
+                # former first-seen raw scan (group rows arrive in key order).
+                func.min(Flow.start_time), func.min(Flow.id),
             ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+            .group_by(Flow.src_ip, Flow.dst_ip, Flow.protocol, Flow.app_protocol, Flow.direction)
         ).all()
         ip_bytes: dict[str, int] = defaultdict(int)
         ip_flows: dict[str, int] = defaultdict(int)
         pairs: dict[tuple[str, str], dict[str, Any]] = {}
-        for r in rows:
-            if not r.src_ip or not r.dst_ip:
+        for src_ip, dst_ip, protocol, app_protocol, direction, b, p, flow_count, alert_total, first_seen, first_id in grouped:
+            if not src_ip or not dst_ip:
                 continue
-            b = int(r.bytes_total or 0)
-            p = int(r.packets_total or 0)
-            ip_bytes[r.src_ip] += b
-            ip_bytes[r.dst_ip] += b
-            ip_flows[r.src_ip] += 1
-            ip_flows[r.dst_ip] += 1
-            acc = pairs.get((r.src_ip, r.dst_ip))
+            b = int(b or 0)
+            p = int(p or 0)
+            fc = int(flow_count or 0)
+            first_key = (first_seen.isoformat() if first_seen is not None else "", int(first_id or 0))
+            ip_bytes[src_ip] += b
+            ip_bytes[dst_ip] += b
+            ip_flows[src_ip] += fc
+            ip_flows[dst_ip] += fc
+            acc = pairs.get((src_ip, dst_ip))
             if acc is None:
                 acc = {
                     "bytes": 0,
@@ -1007,41 +1116,65 @@ def topology(
                     "app": Counter(),
                     "proto": Counter(),
                     "dir": Counter(),
+                    "app_first": {},
+                    "proto_first": {},
+                    "dir_first": {},
+                    "first": first_key,
                 }
-                pairs[(r.src_ip, r.dst_ip)] = acc
+                pairs[(src_ip, dst_ip)] = acc
+            if first_key < acc["first"]:
+                acc["first"] = first_key
             acc["bytes"] += b
             acc["packets"] += p
-            acc["flows"] += 1
-            acc["alert_count"] += int(r.alert_count or 0)
-            if r.app_protocol:
-                acc["app"][r.app_protocol] += 1
-            if r.protocol:
-                acc["proto"][r.protocol] += 1
-            if r.direction:
-                acc["dir"][r.direction] += 1
+            acc["flows"] += fc
+            acc["alert_count"] += int(alert_total or 0)
+            if app_protocol:
+                acc["app"][app_protocol] += fc
+                if app_protocol not in acc["app_first"] or first_key < acc["app_first"][app_protocol]:
+                    acc["app_first"][app_protocol] = first_key
+            if protocol:
+                acc["proto"][protocol] += fc
+                if protocol not in acc["proto_first"] or first_key < acc["proto_first"][protocol]:
+                    acc["proto_first"][protocol] = first_key
+            if direction:
+                acc["dir"][direction] += fc
+                if direction not in acc["dir_first"] or first_key < acc["dir_first"][direction]:
+                    acc["dir_first"][direction] = first_key
+        # Counter.most_common() breaks equal counts by insertion order. Rebuild
+        # each histogram in earliest-event order, since SQL groups arrive sorted.
+        for acc in pairs.values():
+            for dim in ("app", "proto", "dir"):
+                first = acc[dim + "_first"]
+                acc[dim] = Counter({key: acc[dim][key] for key in sorted(first, key=first.get)})
 
-        asset_rows = db.scalars(select(Asset).where(Asset.status != "merged")).all()
-        asset_by_ip: dict[str, Asset] = {}
+        asset_rows = db.execute(
+            select(
+                Asset.id, Asset.ip, Asset.hostname, Asset.device_type,
+                Asset.risk_score, Asset.risk_level, Asset.alert_count,
+                Asset.status, Asset.importance, Asset.is_internal,
+            ).where(Asset.status != "merged")
+        ).all()
+        asset_by_ip: dict[str, Any] = {}
         for a in asset_rows:
             if a.ip:
                 asset_by_ip[a.ip] = a
 
-        alert_rows = db.execute(
-            select(Alert.src_ip, Alert.dst_ip, Alert.severity).where(
-                Alert.first_seen >= start_dt, Alert.first_seen < end_dt
-            )
-        ).all()
         ip_alert_count: dict[str, int] = defaultdict(int)
         ip_max_sev: dict[str, str | None] = {}
         pair_sev: dict[tuple[str, str], str | None] = {}
-        for r in alert_rows:
-            for ip in (r.src_ip, r.dst_ip):
+        for src_ip, dst_ip, severity, count in db.execute(
+            select(Alert.src_ip, Alert.dst_ip, Alert.severity, func.count(Alert.id)).where(
+                Alert.first_seen >= start_dt, Alert.first_seen < end_dt
+            ).group_by(Alert.src_ip, Alert.dst_ip, Alert.severity)
+        ).all():
+            cnt = int(count or 0)
+            for ip in (src_ip, dst_ip):
                 if ip:
-                    ip_alert_count[ip] += 1
-                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), r.severity])
-            if r.src_ip and r.dst_ip:
-                key = (r.src_ip, r.dst_ip)
-                pair_sev[key] = _max_severity([pair_sev.get(key), r.severity])
+                    ip_alert_count[ip] += cnt
+                    ip_max_sev[ip] = _max_severity([ip_max_sev.get(ip), severity])
+            if src_ip and dst_ip:
+                key = (src_ip, dst_ip)
+                pair_sev[key] = _max_severity([pair_sev.get(key), severity])
 
         def node_id_for(ip: str) -> str:
             asset = asset_by_ip.get(ip)
@@ -1110,7 +1243,9 @@ def topology(
         kept = {n["id"] for n in nodes}
 
         edge_acc: dict[tuple[str, str], dict[str, Any]] = {}
-        for (src_ip, dst_ip), acc in pairs.items():
+        # Merge pairs in first-event order as Counter.update preserves the first
+        # insertion position of a label on equal counts.
+        for (src_ip, dst_ip), acc in sorted(pairs.items(), key=lambda item: item[1]["first"]):
             src_id = node_id_for(src_ip)
             dst_id = node_id_for(dst_ip)
             if src_id == dst_id or src_id not in kept or dst_id not in kept:
@@ -1257,15 +1392,18 @@ def geo(
                     pair_types[key][alert_type] += cnt
 
         asset_internal: dict[str, bool] = {}
-        for a in db.scalars(select(Asset).where(Asset.status != "merged")).all():
-            if a.ip:
-                asset_internal[a.ip] = bool(a.is_internal)
+        for ip, is_internal in db.execute(
+            select(Asset.ip, Asset.is_internal).where(Asset.status != "merged")
+        ).all():
+            if ip:
+                asset_internal[ip] = bool(is_internal)
 
         info: dict[str, dict[str, Any]] = {}
         any_non_demo = False
         any_demo = False
         unmatched_public = 0
         public_ips = 0
+        public_keys: list[str] = []
         for ip in ip_bytes.keys():
             internal = _is_internal_ip(ip, asset_internal.get(ip))
             if internal:
@@ -1281,11 +1419,16 @@ def geo(
                 }
                 continue
             public_ips += 1
-            try:
-                g = geoip.lookup_ip(db, ip)
-            except Exception:
-                logger.exception("geo: lookup failed for %s", ip)
-                g = {"matched": False}
+            public_keys.append(ip)
+        # One freshness check for the entire page instead of one DB aggregate
+        # per public IP. Invalid addresses stay fail-open (unmatched), as before.
+        try:
+            lookups = geoip.lookup_ips(db, public_keys, skip_invalid=True) if public_keys else {}
+        except Exception:
+            logger.exception("geo: batched lookup failed for %s addresses", len(public_keys))
+            lookups = {}
+        for ip in public_keys:
+            g = lookups.get(ip) or {"matched": False}
             if g.get("matched"):
                 info[ip] = {
                     "internal": False,
@@ -1584,18 +1727,34 @@ def attack_chains(
         rows = db.execute(
             stmt.order_by(AttackChain.generated_at.desc(), AttackChain.id.desc()).limit(limit_i)
         ).all()
+        chain_ids = [chain.id for chain, _inc in rows]
+        nodes_by_chain: dict[int, list[AttackChainNode]] = {cid: [] for cid in chain_ids}
+        edges_by_chain: dict[int, list[AttackChainEdge]] = {cid: [] for cid in chain_ids}
+        if chain_ids:
+            # Batch children for every returned chain: two queries total instead
+            # of two per chain (N+1), while preserving each chain's node/edge order.
+            batch_nodes = db.scalars(
+                select(AttackChainNode)
+                .where(AttackChainNode.chain_id.in_(chain_ids))
+                .order_by(
+                    AttackChainNode.chain_id.asc(),
+                    AttackChainNode.order_index.asc(),
+                    AttackChainNode.id.asc(),
+                )
+            ).all()
+            for node in batch_nodes:
+                nodes_by_chain[int(node.chain_id)].append(node)
+            batch_edges = db.scalars(
+                select(AttackChainEdge)
+                .where(AttackChainEdge.chain_id.in_(chain_ids))
+                .order_by(AttackChainEdge.chain_id.asc(), AttackChainEdge.id.asc())
+            ).all()
+            for edge in batch_edges:
+                edges_by_chain[int(edge.chain_id)].append(edge)
         items: list[dict[str, Any]] = []
         for chain, inc in rows:
-            nodes = db.scalars(
-                select(AttackChainNode)
-                .where(AttackChainNode.chain_id == chain.id)
-                .order_by(AttackChainNode.order_index.asc(), AttackChainNode.id.asc())
-            ).all()
-            edges = db.scalars(
-                select(AttackChainEdge)
-                .where(AttackChainEdge.chain_id == chain.id)
-                .order_by(AttackChainEdge.id.asc())
-            ).all()
+            nodes = nodes_by_chain.get(int(chain.id), [])
+            edges = edges_by_chain.get(int(chain.id), [])
             phase_counts = Counter(
                 n.phase for n in nodes if n.phase and n.phase != "unknown"
             )

@@ -53,6 +53,7 @@ import {
   type TopologyViewTransform,
   type TopologyViewportDims,
 } from './topologyView';
+import { nodeCardDetail, nodeZoneTag } from './topologyInsights';
 import './topology.css';
 
 const LANE_ICONS: Record<TopologyLaneKey, typeof Globe2> = {
@@ -117,6 +118,7 @@ function edgeAriaLabel(le: LayoutEdge, layout: { nodeById: Map<string, LayoutNod
 
 function nodeTooltip(n: TopologyNode): string {
   const lines = [nodeDisplayName(n)];
+  lines.push(`分区：${nodeZoneTag(n)} · ${nodeKindLabel(n)}`);
   if (n.ip) lines.push(`IP：${n.ip}`);
   if (n.hostname) lines.push(`主机名：${n.hostname}`);
   lines.push(`告警：${n.alert_count}`);
@@ -536,9 +538,13 @@ export function TopologyGraph({
   const truncateTip = (value: string, max = 12) =>
     value.length > max ? `${value.slice(0, max - 1)}…` : value;
   const edgeHints: ReactNode[] = [];
-  if (focus?.type === 'node') {
+  // 可读性：选中节点的关联关系在右侧清单完整列出，图面仅在“悬停节点且未选中同一节点”时
+  // 展示前 6 条关系提示，避免选中状态下连线标签与节点卡片互相遮挡。
+  const hintNodeId =
+    hover?.type === 'node' && !(selected?.type === 'node' && selected.id === hover.id) ? hover.id : null;
+  if (hintNodeId) {
     const connected = layout.edges
-      .filter((le) => activeEdgeKeys.has(le.key))
+      .filter((le) => le.source === hintNodeId || le.target === hintNodeId)
       .sort(
         (a, b) =>
           (b.risky ? 1 : 0) - (a.risky ? 1 : 0) ||
@@ -547,7 +553,7 @@ export function TopologyGraph({
       )
       .slice(0, 6);
     for (const le of connected) {
-      const outgoing = le.source === focus.id;
+      const outgoing = le.source === hintNodeId;
       const otherId = outgoing ? le.target : le.source;
       const other = layout.nodeById.get(otherId);
       const name = truncateTip(other ? nodeDisplayName(other.node) : otherId);
@@ -1046,7 +1052,14 @@ export function TopologyGraph({
                 </span>
                 <span className="tj-topology-node-body">
                   <span className="tj-topology-node-title">{nodeDisplayName(n)}</span>
-                  <span className="tj-topology-node-sub">{nodeSecondaryText(n)}</span>
+                  <span className="tj-topology-node-meta">
+                    <span className="tj-topology-node-zone">{nodeZoneTag(n)}</span>
+                    {nodeCardDetail(n) ? (
+                      <span className="tj-topology-node-sub" title={nodeCardDetail(n)}>
+                        {nodeCardDetail(n)}
+                      </span>
+                    ) : null}
+                  </span>
                 </span>
                 {showAlert ? (
                   <span className="tj-topology-node-badge" aria-hidden="true">

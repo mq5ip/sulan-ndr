@@ -53,6 +53,40 @@ function numberArray(value: unknown): number[] {
   return asArray(value).filter((item): item is number => typeof item === 'number' && Number.isFinite(item));
 }
 
+/** 文本标量：非 string 视为缺失（回落 fallback），避免下游直接 .toLowerCase/.trim/.slice 抛错。 */
+function textScalar(value: unknown, fallback: string | null = null): string | null {
+  return typeof value === 'string' ? value : fallback;
+}
+
+/** 计数/度量标量：非有限 number 回落 fallback（不把字符串数字静默当数值，也不臆造其它值）。 */
+function numberScalar(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/** 可选数值：非法类型回落 undefined，让「有值才显示」的分支保持关闭而不是显示 0。 */
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** 时间桶标签：字符串原样；有限数字转文本；对象/数组等回落空串（避免对象进入 ECharts 轴数据）。 */
+function bucketText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return '';
+}
+
+/**
+ * 只收口「实际存在」的字段：缺失字段保持缺失，继续遵守既有契约「保留合法对象并透传其它字段」
+ * （不补造默认字段，避免最小对象被扩成另一份形状）。
+ */
+function coercePresent(record: UnknownRecord, coercers: Record<string, (value: unknown) => unknown>): UnknownRecord {
+  const out = { ...record };
+  for (const [key, coerce] of Object.entries(coercers)) {
+    if (key in out) out[key] = coerce(out[key]);
+  }
+  return out;
+}
+
 // ---------- 通用分页 ----------
 
 /**
@@ -77,13 +111,59 @@ export function normalizeOverview(raw: unknown): OverviewResponse {
   return {
     ...(r as unknown as OverviewResponse),
     kpi: asRecord(r.kpi) as unknown as OverviewResponse['kpi'],
-    trends: records(r.trends) as unknown as OverviewResponse['trends'],
-    severity_distribution: records(r.severity_distribution) as unknown as OverviewResponse['severity_distribution'],
-    top_sources: records(r.top_sources) as unknown as OverviewResponse['top_sources'],
-    top_alert_types: records(r.top_alert_types) as unknown as OverviewResponse['top_alert_types'],
-    recent_alerts: records(r.recent_alerts) as unknown as OverviewResponse['recent_alerts'],
-    recent_incidents: records(r.recent_incidents) as unknown as OverviewResponse['recent_incidents'],
-    top_risky_assets: records(r.top_risky_assets) as unknown as OverviewResponse['top_risky_assets'],
+    // 元素内的标量字段同样要收口：容器已过滤 null，但 severity/title/alert_type 若是数字/对象/数组，
+    // 渲染层的 .toLowerCase()/.slice()/React child 仍会让整页进入错误边界（fuzz 实测崩溃面）。
+    trends: records(r.trends).map((t) => ({
+      ...coercePresent(t, { bucket: bucketText, alerts: numberScalar, incidents: numberScalar }),
+    })) as unknown as OverviewResponse['trends'],
+    severity_distribution: records(r.severity_distribution).map((s) => ({
+      ...coercePresent(s, { severity: (v) => textScalar(v, 'info') ?? 'info', count: numberScalar }),
+    })) as unknown as OverviewResponse['severity_distribution'],
+    top_sources: records(r.top_sources).map((s) => ({
+      ...coercePresent(s, { source: (v) => textScalar(v, '') ?? '', count: numberScalar }),
+    })) as unknown as OverviewResponse['top_sources'],
+    top_alert_types: records(r.top_alert_types).map((t) => ({
+      ...coercePresent(t, { alert_type: (v) => textScalar(v, '') ?? '', count: numberScalar, engine: textScalar }),
+    })) as unknown as OverviewResponse['top_alert_types'],
+    recent_alerts: records(r.recent_alerts).map((a) => ({
+      ...coercePresent(a, {
+        id: numberScalar,
+        alert_uid: (v) => textScalar(v, '') ?? '',
+        title: (v) => textScalar(v, '') ?? '',
+        severity: (v) => textScalar(v, 'info') ?? 'info',
+        status: (v) => textScalar(v, '') ?? '',
+        src_ip: textScalar,
+        dst_ip: textScalar,
+        created_at: textScalar,
+        incident_id: optionalNumber,
+        tags: asStringArray,
+      }),
+    })) as unknown as OverviewResponse['recent_alerts'],
+    recent_incidents: records(r.recent_incidents).map((i) => ({
+      ...coercePresent(i, {
+        id: numberScalar,
+        title: (v) => textScalar(v, '') ?? '',
+        severity: (v) => textScalar(v, 'info') ?? 'info',
+        status: (v) => textScalar(v, '') ?? '',
+        priority: textScalar,
+        attack_type: textScalar,
+        attack_stage: textScalar,
+        src_ip: textScalar,
+        dst_ip: textScalar,
+        risk_score: optionalNumber,
+        alert_count: optionalNumber,
+      }),
+    })) as unknown as OverviewResponse['recent_incidents'],
+    top_risky_assets: records(r.top_risky_assets).map((a) => ({
+      ...coercePresent(a, {
+        id: numberScalar,
+        ip: (v) => textScalar(v, '') ?? '',
+        hostname: textScalar,
+        risk_score: optionalNumber,
+        risk_level: textScalar,
+        alert_count: numberScalar,
+      }),
+    })) as unknown as OverviewResponse['top_risky_assets'],
     health: { ...health, components: asRecord(health.components) } as unknown as OverviewResponse['health'],
   };
 }
@@ -96,6 +176,41 @@ export function normalizeTraffic(raw: unknown): TrafficResponse {
   ] as const;
   const out: UnknownRecord = { ...r, kpi: asRecord(r.kpi) };
   for (const key of keys) out[key] = records(r[key]);
+  // 图表直接消费这些数值做算术（bytes*8/bucketSec）或渲染坐标；非有限数值会让整条曲线变 NaN。
+  out.timeline = (out.timeline as UnknownRecord[]).map((p) =>
+    coercePresent(p, { bucket: bucketText, bytes: numberScalar, packets: numberScalar, flows: numberScalar }),
+  );
+  out.protocol_distribution = (out.protocol_distribution as UnknownRecord[]).map((p) =>
+    coercePresent(p, { protocol: (v) => textScalar(v, '') ?? '', bytes: numberScalar, flows: numberScalar }),
+  );
+  out.app_protocol_distribution = (out.app_protocol_distribution as UnknownRecord[]).map((p) =>
+    coercePresent(p, { app_protocol: (v) => textScalar(v, '') ?? '', flows: numberScalar }),
+  );
+  out.direction_distribution = (out.direction_distribution as UnknownRecord[]).map((p) =>
+    coercePresent(p, { direction: (v) => textScalar(v, '') ?? '', bytes: numberScalar, flows: numberScalar }),
+  );
+  out.top_conversations = (out.top_conversations as UnknownRecord[]).map((p) =>
+    coercePresent(p, {
+      src_ip: (v) => textScalar(v, '') ?? '',
+      dst_ip: (v) => textScalar(v, '') ?? '',
+      dst_port: optionalNumber,
+      app_protocol: textScalar,
+      bytes: numberScalar,
+      packets: numberScalar,
+      flows: numberScalar,
+    }),
+  );
+  out.top_assets = (out.top_assets as UnknownRecord[]).map((p) =>
+    coercePresent(p, {
+      asset_id: numberScalar,
+      ip: (v) => textScalar(v, '') ?? '',
+      hostname: textScalar,
+      bytes_out: numberScalar,
+      bytes_in: numberScalar,
+      flows: numberScalar,
+    }),
+  );
+  out.top_ports = (out.top_ports as UnknownRecord[]).map((p) => coercePresent(p, { port: numberScalar, flows: numberScalar }));
   return out as unknown as TrafficResponse;
 }
 

@@ -106,13 +106,14 @@ export const STATUS_LABEL: Record<string, string> = {
   partial: '部分完成',
 };
 
-export function statusLabel(status: string | null | undefined): string {
-  if (!status) return '未知';
+/** 入参声明为 unknown：后端状态字段类型漂移时回落「未知/neutral」，不让 .toLowerCase 抛错。 */
+export function statusLabel(status: unknown): string {
+  if (typeof status !== 'string' || !status) return '未知';
   return STATUS_LABEL[status.toLowerCase()] ?? status;
 }
 
-export function statusTone(status: string | null | undefined): StatusTone {
-  if (!status) return 'neutral';
+export function statusTone(status: unknown): StatusTone {
+  if (typeof status !== 'string' || !status) return 'neutral';
   return STATUS_TONE[status.toLowerCase()] ?? 'neutral';
 }
 
@@ -135,7 +136,7 @@ export function StatusPill({ status, label, tone, size = 'sm', withDot = true, c
   const text = label ?? statusLabel(status);
   return (
     <span
-      title={title ?? `状态：${text}${status ? `（${status}）` : ''}`}
+      title={title ?? `状态：${text}${typeof status === 'string' && status ? `（${status}）` : ''}`}
       style={{ '--st': `var(${TONE_VAR[t]})` } as CSSProperties}
       className={cn(
         'inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-medium text-[color:var(--st)]',

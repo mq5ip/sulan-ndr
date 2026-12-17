@@ -344,7 +344,10 @@ def _db_fingerprint(db: Session) -> str:
         select(
             func.count(GeoIpRecord.id),
             func.coalesce(func.max(GeoIpRecord.id), 0),
-            func.coalesce(func.max(GeoIpRecord.created_at), ""),
+            # Do not COALESCE a DateTime column with a string: SQLAlchemy
+            # applies the DateTime result processor and SQLite's empty string
+            # raises "Invalid isoformat string: ''" on an empty geo table.
+            func.max(GeoIpRecord.created_at),
         )
     ).one()
     return f"{int(row[0] or 0)}:{int(row[1] or 0)}:{row[2] or ''}"
@@ -358,7 +361,7 @@ def invalidate_index() -> None:
         _index_cache["plens"] = {4: [], 6: []}
 
 
-def reload_index(db: Session) -> int:
+def reload_index(db: Session, *, fingerprint: str | None = None) -> int:
     rows = list(db.scalars(select(GeoIpRecord).order_by(GeoIpRecord.id)).all())
     entries: list[tuple[Any, dict[str, Any]]] = []
     by_prefix: dict[int, dict[int, dict[int, dict[str, Any]]]] = {4: {}, 6: {}}
@@ -377,7 +380,8 @@ def reload_index(db: Session) -> int:
         version: sorted(layers.keys(), reverse=True)
         for version, layers in by_prefix.items()
     }
-    fingerprint = _db_fingerprint(db)
+    if fingerprint is None:
+        fingerprint = _db_fingerprint(db)
     with _index_lock:
         _index_cache["networks"] = entries
         _index_cache["by_prefix"] = by_prefix
@@ -391,7 +395,9 @@ def _ensure_index(db: Session) -> None:
     with _index_lock:
         if _index_cache["fingerprint"] == fingerprint:
             return
-    reload_index(db)
+    # _ensure_index already paid for the fingerprint on this request; pass it
+    # through so a cold index refresh is one check + one full load, not two.
+    reload_index(db, fingerprint=fingerprint)
 
 
 def _empty_lookup(ip: str) -> dict[str, Any]:
@@ -412,14 +418,8 @@ def _empty_lookup(ip: str) -> dict[str, Any]:
     }
 
 
-def lookup_ip(db: Session, ip_value: str) -> dict[str, Any]:
-    if not isinstance(ip_value, str) or not ip_value.strip():
-        raise _v_error("ip", "必须为合法的 IP 地址")
-    try:
-        addr = ipaddress.ip_address(ip_value.strip())
-    except ValueError:
-        raise _v_error("ip", "必须为合法的 IP 地址") from None
-    _ensure_index(db)
+def _lookup_addr(addr: ipaddress._BaseAddress) -> dict[str, Any]:
+    """Resolve an already parsed address against the ensured index."""
     version = addr.version
     bits = 32 if version == 4 else 128
     addr_int = int(addr)
@@ -485,6 +485,52 @@ def lookup_ip(db: Session, ip_value: str) -> dict[str, Any]:
                 result[key] = dataset_match.get(key)
         return result
     return _empty_lookup(str(addr))
+
+
+def lookup_ips(
+    db: Session, ip_values: Any, *, skip_invalid: bool = False
+) -> dict[str, dict[str, Any]]:
+    """Resolve many IPs with one index-freshness check and one snapshot lock.
+
+    The geo dashboard calls this for all public endpoints in a window. Without
+    batching every address executed its own fingerprint SELECT, so a page with
+    N public IPs paid N aggregate queries. Invalid values still raise by
+    default (same contract as lookup_ip); callers with fail-open data can opt
+    into skip_invalid and treat missing entries as unmatched."""
+    parsed: list[tuple[str, Any]] = []
+    seen: set[str] = set()
+    for ip_value in ip_values:
+        if not isinstance(ip_value, str):
+            if skip_invalid:
+                continue
+            raise _v_error("ip", "必须为合法的 IP 地址")
+        original = ip_value
+        if original in seen:
+            continue
+        seen.add(original)
+        try:
+            addr = ipaddress.ip_address(ip_value.strip())
+        except ValueError:
+            if skip_invalid:
+                continue
+            raise _v_error("ip", "必须为合法的 IP 地址") from None
+        parsed.append((original, addr))
+    if not parsed:
+        return {}
+    _ensure_index(db)
+    return {original: _lookup_addr(addr) for original, addr in parsed}
+
+
+def lookup_ip(db: Session, ip_value: str) -> dict[str, Any]:
+    if not isinstance(ip_value, str) or not ip_value.strip():
+        raise _v_error("ip", "必须为合法的 IP 地址")
+    try:
+        addr = ipaddress.ip_address(ip_value.strip())
+    except ValueError:
+        raise _v_error("ip", "必须为合法的 IP 地址") from None
+    # Keep the single-address API exact: validation happens before any index
+    # probe, then reuse the shared resolver.
+    return lookup_ips(db, [ip_value])[ip_value]
 
 
 def dataset_summary() -> dict[str, Any]:

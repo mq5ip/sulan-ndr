@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
+  ArrowDownLeft,
   ArrowRight,
+  ArrowUpRight,
+  ChevronRight,
   Crosshair,
   Maximize2,
   Minimize2,
@@ -10,6 +13,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Radar,
   Search,
   ShieldAlert,
 } from 'lucide-react';
@@ -43,13 +47,24 @@ import {
   isAssetNode,
   laneOfNode,
   nodeAccent,
+  nodeDisplayName,
   nodeKindLabel,
   relationKeyOfLanes,
   type TopologyRelationFilter,
   type TopologyRelationKey,
   type TopologySelection,
 } from './topology/topologyLayout';
+import {
+  edgeProbeAttribution,
+  neighborsOfNode,
+  probeAttributionSummary,
+  relationOfEdge,
+  searchTopology,
+} from './topology/topologyInsights';
 import './topology/topology.css';
+
+/** 默认“访问关系清单”一次展示的最大条数；超出时提示用关系筛选 / 搜索缩小范围 */
+const RELATION_INDEX_LIMIT = 60;
 
 function useFullscreen(): [boolean, () => void] {
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -135,17 +150,11 @@ export default function TopologyPage() {
     return m;
   }, [allEdges]);
 
-  // 网段过滤：IP / 标签包含输入前缀，保留两端都在结果内的边
-  const filtered = useMemo(() => {
-    if (!subnet) return { nodes: allNodes, edges: allEdges };
-    const nodes = allNodes.filter((n) => {
-      const hay = `${n.ip ?? ''} ${n.label ?? ''} ${n.hostname ?? ''}`.toLowerCase();
-      return hay.includes(subnet);
-    });
-    const ids = new Set(nodes.map((n) => n.id));
-    const edges = allEdges.filter((e) => ids.has(e.source) && ids.has(e.target));
-    return { nodes, edges };
-  }, [allNodes, allEdges, subnet]);
+  // 搜索 / 网段过滤（规则集中在 topologyInsights.searchTopology）：
+  //  - IPv4 网段或前缀：保持“严格过滤”，只留命中节点，且仅保留两端都在结果内的关系；
+  //  - IP / 资产名 / 主机名 / 探针名：命中节点 + 1 跳直接邻居 + 任一端命中的关系（默认即可看清谁访问谁）；
+  //  - 无输入：全量数据。
+  const filtered = useMemo(() => searchTopology(allNodes, allEdges, subnet), [allNodes, allEdges, subnet]);
 
   // 访问关系筛选：按源/目的所在分区计算关系类别（外→内 / 内→外 / 内→内 / 外→外 / 探针观测）
   const relationCounts = useMemo(() => {
@@ -203,6 +212,60 @@ export default function TopologyPage() {
   const selectedNode = selected?.type === 'node' ? nodeById.get(selected.id) ?? null : null;
   const selectedEdge = selected?.type === 'edge' ? edgeByKey.get(selected.key) ?? null : null;
 
+  // 过滤 / 搜索 / 关系筛选变化后，只保留仍在当前结果集里的选中项；
+  // 实时刷新（同 scope）数据仍在时不清选中，便于持续观察同一节点或关系。
+  const selectedNodeId = selectedNode?.id ?? null;
+  const selectedEdgeKey = selected?.type === 'edge' ? selected.key : null;
+  useEffect(() => {
+    if (selectedNodeId !== null) {
+      if (!relationFiltered.nodes.some((n) => n.id === selectedNodeId)) setSelected(null);
+    } else if (selectedEdgeKey !== null) {
+      if (!relationFiltered.edges.some((e) => edgeKeyOf(e) === selectedEdgeKey)) setSelected(null);
+    }
+  }, [selectedNodeId, selectedEdgeKey, relationFiltered]);
+
+  // 选中节点的全部关联关系（方向、对端 IP / 资产、关系类型、探针归属、流量 / 会话 / 告警）
+  const selectedNeighbors = useMemo(
+    () => (selectedNodeId ? neighborsOfNode(selectedNodeId, relationFiltered.edges, nodeById) : []),
+    [selectedNodeId, relationFiltered.edges, nodeById],
+  );
+  const selectedEdgeProbe = useMemo(
+    () => (selectedEdge ? edgeProbeAttribution(selectedEdge, nodeById) : null),
+    [selectedEdge, nodeById],
+  );
+  const selectedEdgeRelation = useMemo(
+    () => (selectedEdge ? relationOfEdge(selectedEdge, nodeById) : null),
+    [selectedEdge, nodeById],
+  );
+  const probeSummary = useMemo(
+    () => probeAttributionSummary(relationFiltered.edges, nodeById),
+    [relationFiltered.edges, nodeById],
+  );
+  // 默认视图的“访问关系清单”：选中节点/关系前即可直接按行查阅与点选，不必点细线
+  const relationIndex = useMemo(() => {
+    const sorted = [...relationFiltered.edges].sort(
+      (a, b) =>
+        b.alert_count - a.alert_count ||
+        b.bytes - a.bytes ||
+        edgeKeyOf(a).localeCompare(edgeKeyOf(b)),
+    );
+    const items = sorted.slice(0, RELATION_INDEX_LIMIT).map((raw) => {
+      const key = edgeKeyOf(raw);
+      const edge = edgeByKey.get(key) ?? raw;
+      const s = nodeById.get(edge.source);
+      const t = nodeById.get(edge.target);
+      return {
+        edge,
+        key,
+        sourceName: s ? nodeDisplayName(s) : edge.source,
+        targetName: t ? nodeDisplayName(t) : edge.target,
+        relation: relationOfEdge(edge, nodeById),
+        probe: edgeProbeAttribution(edge, nodeById),
+      };
+    });
+    return { items, total: sorted.length };
+  }, [relationFiltered.edges, edgeByKey, nodeById]);
+
   const selectNode = useCallback((id: string) => setSelected({ type: 'node', id }), []);
   const selectEdge = useCallback((edge: TopologyEdge) => setSelected({ type: 'edge', key: edgeKeyOf(edge) }), []);
   const drillNode = useCallback(
@@ -222,11 +285,11 @@ export default function TopologyPage() {
   const meta = data?.meta;
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="topology-page">
+    <div className="tj-topology-page flex h-full min-h-0 flex-col gap-3" data-testid="topology-page">
       <ScreenHeader
         eyebrow="SCREEN · 02 / TOPOLOGY"
         title="网络拓扑"
-        description="分层访问关系图：外部端点 → 内部资产 → 采集探针；箭头表示访问方向，线越粗流量越大，红色流光为涉警关系；点击节点或连线查看右侧详情。"
+        description="分层访问关系图：外部端点 → 内部资产 → 采集探针。箭头为访问方向，线越粗流量越大，红色流光为涉警；点击节点可在右侧查看全部关联 IP、关系类型、流量、会话、告警与探针归属，搜索 IP / 资产 / 探针可直接聚焦。"
       >
         <label className="relative flex h-8 items-center">
           <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-4" aria-hidden />
@@ -234,7 +297,8 @@ export default function TopologyPage() {
             type="text"
             value={subnetInput}
             onChange={(e) => setSubnetInput(e.target.value)}
-            placeholder="网段过滤 · 如 10.10. / 203.0.113"
+            placeholder="搜索 IP / 资产 / 探针 / 网段"
+            title="支持 IPv4 网段前缀（如 10.10.）过滤；也可按 IP、资产名、主机名、探针名搜索，命中后带出直接关联节点"
             aria-label="按网段或 IP 过滤拓扑"
             className="h-8 w-[228px] rounded-md border border-line-1 bg-bg-2/80 pl-7 pr-2 font-mono text-[11px] text-ink-1 placeholder:text-ink-4 focus:border-cyan-500 focus:outline-none"
           />
@@ -283,7 +347,7 @@ export default function TopologyPage() {
         </button>
       </ScreenHeader>
 
-      <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-12">
+      <div className="tj-screen-grid tj-topology-layout-grid grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-12">
         {/* 图谱主面板 */}
         <ScreenPanel
           title="访问关系图"
@@ -293,7 +357,7 @@ export default function TopologyPage() {
               ? undefined
               : `${formatNumber(relationFiltered.nodes.length)} 节点 · ${formatNumber(relationFiltered.edges.length)} 条关系`
           }
-          className="col-span-1 min-h-[520px] xl:col-span-9 xl:min-h-0"
+          className="col-span-1 min-h-[340px] sm:min-h-[520px] xl:col-span-8 xl:min-h-0"
           bodyClassName="flex min-h-0 flex-1 flex-col"
           actions={
             <div className="flex items-center gap-2">
@@ -335,7 +399,7 @@ export default function TopologyPage() {
               title={subnet ? '网段过滤未匹配到节点' : '暂无访问关系数据'}
               description={
                 subnet
-                  ? `没有 IP 或标签包含「${subnet}」的节点；清空过滤条件可查看完整拓扑。`
+                  ? `没有匹配「${subnet}」的 IP、资产名、主机名或探针；清空搜索可查看完整拓扑。`
                   : '当前时间窗内没有可用的流量访问关系；切换时间窗或等待采集数据接入。'
               }
               action={
@@ -403,6 +467,34 @@ export default function TopologyPage() {
                   );
                 })}
               </div>
+              {subnet ? (
+                <div
+                  className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-line-1 bg-[color-mix(in_srgb,var(--tj-cyan-500)_6%,transparent)] px-3 py-1.5 text-[11px] leading-snug text-ink-3"
+                  data-testid="topology-search-note"
+                  role="status"
+                >
+                  <Search size={12} className="shrink-0 text-cyan-400" aria-hidden />
+                  {filtered.mode === 'focus' ? (
+                    <span className="min-w-0">
+                      聚焦<span className="mx-0.5 font-mono text-ink-1">“{truncateText(subnet, 24)}”</span>：命中
+                      <span className="tj-nums mx-1 font-mono text-cyan-400">{formatNumber(filtered.matchedIds.size)}</span>个节点，带出
+                      <span className="tj-nums mx-1 font-mono text-cyan-400">{formatNumber(filtered.contextIds.size)}</span>个直接关联节点 · {formatNumber(filtered.edges.length)} 条关系
+                    </span>
+                  ) : (
+                    <span className="min-w-0">
+                      网段过滤<span className="mx-0.5 font-mono text-ink-1">“{truncateText(subnet, 24)}”</span>：{formatNumber(filtered.nodes.length)} 个节点 · {formatNumber(filtered.edges.length)} 条关系
+                      <span className="ml-1 text-ink-4">（仅保留两端都在网段内的关系）</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSubnetInput('')}
+                    className="ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-sm border border-line-1 px-1.5 text-[10px] text-ink-3 transition-colors hover:border-cyan-500 hover:text-cyan-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
+                  >
+                    <RotateCcw size={10} aria-hidden /> 清空搜索
+                  </button>
+                </div>
+              ) : null}
               <div
                 className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line-1 px-3 py-2 font-mono text-[10px] text-ink-3"
                 data-testid="topology-legend"
@@ -430,7 +522,7 @@ export default function TopologyPage() {
                 </span>
                 <span className="inline-flex items-center gap-1.5">节点色 = 风险等级 / 类型</span>
                 <span className="ml-auto text-ink-4">
-                  点击节点 / 连线看右侧详情 · 双击节点下钻 · 滚轮缩放 · 拖拽平移 · 0 复位
+                  点击节点 / 连线在右侧看详情与关联清单 · 悬停节点看关系摘要 · 双击节点下钻 · 滚轮缩放 · 拖拽平移 · 0 复位
                 </span>
               </div>
               {relationFiltered.nodes.length === 0 ? (
@@ -440,7 +532,7 @@ export default function TopologyPage() {
                     title={`暂无${relationLabel}访问关系`}
                     description={
                       relationLabel
-                        ? `当前过滤范围内没有「${relationLabel}」访问关系；切换到“全部”或调整网段过滤。`
+                        ? `当前过滤范围内没有「${relationLabel}」访问关系；切换到“全部”或调整搜索 / 网段过滤。`
                         : '当前过滤范围内暂无可展示的访问关系。'
                     }
                     action={
@@ -477,13 +569,13 @@ export default function TopologyPage() {
         </ScreenPanel>
 
         {/* 右侧详情与统计 */}
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
-          {/* 选择详情 */}
+        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
+          {/* 选择详情：未选中时直接展示可点选的访问关系清单，不必先点细线 */}
           <ScreenPanel
             title={selectedNode ? '节点详情' : selectedEdge ? '关系详情' : '选择节点或关系'}
             eyebrow="INSPECTOR"
-            tone={selectedNode || selectedEdge ? 'cyan' : 'cyan'}
-            className="flex-[1.05]"
+            tone="cyan"
+            className="min-h-[320px] flex-none xl:flex-[2.2]"
             bodyClassName="tj-screen-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-3"
             data-testid="topology-inspector-panel"
           >
@@ -508,6 +600,86 @@ export default function TopologyPage() {
                   </div>
                   {typeof selectedNode.risk_score === 'number' ? <RiskScore score={selectedNode.risk_score} size="md" /> : null}
                 </div>
+
+                {selectedNeighbors.length > 0 ? (
+                  <div className="flex flex-col gap-1.5" data-testid="topology-neighbor-list">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] uppercase tracking-wider text-ink-4">关联访问</span>
+                      <span className="text-right text-[10px] text-ink-4">
+                        共 <span className="tj-nums font-mono text-ink-2">{formatNumber(selectedNeighbors.length)}</span> 条 · 点关系看详情，点箭头切换对端
+                      </span>
+                    </div>
+                    <ul className="flex flex-col gap-1">
+                      {selectedNeighbors.map((item) => {
+                        const peer = item.peer;
+                        const peerName = nodeDisplayName(peer);
+                        const outgoing = item.direction === 'outgoing';
+                        const isCurrentEdge = selectedEdgeKey === item.key;
+                        return (
+                          <li key={item.key} className="flex items-stretch gap-1">
+                            <button
+                              type="button"
+                              data-testid={'topology-neighbor-' + item.key}
+                              data-direction={item.direction}
+                              aria-pressed={isCurrentEdge}
+                              onClick={() => selectEdge(item.edge)}
+                              className={cn(
+                                'group min-w-0 flex-1 rounded-sm border px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500',
+                                isCurrentEdge
+                                  ? 'border-cyan-500 bg-[color-mix(in_srgb,var(--tj-cyan-500)_10%,transparent)]'
+                                  : 'border-line-1 bg-bg-2/50 hover:border-cyan-500/60 hover:bg-bg-3/60',
+                              )}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span
+                                  className="inline-flex h-[18px] shrink-0 items-center gap-0.5 rounded-[3px] px-1 text-[10px] font-semibold"
+                                  style={{
+                                    color: outgoing ? 'var(--tj-cyan-500)' : 'var(--tj-gold-500)',
+                                    background: outgoing
+                                      ? 'color-mix(in srgb, var(--tj-cyan-500) 13%, transparent)'
+                                      : 'color-mix(in srgb, var(--tj-gold-500) 13%, transparent)',
+                                  }}
+                                >
+                                  {outgoing ? <ArrowUpRight size={11} aria-hidden /> : <ArrowDownLeft size={11} aria-hidden />}
+                                  {outgoing ? '访问' : '被访问'}
+                                </span>
+                                <span className="min-w-0 truncate text-[12px] font-medium text-ink-1" title={peerName}>{peerName}</span>
+                                {peer.ip && peer.ip !== peerName ? (
+                                  <span className="shrink-0 font-mono text-[10.5px] text-ink-3">{peer.ip}</span>
+                                ) : null}
+                                <span className="ml-auto shrink-0 rounded-[3px] border border-line-1 px-1 py-px font-mono text-[9.5px] text-ink-3">{item.relationLabel}</span>
+                              </span>
+                              <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-ink-3">
+                                <span className="tj-nums text-ink-2">{formatBytes(item.edge.bytes)}</span>
+                                <span className="tj-nums">会话 {formatNumber(item.edge.flows)}</span>
+                                {item.edge.alert_count > 0 ? (
+                                  <span className="tj-nums text-cinnabar-500">涉警 {formatNumber(item.edge.alert_count)}</span>
+                                ) : null}
+                                <span
+                                  className={cn('inline-flex items-center gap-1', !item.probe.attributed && 'text-ink-4')}
+                                  style={item.probe.attributed ? { color: 'var(--tj-gold-500)' } : undefined}
+                                  data-probe-status={item.probe.status}
+                                >
+                                  <Radar size={10} className="shrink-0" aria-hidden />
+                                  {item.probe.label}
+                                </span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={'切换到节点 ' + peerName}
+                              title={(outgoing ? '切换到目的节点 ' : '切换到源节点 ') + peerName}
+                              onClick={() => selectNode(peer.id)}
+                              className="inline-flex w-7 shrink-0 items-center justify-center rounded-sm border border-line-1 bg-bg-2/50 text-ink-4 transition-colors hover:border-cyan-500 hover:text-cyan-400 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
+                            >
+                              <ChevronRight size={13} aria-hidden />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ) : null}
 
                 <dl className="grid grid-cols-[72px_minmax(0,1fr)] gap-x-2 gap-y-1.5 rounded-md border border-line-1 bg-bg-2/60 p-2.5 text-caption">
                   <dt className="text-ink-4">IP 地址</dt>
@@ -585,7 +757,36 @@ export default function TopologyPage() {
                       <dd className="tj-nums font-mono text-ink-1">{formatNumber(selectedEdge.packets)}</dd>
                       <dt className="text-ink-4">相关告警</dt>
                       <dd className="tj-nums font-mono text-ink-1">{formatNumber(selectedEdge.alert_count)}</dd>
+                      <dt className="text-ink-4">关系类型</dt>
+                      <dd className="text-ink-2" data-testid="topology-edge-relation">
+                        {selectedEdgeRelation ? (
+                          <>
+                            <span className="font-medium text-ink-1">{RELATION_META[selectedEdgeRelation].label}</span>
+                            <span className="ml-1.5 text-[11px] text-ink-3">{RELATION_META[selectedEdgeRelation].description}</span>
+                          </>
+                        ) : '—'}
+                      </dd>
+                      <dt className="text-ink-4">探针归属</dt>
+                      <dd className="flex min-w-0 items-start gap-1 text-ink-2" data-testid="topology-edge-probe">
+                        <Radar
+                          size={11}
+                          className={cn('mt-[3px] shrink-0', !selectedEdgeProbe?.attributed && 'text-ink-4')}
+                          style={selectedEdgeProbe?.attributed ? { color: 'var(--tj-gold-500)' } : undefined}
+                          aria-hidden
+                        />
+                        <span className="min-w-0 break-words">
+                          {selectedEdgeProbe ? (selectedEdgeProbe.attributed ? selectedEdgeProbe.detail : selectedEdgeProbe.label) : '—'}
+                        </span>
+                      </dd>
                     </dl>
+                    {selectedEdgeProbe && !selectedEdgeProbe.attributed ? (
+                      <p
+                        className="rounded-sm border border-dashed border-line-1 px-2 py-1.5 text-[10.5px] leading-relaxed text-ink-4"
+                        data-testid="topology-edge-probe-note"
+                      >
+                        拓扑接口未返回该流量的采集探针归属；仅当关系端点本身就是采集探针时可确认归属，前端不做推测。
+                      </p>
+                    ) : null}
                     <div className="flex flex-col gap-1.5">
                       {s ? (
                         <Button variant="secondary" size="sm" icon={<Crosshair size={13} aria-hidden />} onClick={() => selectNode(s.id)} className="w-full">
@@ -612,51 +813,119 @@ export default function TopologyPage() {
                   </div>
                 );
               })()
-            ) : (
+            ) : relationIndex.items.length === 0 ? (
               <ScreenEmpty
                 icon={<Crosshair size={18} />}
                 title="点击图中节点或连线"
-                description="查看节点画像、风险评分与访问关系，并可下钻到资产档案或全流量检索。双击节点可直接进入。"
+                description="当前关系筛选范围内没有可列出的访问关系；切换关系类型或清空搜索后可在此直接点选。"
                 className="min-h-[180px]"
               />
+            ) : (
+              <div className="flex flex-col gap-2" data-testid="topology-relation-list">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-mono text-[10px] uppercase tracking-wider text-ink-4">
+                    访问关系清单
+                    <span className="tj-nums ml-1.5 text-ink-3">{formatNumber(relationIndex.total)} 条</span>
+                  </div>
+                  <span className="text-[10px] text-ink-4">按告警 → 流量排序</span>
+                </div>
+                <div
+                  className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-sm border border-line-1 bg-bg-2/50 px-2 py-1.5 text-[10.5px] leading-snug text-ink-3"
+                  data-testid="topology-probe-summary"
+                >
+                  <Radar size={11} className="shrink-0 text-ink-4" aria-hidden />
+                  <span>
+                    探针可直接归属
+                    <span className="tj-nums mx-1 font-mono" style={{ color: 'var(--tj-gold-500)' }}>{formatNumber(probeSummary.attributed)}</span>条
+                    <span className="mx-1.5 text-ink-4">·</span>
+                    未提供归属
+                    <span className="tj-nums mx-1 font-mono text-ink-2">{formatNumber(probeSummary.unattributed)}</span>条
+                  </span>
+                  {probeSummary.probes.length > 0 ? (
+                    <span className="text-ink-4">（可确认探针：{probeSummary.probes.join('、')}）</span>
+                  ) : null}
+                </div>
+                <ul className="flex flex-col gap-1">
+                  {relationIndex.items.map((item) => {
+                    const relationLabel = item.relation ? RELATION_META[item.relation].label : '未知';
+                    return (
+                      <li key={item.key}>
+                        <button
+                          type="button"
+                          data-testid={'topology-relation-' + item.key}
+                          onClick={() => selectEdge(item.edge)}
+                          className="group flex w-full flex-col gap-1 rounded-sm border border-line-1 bg-bg-2/50 px-2 py-1.5 text-left transition-colors hover:border-cyan-500/60 hover:bg-bg-3/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"
+                        >
+                          <span className="flex w-full min-w-0 items-center gap-1.5">
+                            <span className="min-w-0 truncate font-mono text-[12px] font-medium text-ink-1" title={item.sourceName}>{item.sourceName}</span>
+                            <ArrowRight size={11} className="shrink-0 text-ink-4 transition-transform group-hover:translate-x-0.5 group-hover:text-cyan-400" aria-hidden />
+                            <span className="min-w-0 truncate font-mono text-[12px] font-medium text-ink-1" title={item.targetName}>{item.targetName}</span>
+                            <span className="ml-auto shrink-0 rounded-[3px] border border-line-1 px-1 py-px font-mono text-[9.5px] text-ink-3">{relationLabel}</span>
+                          </span>
+                          <span className="flex w-full flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-ink-3">
+                            <span className="tj-nums text-ink-2">{formatBytes(item.edge.bytes)}</span>
+                            <span className="tj-nums">会话 {formatNumber(item.edge.flows)}</span>
+                            {item.edge.alert_count > 0 ? (
+                              <span className="tj-nums text-cinnabar-500">涉警 {formatNumber(item.edge.alert_count)}</span>
+                            ) : null}
+                            <span
+                              className={cn('ml-auto inline-flex min-w-0 items-center gap-1', !item.probe.attributed && 'text-ink-4')}
+                              style={item.probe.attributed ? { color: 'var(--tj-gold-500)' } : undefined}
+                              data-probe-status={item.probe.status}
+                            >
+                              <Radar size={10} className="shrink-0" aria-hidden />
+                              <span className="truncate">{item.probe.label}</span>
+                            </span>
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {relationIndex.total > relationIndex.items.length ? (
+                  <p className="text-[10.5px] leading-snug text-ink-4" data-testid="topology-relation-list-more">
+                    仅列出前 {relationIndex.items.length} 条（共 {formatNumber(relationIndex.total)} 条）；可用上方关系类型或搜索缩小范围，或在图中点选节点查看其全部关联访问。
+                  </p>
+                ) : null}
+                <p className="text-[10.5px] leading-snug text-ink-4">
+                  <span>点击图中节点或连线</span>，或在清单中直接选择关系；上方关系筛选会同步裁剪这里与图中的内容。
+                </p>
+              </div>
             )}
           </ScreenPanel>
 
-          {/* 风险节点 */}
+          {/* 风险节点：紧凑标签，仅作快速定位；详细告警与下钻在选中节点后查看 */}
           <ScreenPanel
             title="风险节点"
             subtitle="按告警数"
             tone="danger"
-            className="flex-1"
-            bodyClassName="tj-screen-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pb-2"
+            className="shrink-0"
+            bodyClassName="tj-screen-scroll min-h-0 overflow-y-auto px-2.5 pb-2"
             actions={<ScreenBadge tone="danger">{formatNumber(riskNodes.length)}</ScreenBadge>}
           >
             {loading ? (
-              <ScreenSkeleton rows={4} />
+              <ScreenSkeleton rows={2} />
             ) : riskNodes.length === 0 ? (
-              <ScreenEmpty title="暂无涉警节点" icon={<ShieldAlert size={18} />} description="当前过滤范围内的节点没有关联告警。" className="min-h-[120px]" />
+              <ScreenEmpty title="暂无涉警节点" icon={<ShieldAlert size={18} />} description="当前过滤范围内的节点没有关联告警。" className="min-h-[92px]" />
             ) : (
-              <ul className="flex flex-col gap-1">
+              <div className="flex flex-wrap gap-1" data-testid="topology-risk-chips">
                 {riskNodes.map((n) => (
-                  <li key={n.id}>
-                    <button
-                      type="button"
-                      onClick={() => selectNode(n.id)}
-                      className={cn(
-                        'flex w-full items-center gap-2 rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-bg-3/70 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500',
-                        selected?.type === 'node' && selected.id === n.id && 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)]',
-                      )}
-                    >
-                      <span className="h-2 w-2 shrink-0 rotate-45 rounded-[1px]" style={{ background: nodeAccent(n) }} aria-hidden />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate font-mono text-[12px] text-ink-1">{n.ip || n.label}</span>
-                        <span className="block truncate text-[11px] text-ink-4">{n.hostname || nodeKindLabel(n)}</span>
-                      </span>
-                      <span className="tj-nums shrink-0 font-mono text-[11px] text-cinnabar-500">{n.alert_count}</span>
-                    </button>
-                  </li>
+                  <button
+                    key={n.id}
+                    type="button"
+                    onClick={() => selectNode(n.id)}
+                    title={nodeDisplayName(n) + ' · ' + nodeKindLabel(n) + ' · 告警 ' + n.alert_count}
+                    className={cn(
+                      'inline-flex h-6 max-w-full items-center gap-1 rounded-sm border border-line-1 bg-bg-2/60 px-1.5 text-[11px] text-ink-2 transition-colors hover:border-cyan-500/70 hover:text-ink-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500',
+                      selected?.type === 'node' && selected.id === n.id && 'border-cyan-500 bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)] text-ink-1',
+                    )}
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rotate-45 rounded-[1px]" style={{ background: nodeAccent(n) }} aria-hidden />
+                    <span className="max-w-[132px] truncate font-mono">{n.ip || n.label || n.id}</span>
+                    <span className="tj-nums shrink-0 font-mono text-[10px] text-cinnabar-500">{n.alert_count}</span>
+                  </button>
                 ))}
-              </ul>
+              </div>
             )}
           </ScreenPanel>
 
@@ -665,7 +934,7 @@ export default function TopologyPage() {
             title="流量关系 Top"
             subtitle="按字节数"
             tone="gold"
-            className="flex-1"
+            className="min-h-[140px] flex-1"
             bodyClassName="tj-screen-scroll min-h-0 flex-1 overflow-y-auto px-2.5 pb-2"
             data-testid="topology-top-edges-panel"
           >

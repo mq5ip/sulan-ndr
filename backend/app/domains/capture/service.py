@@ -1829,7 +1829,9 @@ def recover_stale_tasks() -> int:
         with session_scope() as db:
             stale = db.scalars(select(CaptureTask).where(CaptureTask.status.in_(ACTIVE_STATUSES))).all()
             for task in stale:
-                if _get_runner(task.id) is not None:
+                # A registered handle may belong to a thread that already exited
+                # (or to a failed startup). It must not make a stale row look live.
+                if _get_runner(task.id) is not None and _runner_alive(task.id):
                     continue
                 if _is_autostart_live(task) and task.status in ("running", "paused"):
                     continue

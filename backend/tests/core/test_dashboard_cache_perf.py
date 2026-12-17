@@ -77,3 +77,26 @@ def test_realtime_threat_stats_uses_two_aggregate_statements(db_session) -> None
     assert set(counts) >= {"alerts_new", "incidents_active", "incidents_new"}
     selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
     assert len(selects) <= 2
+
+
+def test_realtime_singleflight_key_includes_endpoint_options_and_normalizes_boundaries(
+    monkeypatch, db_session
+) -> None:
+    keys: list[str] = []
+
+    def record(key, builder):
+        keys.append(key)
+        return builder()
+
+    monkeypatch.setattr(dashboards, "_singleflight", record)
+    base = {"window": "realtime", "start": "A", "end": "B", "limit": 80, "include_probes": True}
+    dashboards._cached(db_session, "topology", base, lambda: 1, realtime=True)
+    dashboards._cached(db_session, "topology", {**base, "start": "later", "end": "newer"}, lambda: 2, realtime=True)
+    dashboards._cached(db_session, "topology", {**base, "limit": 200}, lambda: 3, realtime=True)
+    dashboards._cached(
+        db_session, "topology", {**base, "include_probes": False}, lambda: 4, realtime=True
+    )
+    assert len(keys) == 4
+    assert keys[0] == keys[1]
+    assert len(set(keys)) == 3
+    assert keys[0] != keys[2] and keys[0] != keys[3] and keys[2] != keys[3]

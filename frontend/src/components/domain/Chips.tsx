@@ -98,9 +98,10 @@ const IOC_META: Record<string, { label: string; icon: LucideIcon; varName: strin
   other: { label: '指标', icon: FileText, varName: '--tj-text-2' },
 };
 
-export function iocTypeLabel(type: string | null | undefined): string {
-  const t = (type ?? '').toLowerCase();
-  return IOC_META[t]?.label ?? (type || '指标');
+export function iocTypeLabel(type: unknown): string {
+  const raw = typeof type === 'string' ? type : '';
+  const t = raw.toLowerCase();
+  return IOC_META[t]?.label ?? (raw || '指标');
 }
 
 export interface IocChipProps {
