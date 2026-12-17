@@ -17,6 +17,8 @@ DiscoverySource = Literal["flows", "dns", "tls", "logs"]
 
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{2}([:-][0-9a-fA-F]{2}){5}$")
 _MAX_TAGS = 64
+# Maximum number of host addresses one POST /assets/batch-subnet call may expand.
+MAX_SUBNET_HOSTS = 1024
 
 
 def clean_ip(value: Any) -> str:
@@ -60,12 +62,37 @@ def clean_tags(value: Any) -> list[str]:
     return out
 
 
-class AssetCreate(BaseModel):
-    """POST /assets body."""
+def parse_cidr(value: Any) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """Parse an IPv4/IPv6 CIDR block; host bits are masked (strict=False)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("cidr 必须为非空 IP 网段（示例 192.168.10.0/24）")
+    text = value.strip()
+    if "/" not in text:
+        raise ValueError("cidr 必须带前缀长度（示例 192.168.10.0/24）")
+    try:
+        return ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        raise ValueError(f"cidr 网段非法: {text[:64]}（示例 192.168.10.0/24）") from None
+
+
+def subnet_host_count(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> int:
+    """Count the host addresses ``network.hosts()`` expands to, without expanding it.
+
+    IPv4 excludes the network and broadcast addresses except for /31 and /32.
+    IPv6 excludes only the subnet-router anycast (network) address except for
+    /127 and /128. Mirrors the stdlib ``ipaddress`` hosts() semantics.
+    """
+    count = network.num_addresses
+    if isinstance(network, ipaddress.IPv4Network):
+        return count if network.prefixlen >= 31 else count - 2
+    return count if network.prefixlen >= 127 else count - 1
+
+
+class AssetFieldsBase(BaseModel):
+    """Fields shared by POST /assets and POST /assets/batch-subnet (everything except ip)."""
 
     model_config = ConfigDict(extra="forbid")
 
-    ip: str = Field(min_length=1, max_length=64)
     mac: str | None = Field(default=None, max_length=32)
     hostname: str | None = Field(default=None, max_length=255)
     os_guess: str | None = Field(default=None, max_length=128)
@@ -84,11 +111,6 @@ class AssetCreate(BaseModel):
     notes: str | None = Field(default=None, max_length=4000)
     extra: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("ip")
-    @classmethod
-    def _v_ip(cls, v: str) -> str:
-        return clean_ip(v)
-
     @field_validator("mac")
     @classmethod
     def _v_mac(cls, v: str | None) -> str | None:
@@ -98,6 +120,32 @@ class AssetCreate(BaseModel):
     @classmethod
     def _v_tags(cls, v: list[str]) -> list[str]:
         return clean_tags(v)
+
+
+class AssetCreate(AssetFieldsBase):
+    """POST /assets body."""
+
+    ip: str = Field(min_length=1, max_length=64)
+
+    @field_validator("ip")
+    @classmethod
+    def _v_ip(cls, v: str) -> str:
+        return clean_ip(v)
+
+
+class SubnetBatchCreate(AssetFieldsBase):
+    """POST /assets/batch-subnet body: one CIDR + fields applied to every new asset.
+
+    Host count is capped by MAX_SUBNET_HOSTS (enforced by the service so the
+    error carries a precise message). ``ip`` is intentionally not accepted.
+    """
+
+    cidr: str = Field(min_length=1, max_length=64)
+
+    @field_validator("cidr")
+    @classmethod
+    def _v_cidr(cls, v: str) -> str:
+        return str(parse_cidr(v))
 
 
 class AssetUpdate(BaseModel):

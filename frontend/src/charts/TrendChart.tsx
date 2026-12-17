@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { TjChartOption } from './EChart';
 import { EChart, type EChartClickParams } from './EChart';
+import { asArray } from '@/lib/arrays';
 import {
   CHART_COLORS,
   CHART_FONT_MONO,
@@ -59,6 +60,7 @@ const X_CANDIDATES = ['time', 'bucket', 'timestamp', 'ts', 'date', 'label'];
 function detectXKey(rows: TrendRow[]): string {
   if (rows.length === 0) return 'time';
   const first = rows[0];
+  if (!first || typeof first !== 'object') return 'time';
   for (const k of X_CANDIDATES) {
     if (k in first) return k;
   }
@@ -87,22 +89,31 @@ export function TrendChart({
   className,
   onClick,
 }: TrendChartProps) {
+  // 上游仍可能因缓存/旧响应给出 undefined/null 或含空行的数据；渲染边界统一归一为空数组，
+  // 避免 series.map / data.length / `k in first` 在渲染期抛出。
+  const rows = useMemo(
+    () => asArray<TrendRow>(data).filter((r): r is TrendRow => r !== null && typeof r === 'object'),
+    [data],
+  );
   const defs: TrendSeriesDef[] = useMemo(
-    () => series.map((s) => (typeof s === 'string' ? { key: s, name: s } : s)),
+    () =>
+      asArray<TrendSeriesDef | string>(series)
+        .filter((s): s is TrendSeriesDef | string => typeof s === 'string' || (s !== null && typeof s === 'object'))
+        .map((s) => (typeof s === 'string' ? { key: s, name: s } : s)),
     [series],
   );
-  const resolvedX = xKey ?? detectXKey(data);
-  const isEmpty = empty ?? data.length === 0;
+  const resolvedX = xKey ?? detectXKey(rows);
+  const isEmpty = empty ?? rows.length === 0;
 
   const option = useMemo<TjChartOption>(() => {
-    const categories = data.map((row) => row[resolvedX] as string | number);
+    const categories = rows.map((row) => row[resolvedX] as string | number);
     const showLegend = defs.length > 1;
     const fmt = (v: number) => (valueFormatter ? valueFormatter(v) : formatChartNumber(v));
     const seriesOpts = defs.map((d, i) => {
       const color = d.color ?? CHART_COLORS[i % CHART_COLORS.length];
       const isBar = d.type === 'bar';
       const area = d.area ?? !isBar;
-      const values = data.map((row) => toNumber(row[d.key]));
+      const values = rows.map((row) => toNumber(row[d.key]));
       if (isBar) {
         return {
           name: d.name ?? d.key,
@@ -167,7 +178,7 @@ export function TrendChart({
       },
       series: seriesOpts,
     };
-  }, [data, defs, resolvedX, stacked, timeAxis, valueFormatter, animate]);
+  }, [rows, defs, resolvedX, stacked, timeAxis, valueFormatter, animate]);
 
   return (
     <EChart

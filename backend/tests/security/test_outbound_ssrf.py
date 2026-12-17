@@ -103,7 +103,14 @@ def test_allow_local_unlocks_only_loopback():
         validate_outbound_url("http://10.0.0.9/v1", allow_local=True)
 
 
-def test_notification_webhook_uses_shared_ssrf_guard(client, admin_headers):
+def test_notification_webhook_uses_shared_ssrf_guard(client, admin_headers, monkeypatch):
+    # Pin the nip.io test host to loopback instead of relying on external DNS.
+    real_resolve = outbound._resolve_host
+    def fake_resolve(host, port):
+        if host == "127.0.0.1.nip.io":
+            return [ipaddress.ip_address("127.0.0.1")]
+        return real_resolve(host, port)
+    monkeypatch.setattr(outbound, "_resolve_host", fake_resolve)
     for i, bad in enumerate(("http://127.1/hook", "http://2130706433/hook", "http://127.0.0.1.nip.io/hook", "http://10.0.0.5:8080/hook")):
         r = client.post(
             "/api/v1/notifications/channels",

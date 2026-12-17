@@ -1,6 +1,7 @@
 """Assets domain business logic: inventory, discovery, import/export, risk, profile."""
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import json
@@ -34,13 +35,17 @@ from app.models.traffic import DnsRecord, Flow, RecoveredFile, TlsSession
 
 from . import network
 from .schemas import (
+    MAX_SUBNET_HOSTS,
     AssetCreate,
     AssetUpdate,
+    SubnetBatchCreate,
     asset_to_dict,
     candidate_to_dict,
     clean_ip,
     clean_mac,
     clean_tags,
+    parse_cidr,
+    subnet_host_count,
 )
 
 # ---------------------------------------------------------------------------
@@ -83,6 +88,8 @@ IMPORTANCE_VALUES = ("critical", "high", "medium", "low")
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 MAX_EXPORT_ROWS = 100000
 MAX_DISCOVERY_ROWS = 200000
+MAX_SUBNET_RESPONSE_ITEMS = 100
+SUBNET_LOOKUP_CHUNK = 500
 RISKY_PORTS = {21, 23, 135, 139, 445, 1433, 3306, 3389, 5900, 6379, 27017}
 SERVER_PORTS = {21, 22, 25, 53, 80, 110, 143, 443, 445, 1433, 3306, 3389, 5432, 6379, 8080, 8443, 27017}
 SERVER_APP_PROTOCOLS = {"HTTP", "TLS", "SSH", "FTP", "FTP-DATA", "SMTP", "SMB", "MQTT", "Modbus"}
@@ -526,14 +533,21 @@ def _normalize_optional_text(value: Any) -> str | None:
     return text or None
 
 
-def create_asset(db: Session, payload: AssetCreate, *, request: Any = None, user: Any = None) -> Asset:
-    existing = db.scalar(select(Asset).where(Asset.ip == payload.ip))
-    if existing is not None:
-        raise ConflictError("该 IP 的资产已存在", details={"existing_id": existing.id, "ip": existing.ip})
-    nets = network.get_network_settings(db)
-    now = utcnow()
-    asset = Asset(
-        ip=payload.ip,
+def _asset_from_payload(
+    payload: AssetCreate | SubnetBatchCreate,
+    ip: str,
+    *,
+    now: datetime,
+    internal_cidrs: list[str],
+) -> Asset:
+    """Build a new Asset from create payload fields, applied to ``ip``.
+
+    Shared by ``create_asset`` and ``batch_create_subnet`` so both paths apply
+    exactly the same normalization and defaults to every field. Mutable JSON
+    values are copied per row so assets never share list/dict instances.
+    """
+    return Asset(
+        ip=ip,
         mac=payload.mac,
         hostname=_normalize_optional_text(payload.hostname),
         os_guess=_normalize_optional_text(payload.os_guess),
@@ -544,20 +558,29 @@ def create_asset(db: Session, payload: AssetCreate, *, request: Any = None, user
         owner=_normalize_optional_text(payload.owner),
         department=_normalize_optional_text(payload.department),
         group_name=_normalize_optional_text(payload.group_name),
-        tags=payload.tags or [],
+        tags=list(payload.tags or []),
         is_internal=(
             payload.is_internal
             if payload.is_internal is not None
-            else network.infer_is_internal(payload.ip, nets["internal_cidrs"])
+            else network.infer_is_internal(ip, internal_cidrs)
         ),
         status=payload.status or "confirmed",
-        discovery_sources=payload.discovery_sources or ["manual"],
-        services=payload.services or [],
+        discovery_sources=list(payload.discovery_sources or ["manual"]),
+        services=copy.deepcopy(payload.services or []),
         notes=_normalize_optional_text(payload.notes),
-        extra=payload.extra or {},
+        extra=copy.deepcopy(payload.extra or {}),
         first_seen=now,
         last_seen=now,
     )
+
+
+def create_asset(db: Session, payload: AssetCreate, *, request: Any = None, user: Any = None) -> Asset:
+    existing = db.scalar(select(Asset).where(Asset.ip == payload.ip))
+    if existing is not None:
+        raise ConflictError("该 IP 的资产已存在", details={"existing_id": existing.id, "ip": existing.ip})
+    nets = network.get_network_settings(db)
+    now = utcnow()
+    asset = _asset_from_payload(payload, payload.ip, now=now, internal_cidrs=nets["internal_cidrs"])
     db.add(asset)
     db.flush()
     _refresh_risk(db, asset)
@@ -573,6 +596,101 @@ def create_asset(db: Session, payload: AssetCreate, *, request: Any = None, user
     db.commit()
     db.refresh(asset)
     return asset
+
+
+def batch_create_subnet(
+    db: Session,
+    payload: SubnetBatchCreate,
+    *,
+    request: Any = None,
+    user: Any = None,
+) -> dict[str, Any]:
+    """Atomically add one asset per host address of a CIDR block.
+
+    * Host expansion follows stdlib ``ipaddress`` semantics: IPv4 skips the
+      network and broadcast addresses (except /31 and /32); IPv6 skips only the
+      subnet-router anycast (network) address (except /127 and /128).
+    * More than ``MAX_SUBNET_HOSTS`` hosts is rejected with a 422 before any
+      write; hosts already present in the inventory are skipped untouched.
+    * All new rows, their risk scores and one audit record commit in a single
+      transaction. Risk inputs are bulk-loaded once (``_build_risk_context``)
+      rather than queried per asset; the response embeds at most
+      ``MAX_SUBNET_RESPONSE_ITEMS`` created asset objects.
+    """
+    try:
+        net = parse_cidr(payload.cidr)
+    except ValueError as exc:
+        message = str(exc)
+        raise ValidationAppError(message, details=[{"field": "cidr", "message": message}]) from None
+    host_count = subnet_host_count(net)
+    if host_count > MAX_SUBNET_HOSTS:
+        message = (
+            f"网段 {net} 包含 {host_count} 个主机地址，超过单次最大主机数 {MAX_SUBNET_HOSTS}，"
+            "请拆分为更小的网段"
+        )
+        raise ValidationAppError(
+            message,
+            details=[
+                {
+                    "field": "cidr",
+                    "message": message,
+                    "host_count": host_count,
+                    "max_hosts": MAX_SUBNET_HOSTS,
+                }
+            ],
+        )
+    cidr = str(net)
+    hosts = [str(addr) for addr in net.hosts()]
+
+    existing_ips: set[str] = set()
+    for start in range(0, len(hosts), SUBNET_LOOKUP_CHUNK):
+        chunk = hosts[start : start + SUBNET_LOOKUP_CHUNK]
+        existing_ips.update(db.scalars(select(Asset.ip).where(Asset.ip.in_(chunk))).all())
+    skipped_ips = [ip for ip in hosts if ip in existing_ips]
+    new_ips = [ip for ip in hosts if ip not in existing_ips]
+
+    created: list[Asset] = []
+    if new_ips:
+        nets = network.get_network_settings(db)
+        now = utcnow()
+        created = [
+            _asset_from_payload(payload, ip, now=now, internal_cidrs=nets["internal_cidrs"])
+            for ip in new_ips
+        ]
+        db.add_all(created)
+        db.flush()
+        ctx = _build_risk_context(db, created)
+        for asset in created:
+            _refresh_risk(db, asset, ctx=ctx)
+
+    # Serialize before commit so the response needs no per-row refresh.
+    created_items = [asset_to_dict(asset) for asset in created[:MAX_SUBNET_RESPONSE_ITEMS]]
+    created_ids = [asset.id for asset in created]
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="asset.batch_subnet",
+        resource_type="asset",
+        detail={
+            "cidr": cidr,
+            "host_count": host_count,
+            "created_count": len(created),
+            "skipped_existing": len(skipped_ips),
+            "skipped_ips": skipped_ips[:MAX_SUBNET_RESPONSE_ITEMS],
+            "created_ids": created_ids[:MAX_SUBNET_RESPONSE_ITEMS],
+        },
+    )
+    db.commit()
+    return {
+        "cidr": cidr,
+        "host_count": host_count,
+        "created_count": len(created),
+        "skipped_existing": len(skipped_ips),
+        "skipped_ips": skipped_ips,
+        "created": created_items,
+        "created_truncated": len(created) > len(created_items),
+    }
 
 
 def update_asset(db: Session, asset_id: int, payload: AssetUpdate, *, request: Any = None, user: Any = None) -> Asset:

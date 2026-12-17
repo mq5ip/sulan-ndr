@@ -397,7 +397,7 @@ def test_tls_decrypt_end_to_end_replay_api(client, admin_headers, analyst_header
     # The new TLS flow is still recorded with TLS metadata even though it was not decrypted
     tls_flows = client.get(
         f"{API}/capture/flows",
-        params={"app_protocol": "TLS", "page_size": 50, "q": "tls13.example.com"},
+        params={"app_protocol": "TLS", "include_meta": "true", "page_size": 50, "q": "tls13.example.com"},
         headers=viewer_headers,
     ).json()
     assert tls_flows["total"] >= 1

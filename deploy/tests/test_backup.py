@@ -537,6 +537,36 @@ def test_cli_subprocess_roundtrip(tmp_path):
     assert (backups / "keep.me").exists()
 
 
+def test_create_compresslevel_is_recorded_and_validated(tmp_path, capsys, sample_data):
+    data, certs = sample_data
+    fast = tmp_path / "fast.tar.gz"
+    rc, out, err = _run(capsys, [
+        "create", "--data-dir", str(data), "--certs-dir", str(certs),
+        "--output", str(fast), "--label", "pre-upgrade", "--compresslevel", "1",
+    ])
+    assert rc == 0, err
+    result = _last_json(out)
+    assert result["compresslevel"] == 1
+    assert _tar_json(fast)["compresslevel"] == 1
+
+    default_archive = tmp_path / "default.tar.gz"
+    rc, out, err = _run(capsys, [
+        "create", "--data-dir", str(data), "--certs-dir", str(certs),
+        "--output", str(default_archive), "--label", "manual",
+    ])
+    assert rc == 0, err
+    assert _last_json(out)["compresslevel"] == 6
+    assert _tar_json(default_archive)["compresslevel"] == 6
+
+    bad = tmp_path / "bad.tar.gz"
+    rc, out, err = _run(capsys, [
+        "create", "--data-dir", str(data), "--output", str(bad), "--compresslevel", "10",
+    ])
+    assert rc == 2
+    assert "--compresslevel" in err
+    assert not bad.exists()
+
+
 # ---------------------------------------------------------------------------
 # install.sh / common.sh 接线（静态）
 # ---------------------------------------------------------------------------
@@ -548,8 +578,8 @@ def test_install_sh_wires_default_exclusion_and_retention():
     assert "--include-pcap) INCLUDE_PCAP=1" in text
     upgrade_line = next(l for l in text.splitlines() if 'backup_create "$backup_file" "pre-upgrade"' in l)
     assert "INCLUDE_PCAP" not in upgrade_line and "--include-pcap" not in upgrade_line
-    assert 'if ! backup_create "$backup_file" "pre-upgrade" "$OLD_VERSION" "$OLD_BUILD"; then' in text
-    assert "升级前备份失败，已中止升级并恢复旧服务" in text
+    assert upgrade_line.rstrip().endswith("&")
+    assert "升级前备份失败，已中止升级；旧服务未停止、旧版本与数据未改动" in text
     assert 'backup_create "$out" "manual" "$STATE_VERSION" "$STATE_BUILD" "$INCLUDE_PCAP"' in text
     assert 'prune_backups "$BACKUPS_DIR" "$(backup_tool)" "$backup_file"' in text
     assert 'prune_backups "$BACKUPS_DIR" "$(backup_tool)" "$out"' in text
@@ -559,6 +589,23 @@ def test_install_sh_wires_default_exclusion_and_retention():
     assert "prune --dir" in common
     assert 'python3 "$tool" "${args[@]}"' in common
     assert "--protect" in common
+
+
+def test_install_sh_upgrade_stages_parallelize_before_stopping_service():
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    body = text[text.index("do_upgrade() {"):text.index("cmd_upgrade() {")]
+    assert "install_dependencies upgrade" in body
+    assert "system_deps_ready" in text
+    # 备份与新版本发布准备必须在停旧服务之前并行完成；等待两者结束后才进入停机窗口。
+    backup_start = body.index('backup_create "$backup_file" "pre-upgrade" "$OLD_VERSION" "$OLD_BUILD" &')
+    prepare = body.index('prepare_release "$SRC_DIR" "$rel_name"')
+    wait_backup = body.index('wait "$backup_pid"')
+    stop_old = body.index('  if ! stop_service_native; then')
+    assert backup_start < prepare < wait_backup < stop_old
+    assert 'wait "$backup_pid"' in body
+    # 升级前备份优先速度：默认 6 级压缩仅用于手动备份，pre-upgrade 自动使用 1 级。
+    assert "--compresslevel 1" in text
+    assert '--compresslevel' in text[text.index("backup_create() {"):text.index("restore_db_from_backup() {")]
 
 
 # ---------------------------------------------------------------------------

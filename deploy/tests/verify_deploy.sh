@@ -554,13 +554,13 @@ OLD_REL="$(jget "$IHOME/install.json" release_dir)"
 out="$( ( cd "$REPO" && NDR_BUILD="1.0.1.verify.abc1234" NDR_GIT_COMMIT="abc1234" bash install.sh upgrade "${COMMON[@]}" --source "$SRC101" --yes ) 2>&1)"; rc=$?
 expect_rc "upgrade 到 1.0.1 exit 0" 0 "$rc" "$out"
 if [ "$rc" = 0 ]; then
-  expect_contains "升级输出显示版本差异" "$out" "1.0.0 → 1.0.1"
+  expect_contains "升级输出显示版本差异" "$out" "$VER → 1.0.1"
   expect_contains "升级输出显示构建差异" "$out" "$OLD_BUILD → 1.0.1.verify.abc1234"
   expect_contains "升级输出显示备份回滚点" "$out" "升级前备份（回滚点）"
   expect_eq "升级后 install.json version" "1.0.1" "$(jget "$IHOME/install.json" version)"
   expect_eq "升级后 install.json build" "1.0.1.verify.abc1234" "$(jget "$IHOME/install.json" build)"
   expect_eq "升级后 install.json git_commit" "abc1234" "$(jget "$IHOME/install.json" git_commit)"
-  expect_eq "升级后 previous_version" "1.0.0" "$(jget "$IHOME/install.json" previous_version)"
+  expect_eq "升级后 previous_version" "$VER" "$(jget "$IHOME/install.json" previous_version)"
   expect_eq "升级后 previous_build" "$OLD_BUILD" "$(jget "$IHOME/install.json" previous_build)"
   expect_eq "升级后 current/VERSION" "1.0.1" "$(tr -d ' \r\n' < "$IHOME/current/VERSION")"
   expect_eq "升级后 current/RELEASE.json build" "1.0.1.verify.abc1234" "$(jget "$IHOME/current/RELEASE.json" build)"
@@ -571,8 +571,8 @@ if [ "$rc" = 0 ]; then
   expect_eq "升级后前端 version.json version" "1.0.1" "$(jget "$IHOME/current/frontend/dist/version.json" version)"
   expect_eq "升级后前端 version.json build" "1.0.1.verify.abc1234" "$(jget "$IHOME/current/frontend/dist/version.json" build)"
   expect_file "升级后旧版本发布目录保留（回滚点）" "$OLD_REL"
-  expect_eq "升级后旧版本目录 VERSION 仍为 1.0.0" "1.0.0" "$(tr -d ' \r\n' < "$OLD_REL/VERSION" 2>/dev/null)"
-  expect_glob "升级前备份 pre_upgrade_1.0.0_*.tar.gz" "$IHOME/backups/pre_upgrade_1.0.0_*.tar.gz"
+  expect_eq "升级后旧版本目录 VERSION 仍为 $VER" "$VER" "$(tr -d ' \r\n' < "$OLD_REL/VERSION" 2>/dev/null)"
+  expect_glob "升级前备份 pre_upgrade_${VER}_*.tar.gz" "$IHOME/backups/pre_upgrade_${VER}_*.tar.gz"
   expect_eq "升级后数据文件保留" "keep-me" "$(cat "$DATA/marker.txt" 2>/dev/null)"
   expect_eq "升级后 data/.secret 未变" "$SEC_SHA" "$(sha256sum "$DATA/.secret" | awk '{print $1}')"
   expect_eq "升级后 server.crt 未变" "$CRT_SHA" "$(sha256sum "$IHOME/deploy/certs/server.crt" | awk '{print $1}')"
@@ -585,7 +585,7 @@ if [ "$rc" = 0 ]; then
   out="$(run_sh status "${COMMON[@]}" 2>&1)"; rc=$?
   expect_rc "升级后 status exit 0" 0 "$rc" "$out"
   expect_contains "升级后 status 显示 1.0.1" "$out" "版本: 1.0.1"
-  expect_contains "升级后 status 显示上一版本" "$out" "上一版本: 1.0.0"
+  expect_contains "升级后 status 显示上一版本" "$out" "上一版本: $VER"
   out="$(run_sh doctor "${COMMON[@]}" 2>&1)"; rc=$?
   expect_rc "升级后 doctor exit 0" 0 "$rc" "$out"
   expect_contains "升级后 doctor FAIL=0" "$out" "FAIL=0"
@@ -856,9 +856,9 @@ if [ "$rc" = 0 ]; then
   if [ "$rc" = 0 ]; then
     expect_eq "升级后 install.json version" "1.0.1" "$(jget "$INEW/install.json" version)"
     expect_eq "升级后 install.json build" "1.0.1.verify.abc1234" "$(jget "$INEW/install.json" build)"
-    expect_eq "升级后 install.json previous_version" "1.0.0" "$(jget "$INEW/install.json" previous_version)"
+    expect_eq "升级后 install.json previous_version" "$VER" "$(jget "$INEW/install.json" previous_version)"
     expect_file "升级后旧发布目录保留（回滚点）" "$RELCLEAN"
-    expect_glob "升级前自动备份 pre_upgrade_1.0.0_*.tar.gz" "$INEW/backups/pre_upgrade_1.0.0_*.tar.gz"
+    expect_glob "升级前自动备份 pre_upgrade_${VER}_*.tar.gz" "$INEW/backups/pre_upgrade_${VER}_*.tar.gz"
     expect_eq "升级后 data/.secret 未变" "$CLEAN_SEC_SHA" "$(sha256sum "$DATA5/.secret" | awk '{print $1}')"
     expect_eq "升级后 server.crt 未变" "$CLEAN_CRT_SHA" "$(sha256sum "$INEW/deploy/certs/server.crt" | awk '{print $1}')"
     expect_eq "升级后 server.key 未变" "$CLEAN_KEY_SHA" "$(sha256sum "$INEW/deploy/certs/server.key" | awk '{print $1}')"
@@ -873,7 +873,7 @@ if [ "$rc" = 0 ]; then
     out="$(run_sh status --sysroot "$ISYS5" 2>&1)"; rc=$?
     expect_rc "干净实例升级后 status exit 0" 0 "$rc" "$out"
     expect_contains "干净实例 status 显示版本 1.0.1" "$out" "版本: 1.0.1"
-    expect_contains "干净实例 status 显示上一版本 1.0.0" "$out" "上一版本: 1.0.0"
+    expect_contains "干净实例 status 显示上一版本 $VER" "$out" "上一版本: $VER"
   fi
 
   # ------------------------------------------------------------------

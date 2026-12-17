@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -12,6 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from sqlalchemy import select
 
+import app.core.outbound as outbound
 import app.domains.notifications.channels as nch
 import app.domains.notifications.service as nsvc
 from app.models.auth import AuditLog
@@ -229,7 +231,15 @@ def test_channel_validation_errors(client, admin_headers):
     assert client.get(N + "/channels", headers=admin_headers).json()["total"] == 0
 
 
-def test_channel_ssrf_protection(client, admin_headers):
+def test_channel_ssrf_protection(client, admin_headers, monkeypatch):
+    # Deterministic DNS: public nip.io may resolve anywhere depending on upstream
+    # resolver; pin the rebinding-style hostname to loopback so the guard is tested.
+    real_resolve = outbound._resolve_host
+    def fake_resolve(host, port):
+        if host == "127.0.0.1.nip.io":
+            return [ipaddress.ip_address("127.0.0.1")]
+        return real_resolve(host, port)
+    monkeypatch.setattr(outbound, "_resolve_host", fake_resolve)
     blocked = [
         "http://127.0.0.1/hook", "http://127.5.5.5:8080/hook", "http://localhost/hook",
         "http://foo.localhost/hook", "http://[::1]/hook", "http://[::ffff:127.0.0.1]/hook",

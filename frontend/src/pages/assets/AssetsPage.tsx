@@ -25,6 +25,7 @@ import {
   FilterBar,
   Input,
   Modal,
+  Radio,
   Select,
   Switch,
   Tabs,
@@ -45,7 +46,8 @@ import { assetsApi } from '@/api/ops/assets';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
 import { AssetImportModal } from '@/components/ops/AssetImportModal';
-import type { AssetRecord, DiscoveryCandidate } from '@/types/ops';
+import type { AssetRecord, AssetSubnetBatchResult, DiscoveryCandidate } from '@/types/ops';
+import { previewSubnet } from './subnet';
 
 const ASSET_DEFAULTS = { q: '', status: '', is_internal: '', device_type: '', importance: '', risk_level: '' };
 
@@ -182,6 +184,16 @@ function formFromAsset(a: AssetRecord): AssetForm {
   };
 }
 
+// 网段批量结果字段可能缺失或被裁剪，展示前统一归一化
+function safeCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+}
+
+function safeIpList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+}
+
 // ---------- 资产编辑弹窗 ----------
 export function AssetFormModal({
   open,
@@ -199,6 +211,11 @@ export function AssetFormModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [inited, setInited] = useState(false);
+  const [mode, setMode] = useState<'single' | 'subnet'>('single');
+  const [cidr, setCidr] = useState('');
+  const [batchResult, setBatchResult] = useState<AssetSubnetBatchResult | null>(null);
+  const subnetMode = !asset && mode === 'subnet';
+  const subnetPreview = useMemo(() => (subnetMode && cidr.trim() ? previewSubnet(cidr) : null), [subnetMode, cidr]);
 
   // 打开时重置表单
   if (open && !inited) {
@@ -206,21 +223,55 @@ export function AssetFormModal({
     setForm(asset ? formFromAsset(asset) : EMPTY_FORM);
     setErrors({});
     setSubmitError(null);
+    setMode('single');
+    setCidr('');
+    setBatchResult(null);
   }
   if (!open && inited) setInited(false);
 
-  const set = <K extends keyof AssetForm>(k: K, v: AssetForm[K]) => setForm((f) => ({ ...f, [k]: v }));
+  const set = <K extends keyof AssetForm>(k: K, v: AssetForm[K]) => {
+    setForm((f) => ({ ...f, [k]: v }));
+    if (batchResult) setBatchResult(null);
+  };
+  const switchMode = (next: 'single' | 'subnet') => {
+    if (next === mode) return;
+    setMode(next);
+    setErrors({});
+    setSubmitError(null);
+    setBatchResult(null);
+  };
+  const changeCidr = (value: string) => {
+    setCidr(value);
+    setBatchResult(null);
+    if (errors.cidr) {
+      setErrors((prev) => {
+        const next = { ...prev };
+        delete next.cidr;
+        return next;
+      });
+    }
+  };
 
   const submit = async () => {
     const fe: Record<string, string> = {};
     const ip = form.ip.trim();
-    if (!ip) fe.ip = 'IP 地址必填';
-    else if (!isValidIp(ip)) fe.ip = '请输入合法的 IPv4 地址';
-    else if (!asset) {
-      // 新增时允许非 IPv4 的资产（如 IPv6/域名）？按契约 ip 必填，保持 IPv4 校验
+    const isSubnet = !asset && mode === 'subnet';
+    const cidrText = cidr.trim();
+    if (isSubnet) {
+      if (!cidrText) {
+        fe.cidr = '请输入 IP 网段（CIDR），例如 192.168.10.0/24';
+      } else {
+        const preview = previewSubnet(cidrText);
+        if (!preview.ok) fe.cidr = preview.error;
+        else if (preview.tooMany) fe.cidr = preview.message;
+      }
+    } else if (!ip) {
+      fe.ip = 'IP 地址必填';
+    } else if (!isValidIp(ip)) {
+      fe.ip = '请输入合法的 IPv4 地址';
     }
     const mac = form.mac.trim();
-    if (mac && !/^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(mac)) fe.mac = 'MAC 格式应类似 00:1A:2B:3C:4D:5E';
+    if (!isSubnet && mac && !/^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$/.test(mac)) fe.mac = 'MAC 格式应类似 00:1A:2B:3C:4D:5E';
     setErrors(fe);
     if (Object.keys(fe).length > 0) return;
 
@@ -240,6 +291,27 @@ export function AssetFormModal({
       notes: form.notes.trim() || null,
       status: form.status,
     };
+
+    if (isSubnet) {
+      // MAC 是单机标识，网段批量模式不提交，避免把同一 MAC 复制到整个网段
+      delete payload.mac;
+      setSaving(true);
+      setSubmitError(null);
+      setBatchResult(null);
+      try {
+        const res = await assetsApi.batchSubnet({ ...payload, cidr: cidrText });
+        setBatchResult(res ?? {});
+        onSaved();
+        toast.success(`已创建 ${safeCount(res?.created_count)} 个资产，跳过 ${safeCount(res?.skipped_existing)} 个已存在 IP`, { title: '网段添加完成' });
+      } catch (err) {
+        if (err instanceof ApiError && Object.keys(err.fieldErrors).length > 0) setErrors(err.fieldErrors);
+        setSubmitError(errorMessage(err, '按网段添加资产失败'));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+
     if (!asset) payload.ip = ip;
 
     setSaving(true);
@@ -269,6 +341,12 @@ export function AssetFormModal({
     }
   };
 
+  const resultCreated = batchResult ? safeCount(batchResult.created_count) : 0;
+  const resultSkipped = batchResult ? safeCount(batchResult.skipped_existing) : 0;
+  const resultSkippedIps = batchResult ? safeIpList(batchResult.skipped_ips) : [];
+  const previewText = subnetPreview ? (subnetPreview.ok ? subnetPreview.message : subnetPreview.error) : null;
+  const showPreview = Boolean(previewText) && !errors.cidr;
+
   return (
     <Modal
       open={open}
@@ -276,28 +354,76 @@ export function AssetFormModal({
         if (!saving) onOpenChange(o);
       }}
       title={asset ? `编辑资产 · ${asset.ip}` : '新增资产'}
-      description={asset ? 'IP 地址为资产唯一标识，创建后不可修改；其余属性可随时维护。' : '手工登记一个资产到台账；被动发现与导入也会自动补充资产。'}
+      description={
+        asset
+          ? 'IP 地址为资产唯一标识，创建后不可修改；其余属性可随时维护。'
+          : subnetMode
+            ? '按 CIDR 展开主机地址批量登记到台账；网络地址/广播地址自动排除，已有 IP 自动跳过。'
+            : '手工登记一个资产到台账；被动发现与导入也会自动补充资产。'
+      }
       size="lg"
       footer={
         <>
           <Button variant="ghost" size="md" onClick={() => onOpenChange(false)} disabled={saving}>
-            取消
+            {batchResult ? '完成' : '取消'}
           </Button>
-          <Button variant="primary" size="md" loading={saving} onClick={() => void submit()}>
-            {asset ? '保存修改' : '创建资产'}
-          </Button>
+          {batchResult ? null : (
+            <Button variant="primary" size="md" loading={saving} onClick={() => void submit()}>
+              {asset ? '保存修改' : '创建资产'}
+            </Button>
+          )}
         </>
       }
     >
       <div className="space-y-3">
         {submitError ? <Banner tone="danger">{submitError}</Banner> : null}
+        {!asset ? (
+          <Field label="添加方式">
+            <div className="flex flex-wrap items-center gap-4" role="radiogroup" aria-label="添加方式">
+              <Radio name="asset-create-mode" value="single" checked={mode === 'single'} onChange={() => switchMode('single')} label="单个 IP" disabled={saving} />
+              <Radio name="asset-create-mode" value="subnet" checked={mode === 'subnet'} onChange={() => switchMode('subnet')} label="IP 网段" disabled={saving} />
+            </div>
+          </Field>
+        ) : null}
+        {showPreview ? (
+          <div data-testid="asset-cidr-preview">
+            <Banner tone={subnetPreview && subnetPreview.ok && !subnetPreview.tooMany ? 'info' : 'warn'}>{previewText}</Banner>
+          </div>
+        ) : null}
+        {batchResult ? (
+          <div data-testid="asset-subnet-result">
+            <Banner tone="info" title="网段添加完成">
+              <span>已创建 {resultCreated} 个资产，跳过 {resultSkipped} 个已存在 IP。</span>
+              {resultSkippedIps.length > 0 ? (
+                <span className="block">
+                  跳过的 IP：{resultSkippedIps.slice(0, 20).join('、')}
+                  {resultSkippedIps.length > 20 ? ' 等' : ''}
+                </span>
+              ) : null}
+            </Banner>
+          </div>
+        ) : null}
         <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="IP 地址" htmlFor="asset-ip" required error={errors.ip} hint={asset ? '创建后不可修改' : undefined}>
-            <Input id="asset-ip" value={form.ip} onChange={(e) => set('ip', e.target.value)} disabled={Boolean(asset)} placeholder="10.20.1.10" invalid={Boolean(errors.ip)} />
-          </Field>
-          <Field label="MAC 地址" htmlFor="asset-mac" error={errors.mac}>
-            <Input id="asset-mac" value={form.mac} onChange={(e) => set('mac', e.target.value)} placeholder="00:1A:2B:3C:4D:5E" invalid={Boolean(errors.mac)} />
-          </Field>
+          {subnetMode ? (
+            <Field
+              label="IP 网段（CIDR）"
+              htmlFor="asset-cidr"
+              required
+              error={errors.cidr}
+              hint="例如 192.168.10.0/24；自动排除网络地址/广播地址，已有 IP 会跳过且不覆盖"
+            >
+              <Input id="asset-cidr" value={cidr} onChange={(e) => changeCidr(e.target.value)} placeholder="192.168.10.0/24" invalid={Boolean(errors.cidr)} disabled={saving} />
+            </Field>
+          ) : (
+            <Field label="IP 地址" htmlFor="asset-ip" required error={errors.ip} hint={asset ? '创建后不可修改' : undefined}>
+              <Input id="asset-ip" value={form.ip} onChange={(e) => set('ip', e.target.value)} disabled={Boolean(asset)} placeholder="10.20.1.10" invalid={Boolean(errors.ip)} />
+            </Field>
+          )}
+          {subnetMode ? null : (
+            <Field label="MAC 地址" htmlFor="asset-mac" error={errors.mac}>
+              <Input id="asset-mac" value={form.mac} onChange={(e) => set('mac', e.target.value)} placeholder="00:1A:2B:3C:4D:5E" invalid={Boolean(errors.mac)} />
+            </Field>
+          )}
           <Field label="主机名" htmlFor="asset-hostname" error={errors.hostname}>
             <Input id="asset-hostname" value={form.hostname} onChange={(e) => set('hostname', e.target.value)} placeholder="web-01" invalid={Boolean(errors.hostname)} />
           </Field>

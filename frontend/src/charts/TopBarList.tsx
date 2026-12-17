@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { cn } from '@/lib/cn';
+import { asArray } from '@/lib/arrays';
 import { formatNumber } from '@/lib/format';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { Skeleton } from '@/components/ui/Skeleton';
@@ -61,7 +62,9 @@ export function TopBarList({
       </div>
     );
   }
-  const visible = items.slice(0, max);
+  const visible = asArray<TopBarItem>(items)
+    .filter((item): item is TopBarItem => item !== null && typeof item === 'object')
+    .slice(0, max);
   if (empty || visible.length === 0) {
     return <EmptyState title={emptyText} compact className={className} />;
   }

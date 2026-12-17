@@ -667,6 +667,7 @@
 |---|---|---|---|
 | GET | `/assets` | viewer+ | 过滤 `q`（ip/mac/hostname/os_guess/vendor/owner/department/notes）、`status`、`is_internal`、`device_type`、`importance`、`risk_level`、`group_name`、`tag`、`department`、`owner`、`sort`（`-risk_score|-last_seen|ip|hostname|-alert_count` 默认 `-risk_score`）；分页；默认排除 `status=merged`（`include_merged=true` 可含）。 |
 | POST | `/assets` | analyst+ | `{ip (必填), mac?, hostname?, os_guess?, device_type? ("server"|"workstation"|"network_device"|"security_device"|"iot"|"printer"|"unknown" 默认 unknown；完整集合 `server|workstation|network_device|security_device|iot|printer|unknown`，前端与校验以本清单为准), vendor?, model?, importance? ("critical"|"high"|"medium"|"low" 默认 medium), owner?, department?, group_name?, tags?, is_internal? (按 RFC1918 自动推断), notes?, services?, status? ("confirmed" 默认，discovered|confirmed|ignored|merged 中状态枚举，用户创建置 confirmed 或 discovered；创建默认 confirmed), discovery_sources?}` → 201。`ip` 非法 422；同 ip 已存在 409 `details.existing_id`。 |
+| POST | `/assets/batch-subnet` | analyst+ | 网段批量新增资产：`{cidr (必填 IPv4/IPv6 CIDR，主机位自动掩码), ...与 POST /assets 相同的资产字段（不含 ip，extra 字段 422）}` → 201 `{cidr, host_count, created_count, skipped_existing, skipped_ips, created:[asset...], created_truncated}`。展开 `ipaddress` hosts 语义：IPv4 跳过网络/广播地址（/31、/32 除外），IPv6 跳过 subnet-router anycast（/127、/128 除外）；主机数超过 `MAX_SUBNET_HOSTS=1024` 时 422（details 含 `field=cidr, host_count, max_hosts`）且零写入；已存在 IP 跳过不改动；新增行、风险分和一条 `asset.batch_subnet` 审计记录在同一事务提交；响应 `created`/`skipped_ips` 各最多 100 条（`created_truncated` 标识省略）。 |
 | GET | `/assets/{id}` | viewer+ | 详情（含 `discovery_sources, services, extra`）。 |
 | PATCH | `/assets/{id}` | analyst+ | 不可修改 `ip`（如需变更由 admin 删除重建或通过合并处理）；可改字段（`mac, hostname, os_guess, device_type, vendor, model, importance, owner, department, group_name, tags, is_internal, status, notes, services, discovery_sources, extra`）；`status=merged` 仅系统合并设置。200。 |
 | DELETE | `/assets/{id}` | admin | 硬删；同时把 `alerts.asset_id/incidents.affected_asset_ids? (JSON 数组内去除)/logs src_asset_id dst_asset_id/flow src_asset_id dst_asset_id/dns_records.asset_id/tls_sessions.asset_id` 中引用置空或移除；`asset_discovery_candidates.asset_id` 置空 → 204。 |
@@ -674,6 +675,8 @@
 | GET | `/assets/stats` | viewer+ | `{total, by_status:{...}, by_device_type:[{device_type, count}], by_importance:{...}, by_risk_level:{...}, internal, external, new_24h, top_risky:[{id, ip, hostname, risk_score, risk_level, alert_count}≤10], discovered_candidates_pending}`。 |
 
 **性能说明（t3）**：`GET /assets` 的风险刷新对同页资产共用一次受限批量上下文（按资产 IP/ID 约束 alerts/incidents/iocs），响应字段与分页语义不变。
+
+**网段批量新增（/assets/batch-subnet）**：单次上限 1024 个主机地址；拒绝非法 CIDR、不带前缀、超过上限或携带 `ip` 字段（extra=forbid）；已有 IP 不更新、不报错，只统计在 `skipped_existing`/`skipped_ips`；`is_internal` 未显式提供时按 `/assets` 内网判定设置自动推断；`status` 可编辑枚举 `discovered|confirmed|ignored`（默认 `confirmed`）；批量创建与风险分计算、审计日志同一事务原子提交，任一失败全部回滚。
 
 ### 10.1 导入导出
 

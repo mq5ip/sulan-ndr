@@ -380,3 +380,12 @@ python -m pytest tests/domains/test_system tests/domains/test_system_info_geoip.
 - **调用点**：`deploy/lib/common.sh` 的 `prune_backups <dir> <backup.py> [protect...]` 委托 `backup.py prune`（传 `--protect`），失败只 `log_warn` 返回 0，不影响主流程。`install.sh` 在 `cmd_backup` 成功后（保护新建备份）、`upgrade_success`（保护 `pre_upgrade_*` 回滚点）、`cmd_restore` 成功后（保护 `pre_restore_*` 安全备份与所用归档）调用。
 - **测试**：`src/deploy/tests/test_backup.py`（pytest，纯标准库 + 临时目录；覆盖默认排除/`--include-pcap`、manifest 与 `inspect` 标记、旧包无字段兼容、prune 空目录/不存在目录/非本工具文件不动/数量/年龄/总量/保护最新与最新 `pre_restore_*`/`--protect`/`--dry-run`）。运行：`python -B -m pytest -c src/backend/pytest.ini src/deploy/tests/test_backup.py -q -p no:warnings`。
 - **未验证边界**：自动化测试为临时目录合成归档；真实 Linux 主机 systemd/root 下的升级/恢复未在本机实跑（沿用既有 mock/sysroot 验证口径）。
+
+### 18.10 升级耗时优化：并行准备、快速压缩与依赖快速路径
+
+- **升级前并行准备**：`install.sh do_upgrade` 先复制旧 env/state 并在后台启动 `backup_create "$backup_file" "pre-upgrade" "$OLD_VERSION" "$OLD_BUILD" &`，前台执行 `prepare_release`（docker 模式随后 `docker_build_or_load`），最后 `wait "$backup_pid"`。两阶段都成功后才 `stop_service_native`，使大多数耗时的备份/解包/建 venv 发生在旧服务在线期间；任一失败会清理新发布目录与临时副本并退出，旧服务保持运行。
+- **失败语义**：备份失败日志为 `升级前备份失败，已中止升级；旧服务未停止、旧版本与数据未改动（备份: ...）`；准备工作失败而未停服同样直接退出；仅停服后的迁移、切换、启动、健康检查失败才走 `upgrade_rollback`。成功时仍输出 helper 解析所需的 `升级前备份已创建: <backup_file>`。
+- **gzip 级别**：`backup.py create --compresslevel N` 支持 1–9（默认 6，越界返回 2 且不落盘），manifest 与 JSON 结果记录 `compresslevel`；`backup_create` 通过 `create --help` 探测兼容性，仅对未包含 PCAP 的 pre-upgrade 备份追加 `--compresslevel 1`，手动备份仍默认 6。
+- **升级跳过依赖安装**：新增 `system_deps_ready`（检查 python3/gcc/openssl/tar/curl 命令、`python3 -m pip --version` 与 Python.h）；`do_upgrade` 调用 `install_dependencies upgrade`，当 `system_deps_ready` 为真时跳过 dnf/yum；全新安装保持原调用行为。
+- **前端文案**：`UpgradePage.tsx` 的升级流程、影响说明已同步为“旧服务在线并行备份与准备 → 短停切换/迁移/重启 → 健康检查/回滚”。
+- **测试**：`src/deploy/tests/test_backup.py` 38 项覆盖压缩级别记录/校验、安装脚本并行顺序（backup_start < prepare < wait_backup < stop_old）、`install_dependencies upgrade`、`system_deps_ready` 与 `--compresslevel 1` 探测；未验证边界：未在本机运行完整 `verify_deploy.sh` 升级场景或真实 systemd 主机升级，真实耗时收益需目标主机实测。

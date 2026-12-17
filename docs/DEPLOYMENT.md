@@ -29,7 +29,7 @@
 - 操作系统：openEuler 24.03 LTS（其他系统需 `--force`，且未验证）。
 - 权限：root（写入 `/opt/sulan-ndr`、`/etc/systemd/system`、安装系统包）。
 - Python：离线安装要求目标机 `python3` 为 **3.11**（openEuler 24.03 自带 3.11.6）；在线安装要求 `>= 3.11`。
-- 系统依赖（在线模式自动通过 `dnf`/`yum` 安装；`--skip-deps` 可跳过）：`python3`、`python3-pip`、`python3-devel`、`gcc`、`openssl`、`tar`、`curl`（对应 openEuler 24.03 包名；`install_dependencies` 实际安装清单即这 7 个包）。`systemd` 与 `systemctl` 为 openEuler 24.03 默认预装，脚本不再重复安装并在缺失时回退/skip；Docker 模式另需 `docker-engine` 与 `docker-compose-plugin`（或 `docker compose`），脚本不自动安装，缺失时输出 openEuler 安装指引。
+- 系统依赖（在线模式自动通过 `dnf`/`yum` 安装；`--skip-deps` 可跳过）：`python3`、`python3-pip`、`python3-devel`、`gcc`、`openssl`、`tar`、`curl`（对应 openEuler 24.03 包名；`install_dependencies` 实际安装清单即这 7 个包）。`systemd` 与 `systemctl` 为 openEuler 24.03 默认预装，脚本不再重复安装并在缺失时回退/skip；Docker 模式另需 `docker-engine` 与 `docker-compose-plugin`（或 `docker compose`），脚本不自动安装，缺失时输出 openEuler 安装指引。升级时若 `system_deps_ready` 检查到上述命令、pip 与 Python.h 均就绪，将跳过 dnf/yum 以缩短升级时间。
 - 端口：`9443/tcp`（HTTPS 控制台与 API，`--port` 可改）；`5514/udp` 与 `5514/tcp`（日志 Syslog 监听，compose 可用 `NDR_SYSLOG_PORT` 映射，生产可映射到 514）。HTTP 8000 仅供本机开发，不对外监听。
 - 防火墙：`install.sh` **不修改** firewalld/iptables；如 openEuler 启用了 firewalld，请在安装后放行端口：`firewall-cmd --permanent --add-port=9443/tcp --add-port=5514/udp --add-port=5514/tcp && firewall-cmd --reload`（仅按需开放；旁路采集网口无需对外端口）。仅在本机访问时可保持默认拒绝。
 - 网络：在线安装需要访问 dnf 源与 PyPI（或内网镜像）；离线安装全程不访问网络。
@@ -171,9 +171,9 @@ sudo bash install.sh upgrade --bundle sulan-ndr-1.0.1-offline-all.zip --yes
 ndrctl upgrade --bundle sulan-ndr-1.0.1-offline-all.zip
 ```
 
-流程：停止服务 → `backup_create` 生成 `backups/pre_upgrade_<旧版本>_*.tar.gz` → 解出/复制新版本到新发布目录并建 venv → `deploy/migrate.py` 做兼容迁移（自动补建缺失表、为已有表补缺失列，事务内完成）→ 切换 `current` → 启动并校验 `/api/v1/health` 与 `/api/v1/version`。若迁移、启动或健康/版本校验任一失败：自动切回旧发布目录并重启旧版本，打印备份位置与恢复提示；回滚后仍不健康返回退出码 5。升级成功后输出 `升级完成：OLD → NEW`。
+流程：**旧服务保持在线**时并行执行 `backup_create`（生成 `backups/pre_upgrade_<旧版本>_*.tar.gz`，pre-upgrade 自动尝试 `--compresslevel 1` 快速压缩）与解出/复制新版本到新发布目录并建 venv；两者均成功后短暂停止旧服务 → `deploy/migrate.py` 做兼容迁移（自动补建缺失表、为已有表补缺失列，事务内完成）→ 切换 `current` → 启动并校验 `/api/v1/health` 与 `/api/v1/version`。任一准备步骤失败会清理新发布目录并退出，旧服务不停止；若迁移、启动或健康/版本校验任一失败：自动切回旧发布目录并重启旧版本，打印备份位置与恢复提示；回滚后仍不健康返回退出码 5。升级成功后输出 `升级完成：OLD → NEW`。
 
-升级前备份 `pre_upgrade_*` 默认排除 `data/pcap`（manifest `excluded_pcap=true`），因此不再把大体积抓包证据重复打包；升级失败回滚只恢复 `data/ndr.db` 并保留现有 PCAP，语义不变。升级前备份失败仍中止升级并重启旧服务。升级成功后按保留策略清理备份（见 §8）。
+升级前备份 `pre_upgrade_*` 默认排除 `data/pcap`（manifest `excluded_pcap=true`），因此不再把大体积抓包证据重复打包；升级失败回滚只恢复 `data/ndr.db` 并保留现有 PCAP，语义不变。升级前备份失败会中止升级并清理新发布目录，此时旧服务尚未停止、继续以旧版本运行（不再需要重启旧服务）。升级成功后按保留策略清理备份（见 §8）。
 
 **旧品牌安装自动迁移（T44 已移除）**：`install.sh` 与 `deploy/lib/common.sh` 已删除 `NDR_LEGACY_*` 兼容常量与 `migrate_legacy_install_if_needed` 逻辑，当前只支持新的 `/opt/sulan-ndr` 安装目录与 `sulan-ndr.service`。已完成迁移的既有主机（例如本实验主机，T41 历史从旧品牌安装迁移到溯澜 NDR）可直接执行 `upgrade` 正常升级；仍处于旧品牌安装目录/旧 systemd 单元的安装不在自动迁移范围内，请先备份 `data/`、证书与 `ndr.env`，再按新品牌全新安装并人工迁移数据（不提供自动迁移；Docker 旧容器/旧 compose 项目迁移亦不再提供）。T41 历史迁移的实机记录保留在 `docs/DEPLOYMENT_VERIFICATION.md`。
 
@@ -192,7 +192,7 @@ ndrctl upgrade --bundle sulan-ndr-1.0.1-offline-all.zip
 
 ## 8. 备份与恢复
 
-- 创建：`ndrctl backup`（或 `bash install.sh backup`），归档写入 `<安装目录>/backups/backup_<版本>_<UTC时间>.tar.gz`，内容为 `data/`（SQLite 在线热备）、`certs/`、`manifest.json`，输出 `备份完成: <路径>`。
+- 创建：`ndrctl backup`（或 `bash install.sh backup`），归档写入 `<安装目录>/backups/backup_<版本>_<UTC时间>.tar.gz`，内容为 `data/`（SQLite 在线热备）、`certs/`、`manifest.json`，输出 `备份完成: <路径>`。`backup.py create --compresslevel 1..9` 可指定 gzip 压缩级别（默认 6；级别 1 更快、体积略大，pre-upgrade 自动优先使用 1），级别写入 manifest 与 JSON 输出 `compresslevel`。
 - **默认排除 PCAP**：`backup.py create` 默认跳过 `data/pcap`（体积最大的抓包证据），manifest 写入 `excluded_pcap=true`、`pcap_included=false`、`excluded=["data/pcap"]`、`pcap_present`（当时是否存在 PCAP 目录）；`backup.py inspect` 输出 `excluded_pcap` / `pcap_included` / `has_pcap` / `restore_mode`（`merge` 或 `replace`）。需要完整取证备份时用 `ndrctl backup --include-pcap`（或 `backup.py create --include-pcap`），manifest 记 `excluded_pcap=false`、`pcap_included=true`、`excluded=[]`。旧包没有这些字段，`inspect` 按 `excluded_pcap=false`（全量包）对待。升级前备份 `pre_upgrade_*` 与恢复前安全备份 `pre_restore_*` 一律默认排除 PCAP。
 - 恢复：`ndrctl restore <归档> --yes` 或 `ndrctl restore --latest --yes`。步骤：用 `deploy/backup.py inspect` 校验归档 → 检查不安全路径（绝对路径/`..`）→ 停止服务 → 生成 `pre_restore_*.tar.gz` 安全备份 → 解包 → 按 manifest 选择恢复方式 → 启动并做健康/版本校验。
 - **旧全量包（含 PCAP）**：manifest 无 `excluded_pcap` 或为 false → 整目录替换 `data/`、`certs/`（与旧行为一致，PCAP 一并恢复）。

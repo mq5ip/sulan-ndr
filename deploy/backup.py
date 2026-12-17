@@ -2,7 +2,7 @@
 """溯澜 NDR 备份工具（仅标准库）。
 
 用法：
-  backup.py create --data-dir DIR --certs-dir DIR --output FILE [--version V] [--build B] [--label L] [--include-pcap]
+  backup.py create --data-dir DIR --certs-dir DIR --output FILE [--version V] [--build B] [--label L] [--include-pcap] [--compresslevel N]
   backup.py inspect FILE
   backup.py prune --dir BACKUPS_DIR [--keep-upgrade N] [--keep-manual N] [--keep-restore N]
                   [--max-age-days D] [--max-total-mb M] [--protect FILE]... [--dry-run]
@@ -68,6 +68,10 @@ def cmd_create(args) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     include_pcap = bool(getattr(args, "include_pcap", False))
     pcap_present = (data_dir / PCAP_NAME).exists()
+    compresslevel = int(getattr(args, "compresslevel", 6) or 6)
+    if compresslevel < 1 or compresslevel > 9:
+        print("[backup] --compresslevel 必须在 1-9 之间", file=sys.stderr)
+        return 2
 
     with tempfile.TemporaryDirectory(prefix="ndr-backup-") as td:
         td_path = Path(td)
@@ -95,7 +99,7 @@ def cmd_create(args) -> int:
         # 直接写到输出目录的临时文件再原子改名：少一次整包复制（大备份下省一份临时空间与 IO）。
         tmp_out = out.with_name(out.name + ".tmp")
         try:
-            with tarfile.open(tmp_out, "w:gz", compresslevel=6) as tar:
+            with tarfile.open(tmp_out, "w:gz", compresslevel=compresslevel) as tar:
                 for entry in sorted(data_dir.iterdir(), key=lambda p: p.name):
                     if entry.name in SQLITE_FILES:
                         continue
@@ -123,6 +127,7 @@ def cmd_create(args) -> int:
                     "excluded_pcap": not include_pcap,
                     "pcap_included": include_pcap,
                     "pcap_present": pcap_present,
+                    "compresslevel": compresslevel,
                     "excluded": [] if include_pcap else [PCAP_ARCNAME],
                 }
                 payload = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
@@ -152,6 +157,7 @@ def cmd_create(args) -> int:
         "excluded_pcap": not include_pcap,
         "pcap_included": include_pcap,
         "pcap_present": pcap_present,
+        "compresslevel": compresslevel,
     }
     print(json.dumps(result, ensure_ascii=False))
     return 0
@@ -391,6 +397,8 @@ def main(argv=None) -> int:
     p_create.add_argument("--label", default="manual")
     p_create.add_argument("--include-pcap", action="store_true",
                           help="include data/pcap in the archive (default: excluded)")
+    p_create.add_argument("--compresslevel", type=int, default=6,
+                          help="gzip compression level 1-9 (default: 6; 1 is fastest)")
     p_create.set_defaults(func=cmd_create)
 
     p_inspect = sub.add_parser("inspect", help="inspect a backup archive")

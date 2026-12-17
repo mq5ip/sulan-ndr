@@ -888,6 +888,17 @@ export interface AssetRecord {
   [extra: string]: unknown;
 }
 
+export interface AssetSubnetBatchResult {
+  cidr?: string;
+  host_count?: number;
+  created_count?: number;
+  skipped_existing?: number;
+  skipped_ips?: string[] | null;
+  created?: AssetRecord[] | null;
+  created_truncated?: boolean;
+  [extra: string]: unknown;
+}
+
 export interface AssetProfile {
   asset: AssetRecord;
   risk?: {

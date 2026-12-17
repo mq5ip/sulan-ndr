@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-} from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -21,24 +14,12 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { dashboardsApi } from '@/api/ops/dashboards';
-import {
-  CHART_BG_2,
-  CHART_CINNABAR,
-  CHART_CYAN,
-  CHART_CYAN_LIGHT,
-  CHART_GOLD,
-  CHART_TEXT_2,
-  chartAnimation,
-  type EChartClickParams,
-  type EChartInstance,
-  type TjChartOption,
-} from '@/charts';
 import { Button } from '@/components/ui/Button';
 import { RiskScore } from '@/components/domain/RiskScore';
 import { SeverityBadge, normalizeSeverity, severityLabel } from '@/components/domain/SeverityBadge';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { cn } from '@/lib/cn';
-import { formatBytes, formatNumber, formatRelativeTime } from '@/lib/format';
+import { formatBytes, formatNumber } from '@/lib/format';
 import type { ScreenWindow, TopologyEdge, TopologyNode, TopologyResponse } from '@/types/screen';
 import {
   ScreenBadge,
@@ -50,35 +31,19 @@ import {
   ScreenSkeleton,
   ScreenWindowSwitch,
 } from './components/ScreenUI';
-import { ScreenChart } from './components/ScreenChart';
-import { ViewportControls } from './components/ViewportControls';
 import { usePrefersReducedMotion, useScreenLive, useScreenWindow } from './hooks';
 import { screenQueryRefetchInterval } from './realtime';
+import { truncateText } from './utils';
+import { TopologyGraph } from './topology/TopologyGraph';
 import {
-  escapeHtml,
-  severityHex,
-  tooltipRow,
-  tooltipTitle,
-  truncateText,
-} from './utils';
-
-// 图形坐标空间（抽象布局单位：中心点与环半径；ECharts 自适应容器尺寸）
-const CX = 660;
-const CY = 380;
-const R_PROBE = 84;
-const R_ASSET = 222;
-const R_EXTERNAL = 336;
-
-type Selection =
-  | { type: 'node'; id: string }
-  | { type: 'edge'; key: string }
-  | null;
-
-interface PositionedNode {
-  node: TopologyNode;
-  x: number;
-  y: number;
-}
+  assetIdFromNode,
+  edgeKeyOf,
+  isAssetNode,
+  nodeAccent,
+  nodeKindLabel,
+  type TopologySelection,
+} from './topology/topologyLayout';
+import './topology/topology.css';
 
 function useFullscreen(): [boolean, () => void] {
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -104,165 +69,20 @@ function useFullscreen(): [boolean, () => void] {
   return [isFullscreen, toggle];
 }
 
-function isAssetNode(n: TopologyNode): boolean {
-  return n.kind === 'asset' || (n.kind !== 'probe' && n.is_internal === true);
-}
-
-function edgeKey(e: { source: string; target: string }): string {
-  return `${e.source}->${e.target}`;
-}
-
-/** 节点风险色：有告警/风险等级按严重级着色，否则按节点类型着色 */
-function nodeColor(n: TopologyNode): string {
-  if (typeof n.risk_level === 'string' && n.risk_level) {
-    const sev = normalizeSeverity(n.risk_level);
-    if (sev !== 'info' || n.risk_level === 'info') return severityHex(sev);
-  }
-  if (n.alert_count > 0) {
-    if (n.alert_count >= 10) return severityHex('critical');
-    if (n.alert_count >= 3) return severityHex('high');
-    return severityHex('medium');
-  }
-  if (n.kind === 'probe') return CHART_GOLD;
-  if (isAssetNode(n)) return CHART_CYAN;
-  return 'var(--tj-sev-info)';
-}
-
-function nodeKindLabel(n: TopologyNode): string {
-  if (n.kind === 'probe') return '采集探针';
-  if (n.kind === 'asset') return '内部资产';
-  return n.is_internal ? '内部节点' : '外部节点';
-}
-
-function nodeDisplayLabel(n: TopologyNode): string {
-  const base = n.label || n.hostname || n.ip || n.id;
-  return truncateText(base, 18);
-}
-
-/** 资产节点 id 形如 asset:<id>，解析失败返回 null */
-function assetIdFromNode(n: TopologyNode): string | null {
-  if (n.kind !== 'asset') return null;
-  const m = /^asset:(.+)$/.exec(n.id);
-  return m ? m[1] : null;
-}
-
-/**
- * 环形确定性布局：
- *  - 探针：最内环；资产：中环；外部节点：外环。
- *  - 外环节点按与其关联最强的资产角度就近分布（减少连线交叉）。
- *  - 单节点置于中心。
- */
-function layoutNodes(nodes: TopologyNode[], edges: TopologyEdge[]): Map<string, PositionedNode> {
-  const result = new Map<string, PositionedNode>();
-  const assets = nodes.filter(isAssetNode).sort((a, b) => b.alert_count - a.alert_count || a.id.localeCompare(b.id));
-  const probes = nodes.filter((n) => n.kind === 'probe').sort((a, b) => a.id.localeCompare(b.id));
-  const externals = nodes
-    .filter((n) => !isAssetNode(n) && n.kind !== 'probe')
-    .sort((a, b) => b.alert_count - a.alert_count || a.id.localeCompare(b.id));
-
-  if (nodes.length === 1) {
-    result.set(nodes[0].id, { node: nodes[0], x: CX, y: CY });
-    return result;
-  }
-
-  const assetAngle = new Map<string, number>();
-  const placeRing = (list: TopologyNode[], radius: number, start: number) => {
-    if (list.length === 0) return;
-    const step = (Math.PI * 2) / list.length;
-    list.forEach((n, i) => {
-      const a = start + i * step;
-      assetAngle.set(n.id, a);
-      result.set(n.id, { node: n, x: CX + Math.cos(a) * radius, y: CY + Math.sin(a) * radius });
-    });
-  };
-
-  placeRing(assets, R_ASSET, -Math.PI / 2);
-  placeRing(probes, R_PROBE, -Math.PI / 2);
-
-  if (externals.length > 0) {
-    // 外部节点按最强关联资产分组后在外环就近排布
-    const assetIds = new Set(assets.map((a) => a.id));
-    const bestAsset = new Map<string, { assetId: string; weight: number }>();
-    for (const e of edges) {
-      const pairs: Array<[string, string]> = [
-        [e.source, e.target],
-        [e.target, e.source],
-      ];
-      for (const [ext, asset] of pairs) {
-        if (!assetIds.has(asset)) continue;
-        const prev = bestAsset.get(ext);
-        if (!prev || e.bytes > prev.weight) bestAsset.set(ext, { assetId: asset, weight: e.bytes });
-      }
-    }
-    const groups = new Map<string, TopologyNode[]>();
-    const loose: TopologyNode[] = [];
-    for (const n of externals) {
-      const b = bestAsset.get(n.id);
-      if (b && assetAngle.has(b.assetId)) {
-        const key = b.assetId;
-        const list = groups.get(key) ?? [];
-        list.push(n);
-        groups.set(key, list);
-      } else {
-        loose.push(n);
-      }
-    }
-    const spread = (list: TopologyNode[], center: number, width: number) => {
-      const count = list.length;
-      list.forEach((n, i) => {
-        const a = count === 1 ? center : center - width / 2 + (width * i) / (count - 1);
-        result.set(n.id, { node: n, x: CX + Math.cos(a) * R_EXTERNAL, y: CY + Math.sin(a) * R_EXTERNAL });
-      });
-    };
-    for (const [assetId, list] of groups) {
-      const center = assetAngle.get(assetId) ?? 0;
-      spread(list, center, Math.min(Math.PI * 0.3, 0.2 * list.length));
-    }
-    if (loose.length > 0) {
-      const step = (Math.PI * 2) / loose.length;
-      loose.forEach((n, i) => {
-        const a = -Math.PI / 2 + i * step + Math.PI / loose.length;
-        result.set(n.id, { node: n, x: CX + Math.cos(a) * R_EXTERNAL, y: CY + Math.sin(a) * R_EXTERNAL });
-      });
-    }
-  }
-  return result;
-}
-
-function edgeWidth(bytes: number): number {
-  if (!Number.isFinite(bytes) || bytes <= 0) return 0.8;
-  return Math.max(0.8, Math.min(4.5, 0.7 + Math.log10(bytes + 1) * 0.62));
-}
-
 export default function TopologyPage() {
   const navigate = useNavigate();
   const [win, setWin] = useScreenWindow('realtime');
   const [includeProbes, setIncludeProbes] = useState(true);
   const [subnetInput, setSubnetInput] = useState('');
   const subnet = useDebouncedValue(subnetInput, 200).trim().toLowerCase();
-  const [selected, setSelected] = useState<Selection>(null);
+  const [selected, setSelected] = useState<TopologySelection>(null);
   const [frozen, setFrozen] = useState<TopologyResponse | null>(null);
   const [frozenAt, setFrozenAt] = useState<Date | null>(null);
   const paused = frozen !== null;
   const [isFullscreen, toggleFullscreen] = useFullscreen();
-  const chartWrapRef = useRef<HTMLDivElement>(null);
-
-  // ---- 详细查看：缩放 / 平移 / 复位 ----
-  // ECharts graph 的 roam 状态保存在图表实例内。为了让“实时刷新不重置用户视角”，
-  // 把最近一次 graphroam 的 zoom/center 记入 viewRef，并在下次 setOption 时回填；
-  // 复位采用重建实例（resetNonce 进入 ScreenChart 的 key），确保 ECharts 内部中心点与缩放完全回到初始值。
   const reduced = usePrefersReducedMotion();
-  const chartRef = useRef<EChartInstance | null>(null);
-  const viewRef = useRef<{ zoom: number; center: number[] | null }>({ zoom: 1, center: null });
-  const syncRafRef = useRef<number | null>(null);
-  const [viewState, setViewState] = useState({ percent: 100, dirty: false });
-  const [resetNonce, setResetNonce] = useState(0);
+  // 视角与展开状态由 TopologyGraph 按 scopeKey 复位；realtime 刷新（同 scope）不重置视角。
   const scopeKey = `${win}|${includeProbes ? 1 : 0}|${subnet}`;
-  const lastScopeRef = useRef(scopeKey);
-  if (lastScopeRef.current !== scopeKey) {
-    lastScopeRef.current = scopeKey;
-    viewRef.current = { zoom: 1, center: null };
-  }
 
   const queryKey = useMemo(() => ['screen', 'topology', win, includeProbes] as const, [win, includeProbes]);
   const topoQ = useQuery({
@@ -301,7 +121,7 @@ export default function TopologyPage() {
   const edgeByKey = useMemo(() => {
     const m = new Map<string, TopologyEdge>();
     for (const e of allEdges) {
-      const k = edgeKey(e);
+      const k = edgeKeyOf(e);
       const prev = m.get(k);
       if (!prev || e.bytes > prev.bytes) m.set(k, e);
     }
@@ -320,340 +140,47 @@ export default function TopologyPage() {
     return { nodes, edges };
   }, [allNodes, allEdges, subnet]);
 
-  const positions = useMemo(() => layoutNodes(filtered.nodes, filtered.edges), [filtered.nodes, filtered.edges]);
 
-  // 显示标签的节点：告警数最高或连接度最高的一批，避免标签重叠
-  const labelNodeIds = useMemo(() => {
-    const degree = new Map<string, number>();
-    for (const e of filtered.edges) {
-      degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
-      degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
-    }
-    const ranked = [...filtered.nodes].sort((a, b) => {
-      const scoreA = a.alert_count * 10 + (degree.get(a.id) ?? 0) + (a.importance ?? 0);
-      const scoreB = b.alert_count * 10 + (degree.get(b.id) ?? 0) + (b.importance ?? 0);
-      return scoreB - scoreA;
-    });
-    return new Set(ranked.slice(0, 14).map((n) => n.id));
-  }, [filtered.nodes, filtered.edges]);
-
-  const graphOption = useMemo<TjChartOption>(() => {
-    const anim = chartAnimation(false);
-    const nodeData = [...positions.values()].map(({ node: n, x, y }) => {
-      const color = nodeColor(n);
-      const isSel = selected?.type === 'node' && selected.id === n.id;
-      const baseSize = n.kind === 'probe' ? 13 : isAssetNode(n) ? 13 : 11;
-      const size = baseSize + Math.min(16, n.alert_count * 2) + (isAssetNode(n) ? Math.min(6, (n.importance ?? 0) * 6) : 0);
-      return {
-        id: n.id,
-        nodeId: n.id,
-        name: nodeDisplayLabel(n),
-        x,
-        y,
-        symbol: n.kind === 'probe' ? 'roundRect' : isAssetNode(n) ? 'circle' : 'diamond',
-        symbolSize: size,
-        itemStyle: {
-          color,
-          borderColor: isSel ? 'var(--tj-chart-label)' : 'color-mix(in srgb, var(--tj-bg-0) 90%, transparent)',
-          borderWidth: isSel ? 2.5 : 1,
-          shadowBlur: n.alert_count > 0 ? 16 : 6,
-          shadowColor: n.alert_count > 0 ? color : 'color-mix(in srgb, var(--tj-cyan-500) 35%, transparent)',
-          opacity: selected && selected.type === 'edge' ? 0.7 : 1,
-        },
-        label: { show: isSel || labelNodeIds.has(n.id) },
-      };
-    });
-
-    const linkData = filtered.edges
-      .filter((e) => positions.has(e.source) && positions.has(e.target))
-      .map((e) => {
-        const k = edgeKey(e);
-        const isSel = selected?.type === 'edge' && selected.key === k;
-        const risky = e.alert_count > 0;
-        return {
-          edgeKey: k,
-          source: e.source,
-          target: e.target,
-          lineStyle: {
-            width: edgeWidth(e.bytes) + (isSel ? 1.5 : 0),
-            color: isSel ? CHART_CYAN_LIGHT : risky ? 'color-mix(in srgb, var(--tj-cinnabar-500) 62%, transparent)' : 'color-mix(in srgb, var(--tj-cyan-500) 24%, transparent)',
-            opacity: isSel ? 1 : risky ? 0.85 : 0.7,
-            curveness: 0.12,
-          },
-        };
-      });
-
-    return {
-      ...anim,
-      backgroundColor: 'transparent',
-      tooltip: {
-        backgroundColor: 'var(--tj-chart-tooltip-bg)',
-        borderColor: 'var(--tj-chart-tooltip-border)',
-        borderWidth: 1,
-        padding: [8, 10],
-        confine: true,
-        textStyle: { color: 'var(--tj-text-1)', fontSize: 12 },
-        extraCssText: 'box-shadow:0 8px 24px var(--tj-chart-tooltip-shadow);border-radius:6px;',
-        formatter: (params: unknown) => {
-          const p = params as { dataType?: string; data?: { nodeId?: string; edgeKey?: string } };
-          if (p.dataType === 'node' && p.data?.nodeId) {
-            const n = nodeById.get(p.data.nodeId);
-            if (!n) return '';
-            return (
-              tooltipTitle(n.label || n.ip || n.id, nodeKindLabel(n)) +
-              (n.ip ? tooltipRow(CHART_CYAN, 'IP', n.ip) : '') +
-              (n.hostname ? tooltipRow(CHART_TEXT_2, '主机名', n.hostname) : '') +
-              tooltipRow(nodeColor(n), '告警数', formatNumber(n.alert_count ?? 0)) +
-              (typeof n.risk_score === 'number' ? tooltipRow(CHART_GOLD, '风险评分', String(n.risk_score)) : '') +
-              (n.risk_level ? tooltipRow(CHART_GOLD, '风险等级', severityLabel(normalizeSeverity(n.risk_level))) : '')
-            );
-          }
-          if (p.dataType === 'edge' && p.data?.edgeKey) {
-            const e = edgeByKey.get(p.data.edgeKey);
-            if (!e) return '';
-            const s = nodeById.get(e.source);
-            const t = nodeById.get(e.target);
-            return (
-              tooltipTitle(
-                `${s?.ip || s?.label || e.source} → ${t?.ip || t?.label || e.target}`,
-                e.app_protocol || e.protocol || undefined,
-              ) +
-              tooltipRow(CHART_CYAN, '流量', formatBytes(e.bytes)) +
-              tooltipRow(CHART_CYAN_LIGHT, '会话数', formatNumber(e.flows)) +
-              tooltipRow(CHART_TEXT_2, '数据包', formatNumber(e.packets)) +
-              tooltipRow(e.alert_count > 0 ? CHART_CINNABAR : CHART_TEXT_2, '相关告警', formatNumber(e.alert_count))
-            );
-          }
-          return '';
-        },
-      },
-      series: [
-        {
-          type: 'graph',
-          layout: 'none',
-          roam: true,
-          draggable: true,
-          zoom: viewRef.current.zoom,
-          center: viewRef.current.center ?? undefined,
-          scaleLimit: { min: 0.5, max: 3.5 },
-          edgeSymbol: ['none', 'arrow'],
-          edgeSymbolSize: 5,
-          focusNodeAdjacency: false,
-          label: {
-            show: false,
-            position: 'right',
-            distance: 5,
-            color: CHART_TEXT_2,
-            fontSize: 10,
-            fontFamily: 'JetBrains Mono, Consolas, monospace',
-            formatter: (p: unknown) => {
-              const d = (p as { data?: { name?: string } }).data;
-              return d?.name ?? '';
-            },
-          },
-          emphasis: {
-            focus: 'adjacency',
-            scale: 1.25,
-            label: { show: true, color: 'var(--tj-chart-label)' },
-            lineStyle: { width: 2.5, color: CHART_CYAN_LIGHT, opacity: 1 },
-          },
-          blur: { itemStyle: { opacity: 0.25 }, lineStyle: { opacity: 0.08 } },
-          data: nodeData,
-          links: linkData,
-        },
-      ],
-    } as TjChartOption;
-  }, [positions, filtered.edges, labelNodeIds, selected, nodeById, edgeByKey, scopeKey, resetNonce]);
-
-  const handleChartClick = useCallback((params: EChartClickParams) => {
-    const d = params.data as { nodeId?: string; edgeKey?: string } | undefined;
-    if (params.dataType === 'node' && d?.nodeId) {
-      setSelected({ type: 'node', id: d.nodeId });
-    } else if (params.dataType === 'edge' && d?.edgeKey) {
-      setSelected({ type: 'edge', key: d.edgeKey });
-    }
-  }, []);
-
-  const handleChartDblClick = useCallback(
-    (params: EChartClickParams) => {
-      const d = params.data as { nodeId?: string } | undefined;
-      if (params.dataType !== 'node' || !d?.nodeId) return;
-      const n = nodeById.get(d.nodeId);
-      if (!n) return;
-      const aid = assetIdFromNode(n);
-      if (aid) navigate(`/assets/${aid}`);
-      else if (n.ip) navigate(`/search?q=${encodeURIComponent(`ip:${n.ip}`)}`);
-    },
-    [nodeById, navigate],
+  // ---- 右侧详情与排行：只依赖过滤后的数据 ----
+  const topEdges = useMemo(
+    () => [...filtered.edges].sort((a, b) => b.bytes - a.bytes).slice(0, 6),
+    [filtered.edges],
   );
-
-  // ---- 详细查看：缩放 / 平移 / 复位回调 ----
-  const cancelPendingSync = useCallback(() => {
-    if (syncRafRef.current != null) {
-      cancelAnimationFrame(syncRafRef.current);
-      syncRafRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => () => cancelPendingSync(), [cancelPendingSync]);
-
-  // 读取图表实例上的真实 zoom/center（roam 的唯一事实源），写回 viewRef 供下一次 setOption 回填。
-  const readChartView = useCallback((markDirty: boolean) => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    let zoom = 1;
-    let center: number[] | null = null;
-    try {
-      const opt = chart.getOption() as { series?: Array<{ zoom?: number; center?: unknown }> } | undefined;
-      const s = opt?.series?.[0];
-      if (typeof s?.zoom === 'number' && Number.isFinite(s.zoom)) zoom = s.zoom;
-      if (Array.isArray(s?.center) && s.center.length >= 2 && typeof s.center[0] === 'number' && typeof s.center[1] === 'number') {
-        center = [s.center[0], s.center[1]];
-      }
-    } catch {
-      return;
-    }
-    viewRef.current = { zoom, center };
-    const percent = Math.max(1, Math.round(zoom * 100));
-    setViewState((prev) => {
-      const dirty = prev.dirty || markDirty;
-      if (prev.percent === percent && prev.dirty === dirty) return prev;
-      return { percent, dirty };
-    });
-  }, []);
-
-  // graphroam 在滚轮/拖拽时高频触发：每帧最多同步一次 React 状态，避免无谓重渲染。
-  const scheduleSync = useCallback(() => {
-    if (syncRafRef.current != null) return;
-    syncRafRef.current = requestAnimationFrame(() => {
-      syncRafRef.current = null;
-      readChartView(true);
-    });
-  }, [readChartView]);
-
-  const handleGraphRoam = useCallback(() => {
-    scheduleSync();
-  }, [scheduleSync]);
-
-  const handleChartReady = useCallback((chart: EChartInstance | null) => {
-    chartRef.current = chart;
-    if (!chart) return;
-    // 新实例就绪：以实例当前值为准（复位/切换时间窗/网段过滤后即默认视角）。
-    readChartView(false);
-  }, [readChartView]);
-
-  const zoomBy = useCallback((direction: 1 | -1) => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    const current = viewRef.current.zoom || 1;
-    const raw = current * (direction > 0 ? 1.25 : 0.8);
-    const target = Math.min(3.5, Math.max(0.5, raw));
-    if (Math.abs(target - current) < 0.001) return;
-    chart.dispatchAction({
-      type: 'graphRoam',
-      seriesIndex: 0,
-      zoom: target / current,
-      originX: chart.getWidth() / 2,
-      originY: chart.getHeight() / 2,
-    });
-    scheduleSync();
-  }, [scheduleSync]);
-
-  const zoomIn = useCallback(() => zoomBy(1), [zoomBy]);
-  const zoomOut = useCallback(() => zoomBy(-1), [zoomBy]);
-
-  const panBy = useCallback((dx: number, dy: number) => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    // ECharts 约定：dx>0 表示相机左移（内容右移），与方向键“向左看”一致。
-    chart.dispatchAction({ type: 'graphRoam', seriesIndex: 0, dx, dy });
-    scheduleSync();
-  }, [scheduleSync]);
-
-  const resetView = useCallback(() => {
-    cancelPendingSync();
-    viewRef.current = { zoom: 1, center: null };
-    setViewState({ percent: 100, dirty: false });
-    // 递增 nonce → ScreenChart 以新 key 重建 ECharts 实例，彻底清除内部 roam 变换。
-    setResetNonce((n) => n + 1);
-  }, [cancelPendingSync]);
-
-  // 切换实时窗口 / 探针开关 / 网段过滤时回到默认视角（旧视角属于旧数据范围）。
-  useEffect(() => {
-    cancelPendingSync();
-    viewRef.current = { zoom: 1, center: null };
-    setViewState({ percent: 100, dirty: false });
-  }, [scopeKey, cancelPendingSync]);
-
-  const handleViewportKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey) return;
-    const target = e.target as HTMLElement | null;
-    if (target && (target.isContentEditable || target.closest('input,textarea,select,button,a'))) return;
-    let handled = true;
-    switch (e.key) {
-      case '+':
-      case '=':
-        zoomBy(1);
-        break;
-      case '-':
-      case '_':
-        zoomBy(-1);
-        break;
-      case '0':
-      case 'Home':
-      case 'Escape':
-        resetView();
-        break;
-      case 'ArrowLeft':
-        panBy(48, 0);
-        break;
-      case 'ArrowRight':
-        panBy(-48, 0);
-        break;
-      case 'ArrowUp':
-        panBy(0, 48);
-        break;
-      case 'ArrowDown':
-        panBy(0, -48);
-        break;
-      default:
-        handled = false;
-    }
-    if (handled) e.preventDefault();
-  }, [zoomBy, panBy, resetView]);
-
-  const activeMotion = !reduced && !paused;
-  const chartKey = scopeKey + '#' + String(resetNonce);
-
-  const loading = topoQ.isLoading && !data;
-  const error = topoQ.isError && !data ? (topoQ.error instanceof Error ? topoQ.error.message : '拓扑数据加载失败') : null;
-  const degraded = Boolean(data?.degraded);
-  const meta = data?.meta;
-
-  // ---- 选中详情 ----
-  const selectedNode = selected?.type === 'node' ? nodeById.get(selected.id) ?? null : null;
-  const selectedEdge =
-    selected?.type === 'edge' ? edgeByKey.get(selected.key) ?? null : null;
-
-  const topEdges = useMemo(() => [...filtered.edges].sort((a, b) => b.bytes - a.bytes).slice(0, 6), [filtered.edges]);
   const riskNodes = useMemo(
     () =>
-      [...filtered.nodes]
+      filtered.nodes
         .filter((n) => n.alert_count > 0 || (n.risk_score ?? 0) > 0)
         .sort((a, b) => b.alert_count - a.alert_count || (b.risk_score ?? 0) - (a.risk_score ?? 0))
         .slice(0, 6),
     [filtered.nodes],
   );
 
-  const selectNode = (id: string) => setSelected({ type: 'node', id });
-  const selectEdge = (e: TopologyEdge) => setSelected({ type: 'edge', key: edgeKey(e) });
+  const selectedNode = selected?.type === 'node' ? nodeById.get(selected.id) ?? null : null;
+  const selectedEdge = selected?.type === 'edge' ? edgeByKey.get(selected.key) ?? null : null;
+
+  const selectNode = useCallback((id: string) => setSelected({ type: 'node', id }), []);
+  const selectEdge = useCallback((edge: TopologyEdge) => setSelected({ type: 'edge', key: edgeKeyOf(edge) }), []);
+  const drillNode = useCallback(
+    (node: TopologyNode) => {
+      const assetId = assetIdFromNode(node);
+      if (assetId) navigate(`/assets/${assetId}`);
+      else if (node.ip) navigate(`/search?q=${encodeURIComponent(`ip:${node.ip}`)}`);
+    },
+    [navigate],
+  );
+
+  const activeMotion = !reduced && !paused;
+  const loading = topoQ.isLoading && !data;
+  const error = topoQ.isError && !data ? (topoQ.error instanceof Error ? topoQ.error.message : '拓扑数据加载失败') : null;
+  const degraded = Boolean(data?.degraded);
+  const meta = data?.meta;
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3" data-testid="topology-page">
       <ScreenHeader
         eyebrow="SCREEN · 02 / TOPOLOGY"
         title="网络拓扑"
-        description="内外部访问关系图谱：连线粗细代表流量大小，红色节点与连线表示涉及告警；点击节点/连线下钻详情。"
+        description="分层访问关系图：外部端点 → 内部资产 → 采集探针；箭头表示访问方向，线越粗流量越大，红色流光为涉警关系；点击节点或连线查看右侧详情。"
       >
         <label className="relative flex h-8 items-center">
           <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-4" aria-hidden />
@@ -720,8 +247,8 @@ export default function TopologyPage() {
               ? undefined
               : `${formatNumber(filtered.nodes.length)} 节点 · ${formatNumber(filtered.edges.length)} 条关系`
           }
-          className="col-span-1 xl:col-span-9"
-          bodyClassName="relative min-h-0 flex-1"
+          className="col-span-1 min-h-[520px] xl:col-span-9 xl:min-h-0"
+          bodyClassName="flex min-h-0 flex-1 flex-col"
           actions={
             <div className="flex items-center gap-2">
               {paused ? (
@@ -774,70 +301,50 @@ export default function TopologyPage() {
               }
             />
           ) : (
-            <div
-              ref={chartWrapRef}
-              role="group"
-              tabIndex={0}
-              aria-label="网络访问关系拓扑图：滚轮或双指缩放，拖拽平移，方向键平移，加减号缩放，0 复位。点击节点或关系在右侧查看详情。"
-              data-testid="topology-viewport"
-              data-zoom={viewState.percent}
-              data-motion={activeMotion ? 'on' : 'off'}
-              onKeyDown={handleViewportKeyDown}
-              className="absolute inset-0 outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
-            >
-              <ScreenChart
-                key={chartKey}
-                option={graphOption}
-                height="100%"
-                onClick={handleChartClick}
-                onEvents={{
-                  dblclick: handleChartDblClick as (params: unknown) => void,
-                  graphroam: handleGraphRoam,
-                }}
-                onChartReady={handleChartReady}
-                ariaLabel="网络访问关系拓扑图"
-              />
-              {activeMotion ? (
-                <div
-                  className="tj-scan-overlay pointer-events-none absolute inset-0 z-[1] overflow-hidden"
-                  aria-hidden
-                  data-testid="topology-motion"
-                >
-                  <span className="tj-scan-overlay__beam" />
-                </div>
-              ) : null}
-              <ViewportControls
-                className="absolute right-2 top-7 z-20"
-                percent={viewState.percent}
-                onZoomIn={zoomIn}
-                onZoomOut={zoomOut}
-                onReset={resetView}
-                canZoomIn={viewState.percent < 350}
-                canZoomOut={viewState.percent > 50}
-                canReset={viewState.dirty || viewState.percent !== 100}
-                testIdPrefix="topology-viewport"
-                showResetLabel={false}
-              />
-              {/* 图例（覆盖在画布左下角，不拦截鼠标） */}
-              <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-sm border border-line-1 bg-bg-1/80 px-2.5 py-1.5 font-mono text-[10px] text-ink-3">
+            <>
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-line-1 px-3 py-2 font-mono text-[10px] text-ink-3"
+                data-testid="topology-legend"
+              >
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-full" style={{ background: CHART_CYAN }} aria-hidden /> 内部资产
+                  <span className="tj-topology-legend-dot tj-topology-legend-dot--external" aria-hidden /> 外部端点
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rotate-45" style={{ background: 'var(--tj-sev-info)' }} aria-hidden /> 外部节点
+                  <span className="tj-topology-legend-dot tj-topology-legend-dot--internal" aria-hidden /> 内部资产
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2 w-2 rounded-sm" style={{ background: CHART_GOLD }} aria-hidden /> 采集探针
+                  <span className="tj-topology-legend-dot tj-topology-legend-dot--probe" aria-hidden /> 采集探针
+                </span>
+                <span className="h-3 w-px bg-line-1" aria-hidden />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="tj-topology-legend-line tj-topology-legend-line--thin" aria-hidden />
+                  <span className="tj-topology-legend-line tj-topology-legend-line--thick" aria-hidden />
+                  流量由小到大
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-[2px] w-5" style={{ background: CHART_CINNABAR }} aria-hidden /> 涉警关系
+                  <span className="tj-topology-legend-line tj-topology-legend-line--risk" aria-hidden /> 涉警关系（流光）
                 </span>
-                <span className="text-ink-4">粗细 = 流量 · 双击节点下钻 · 滚轮缩放 / 拖拽平移 · 点击选中查看右侧详情 · 0 复位</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span aria-hidden>→</span> 箭头 = 访问方向
+                </span>
+                <span className="inline-flex items-center gap-1.5">节点色 = 风险等级 / 类型</span>
+                <span className="ml-auto text-ink-4">
+                  点击节点 / 连线看右侧详情 · 双击节点下钻 · 滚轮缩放 · 拖拽平移 · 0 复位
+                </span>
               </div>
-              <div className="pointer-events-none absolute right-3 top-1 font-mono text-[10px] tracking-[0.14em] text-ink-4">
-                ROAM · ZOOM · CLICK TO INSPECT
+              <div className="relative min-h-0 flex-1">
+                <TopologyGraph
+                  nodes={filtered.nodes}
+                  edges={filtered.edges}
+                  selected={selected}
+                  onSelectNode={selectNode}
+                  onSelectEdge={selectEdge}
+                  onDrillNode={drillNode}
+                  activeMotion={activeMotion}
+                  scopeKey={scopeKey}
+                />
               </div>
-            </div>
+            </>
           )}
         </ScreenPanel>
 
@@ -1012,7 +519,7 @@ export default function TopologyPage() {
                         selected?.type === 'node' && selected.id === n.id && 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)]',
                       )}
                     >
-                      <span className="h-2 w-2 shrink-0 rotate-45 rounded-[1px]" style={{ background: nodeColor(n) }} aria-hidden />
+                      <span className="h-2 w-2 shrink-0 rotate-45 rounded-[1px]" style={{ background: nodeAccent(n) }} aria-hidden />
                       <span className="min-w-0 flex-1">
                         <span className="block truncate font-mono text-[12px] text-ink-1">{n.ip || n.label}</span>
                         <span className="block truncate text-[11px] text-ink-4">{n.hostname || nodeKindLabel(n)}</span>
@@ -1043,7 +550,7 @@ export default function TopologyPage() {
                 {topEdges.map((e) => {
                   const s = nodeById.get(e.source);
                   const t = nodeById.get(e.target);
-                  const k = edgeKey(e);
+                  const k = edgeKeyOf(e);
                   return (
                     <li key={k}>
                       <button

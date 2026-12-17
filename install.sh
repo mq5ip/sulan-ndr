@@ -317,9 +317,36 @@ check_python_version() {
   log_info "Python 解释器: $PYTHON_BIN（$pyver）"
 }
 
+system_deps_ready() {
+  # 升级快速路径：仅当编译/运行所需命令与 Python 头文件都已存在时跳过包管理器。
+  # 缺任一项仍走原有 dnf/yum 安装，避免离线或残缺环境被误判为就绪。
+  local c inc d found=0
+  for c in python3 gcc openssl tar curl; do
+    command -v "$c" >/dev/null 2>&1 || return 1
+  done
+  python3 -m pip --version >/dev/null 2>&1 || return 1
+  if ls /usr/include/python3*/Python.h /usr/local/include/python3*/Python.h >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v python3-config >/dev/null 2>&1; then
+    inc="$(python3-config --includes 2>/dev/null || true)"
+    [ -n "$inc" ] || return 1
+    for d in $inc; do
+      case "$d" in
+        -I*) [ -f "${d#-I}/Python.h" ] && found=1 ;;
+      esac
+    done
+  fi
+  [ "$found" = 1 ] || return 1
+  return 0
+}
+
 install_dependencies() {
+  local mode="${1:-fresh}"
   if [ "$SKIP_DEPS" = 1 ]; then
     log_warn "已跳过系统依赖安装（--skip-deps）"
+  elif [ "$mode" = "upgrade" ] && system_deps_ready; then
+    log_info "系统依赖已就绪（python3/pip/gcc/openssl/tar/curl/Python 头文件），升级跳过 dnf/yum"
   else
     local pkgs=(python3 python3-pip python3-devel gcc openssl tar curl)
     if command -v dnf >/dev/null 2>&1; then
@@ -1158,6 +1185,12 @@ backup_create() {
   if [ "$include_pcap" = "1" ]; then
     pcap_note="含 data/pcap"
     extra+=(--include-pcap)
+  elif [ "$label" = "pre-upgrade" ]; then
+    # 升级前备份优先速度：探测当前 backup.py 是否支持压缩级别参数，旧版本兼容不加参数。
+    if python3 "$tool" create --help 2>&1 | grep -q -- '--compresslevel'; then
+      extra+=(--compresslevel 1)
+      pcap_note="$pcap_note，快速压缩 level 1"
+    fi
   fi
   run_step "创建备份（SQLite 在线热备 + data/ + certs/；$pcap_note）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label" "${extra[@]}"
 }
@@ -1417,7 +1450,7 @@ do_upgrade() {
   check_os
   detect_python_for_install
   if [ "$MODE" = "native" ]; then
-    install_dependencies
+    install_dependencies upgrade
     detect_python_for_install
     check_python_version
   else
@@ -1432,49 +1465,56 @@ do_upgrade() {
   ensure_secret
   ensure_certs
 
-  # 1. 停止旧服务
-  if [ "$MODE" = "native" ]; then
-    if ! stop_service_native; then
-      log_error "停止旧服务失败，升级中止"
-      exit 1
-    fi
-  else
-    docker_down "$OLD_RELEASE_DIR" || log_warn "docker compose down 返回非零（继续）"
-  fi
-
-  # 2. 升级前备份（回滚点）
+  # 1. 升级准备阶段（旧服务保持在线）：升级前备份与新版本发布目录并行执行。
+  #    - 备份为 SQLite 在线热备（WAL 合并）+ data/（默认排除 pcap）+ certs/，pre-upgrade 使用快速压缩；
+  #    - 发布准备（解包/复制/venv/pip 或镜像）不再占用服务停机窗口。
   mkdir -p "$BACKUPS_DIR"
-  local ts backup_file old_env_copy old_state_copy
+  local ts backup_file old_env_copy old_state_copy rel_name backup_pid backup_rc=0 prepare_rc=0
   ts="$(date -u +%Y%m%d-%H%M%S)"
   backup_file="$BACKUPS_DIR/pre_upgrade_${OLD_VERSION}_${ts}.tar.gz"
-  if ! backup_create "$backup_file" "pre-upgrade" "$OLD_VERSION" "$OLD_BUILD"; then
-    log_error "升级前备份失败，已中止升级并恢复旧服务"
-    restart_old_service || true
-    exit 1
-  fi
-  log_ok "升级前备份已创建: $backup_file"
   old_env_copy="$BACKUPS_DIR/.env_pre_upgrade_$$"
   old_state_copy="$BACKUPS_DIR/.state_pre_upgrade_$$"
   cp "$ENV_FILE" "$old_env_copy" 2>/dev/null || true
   cp "$STATE_FILE" "$old_state_copy"
   INSTALLED_AT="$(ndr_json_get "$old_state_copy" installed_at "$(ndr_now_utc)")"
 
-  # 3. 准备新版本发布目录（venv/pip 或镜像，旧版本不受影响）
-  local rel_name="$REL_VERSION-$ts"
+  backup_create "$backup_file" "pre-upgrade" "$OLD_VERSION" "$OLD_BUILD" &
+  backup_pid=$!
+  rel_name="$REL_VERSION-$ts"
   if [ -e "$RELEASES_DIR/$rel_name" ]; then rel_name="$rel_name-$$"; fi
+  log_info "并行准备升级（旧服务保持运行）：升级前备份 PID=$backup_pid；准备新版本发布目录 $rel_name"
   if ! prepare_release "$SRC_DIR" "$rel_name"; then
-    rm -rf "$RELEASES_DIR/$rel_name"
-    log_error "准备新版本发布目录失败（依赖安装/文件复制失败）；旧版本未改动，恢复旧服务"
+    prepare_rc=1
+  elif [ "$MODE" = "docker" ]; then
+    if ! docker_build_or_load "$REL_DIR" "$REL_VERSION" "$ARCH"; then prepare_rc=1; fi
+  fi
+  if ! wait "$backup_pid"; then backup_rc=1; fi
+  if [ "$backup_rc" != 0 ] || [ "$prepare_rc" != 0 ]; then
+    if [ "$prepare_rc" != 0 ]; then rm -rf "$RELEASES_DIR/$rel_name"; fi
     rm -f "$old_env_copy" "$old_state_copy"
-    if ! restart_old_service; then
-      log_error "旧服务恢复失败，请人工检查（数据与旧版本未改动）"
-      exit 5
+    if [ "$backup_rc" != 0 ]; then
+      log_error "升级前备份失败，已中止升级；旧服务未停止、旧版本与数据未改动（备份: $backup_file）"
+    else
+      log_ok "升级前备份已创建: $backup_file"
+      log_error "准备新版本发布目录失败（依赖安装/文件复制/镜像准备失败）；旧服务未停止、旧版本未改动"
     fi
-    if ! ndr_health_check "$old_port" "$OLD_VERSION"; then log_warn "旧服务健康检查未通过，请人工检查"; fi
     exit 1
   fi
+  log_ok "升级前备份已创建: $backup_file"
 
-  # 4. 写入新环境变量（T59：仅缺管理员时生成/写入初始口令；已删除的键保持不存在）
+  # 2. 停止旧服务：停机窗口从这里开始，仅覆盖切换、数据库迁移、启动与健康检查。
+  if [ "$MODE" = "native" ]; then
+    if ! stop_service_native; then
+      log_error "停止旧服务失败，升级中止（新版本发布目录已清理）"
+      rm -rf "$RELEASES_DIR/$rel_name"
+      rm -f "$old_env_copy" "$old_state_copy"
+      exit 1
+    fi
+  else
+    docker_down "$OLD_RELEASE_DIR" || log_warn "docker compose down 返回非零（继续）"
+  fi
+
+  # 3. 写入新环境变量（T59：仅缺管理员时生成/写入初始口令；已删除的键保持不存在）
   #    随后执行数据库兼容迁移（native；docker 由容器启动时初始化）
   init_env_file upgrade
   if [ "$MODE" = "native" ]; then
@@ -1484,15 +1524,7 @@ do_upgrade() {
     fi
   fi
 
-  # 5. 准备新镜像（native 已在第 4 步准备完成）
-  if [ "$MODE" = "docker" ]; then
-    if ! docker_build_or_load "$REL_DIR" "$REL_VERSION" "$ARCH"; then
-      log_error "新版本容器镜像准备失败，回滚到旧版本"
-      upgrade_rollback "$backup_file" "$old_env_copy" "$old_state_copy" "$OLD_RELEASE_DIR" "$old_port" "容器镜像准备失败"
-    fi
-  fi
-
-  # 6. 切换 current / 写入清单 / 启动
+  # 4. 切换 current / 写入清单 / 启动（新镜像已在准备阶段完成）
   switch_current "$REL_DIR"
   write_install_manifest
   install_management_files "$SRC_DIR" || log_warn "更新运维脚本失败（继续）"

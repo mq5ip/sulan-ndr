@@ -1,0 +1,390 @@
+/* 访问关系图（态势大屏 · TopologyPage 局部样式）
+   仅使用主题 token（--tj-*），随 html[data-theme] 自动切换；
+   所有节点 / 连线 / 泳道均在 968 宽的固定画布坐标系内，由外层 transform 缩放。 */
+
+.tj-topology-viewport {
+  --topo-edge: color-mix(in srgb, var(--tj-cyan-500) 52%, var(--tj-text-3));
+  --topo-edge-risky: var(--tj-cinnabar-500);
+  --topo-edge-selected: var(--tj-cyan-400);
+  --topo-edge-dim: var(--tj-line-2);
+  --topo-lane-external: var(--tj-sev-info);
+  --topo-lane-internal: var(--tj-cyan-500);
+  --topo-lane-probe: var(--tj-gold-500);
+  outline: none;
+  overflow: hidden;
+  background:
+    radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--tj-cyan-500) 5%, transparent), transparent 65%),
+    var(--tj-bg-1);
+}
+
+.tj-topology-viewport:focus-visible {
+  box-shadow: inset 0 0 0 1px var(--tj-cyan-500);
+}
+
+.tj-topology-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.tj-topology-stage.is-dragging {
+  cursor: grabbing;
+}
+
+.tj-topology-canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.tj-topology-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+/* ---------- 泳道 ---------- */
+.tj-topology-lane {
+  --lane-accent: var(--topo-lane-internal);
+}
+.tj-topology-lane--external { --lane-accent: var(--topo-lane-external); }
+.tj-topology-lane--internal { --lane-accent: var(--topo-lane-internal); }
+.tj-topology-lane--probe { --lane-accent: var(--topo-lane-probe); }
+
+.tj-topology-lane-bg {
+  fill: color-mix(in srgb, var(--lane-accent) 4%, var(--tj-bg-1));
+  stroke: color-mix(in srgb, var(--lane-accent) 26%, var(--tj-line-1));
+  stroke-width: 1;
+}
+.tj-topology-lane-bar {
+  fill: var(--lane-accent);
+  opacity: 0.85;
+}
+.tj-topology-lane-title {
+  fill: var(--tj-text-1);
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.tj-topology-lane-sub {
+  fill: var(--tj-text-4);
+  font-size: 10px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  letter-spacing: 0.01em;
+}
+.tj-topology-lane-alert {
+  fill: var(--tj-cinnabar-500);
+  font-size: 10px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-weight: 600;
+}
+.tj-topology-lane-empty {
+  fill: var(--tj-text-4);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+}
+
+/* ---------- 连线 ---------- */
+.tj-topology-edge {
+  transition: opacity 160ms ease;
+}
+.tj-topology-edge.is-dim {
+  opacity: 0.12;
+}
+
+.tj-topology-edge-line {
+  fill: none;
+  stroke: var(--topo-edge);
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.tj-topology-edge-line.is-risky {
+  stroke: var(--topo-edge-risky);
+}
+.tj-topology-edge-line.is-selected {
+  stroke: var(--topo-edge-selected);
+}
+
+.tj-topology-edge-glow {
+  fill: none;
+  stroke: var(--tj-cinnabar-500);
+  stroke-linecap: round;
+  opacity: 0.16;
+  pointer-events: none;
+}
+
+/* 流光虚线：仅 activeMotion 且涉警 / 选中时渲染 */
+.tj-topology-edge-flow {
+  fill: none;
+  stroke: var(--tj-bg-0);
+  stroke-linecap: round;
+  stroke-dasharray: 2 9;
+  pointer-events: none;
+  animation: tj-topology-flow 1.1s linear infinite;
+}
+@keyframes tj-topology-flow {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -22; }
+}
+
+.tj-topology-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 16px;
+  pointer-events: stroke;
+  cursor: pointer;
+  outline: none;
+}
+.tj-topology-edge-hit:hover {
+  stroke: color-mix(in srgb, var(--tj-cyan-400) 16%, transparent);
+}
+.tj-topology-edge-hit:focus-visible {
+  stroke: color-mix(in srgb, var(--tj-cyan-400) 42%, transparent);
+}
+
+.tj-topology-edge-label {
+  pointer-events: none;
+}
+.tj-topology-edge-label rect {
+  fill: var(--tj-bg-0);
+  stroke: var(--topo-edge-selected);
+  stroke-width: 1;
+  opacity: 0.96;
+}
+.tj-topology-edge-label text {
+  fill: var(--tj-text-1);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* ---------- 节点卡片（HTML button，保证可点击 / 可聚焦 / 屏幕阅读器可读） ---------- */
+.tj-topology-node {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 0 9px 0 13px;
+  overflow: hidden;
+  appearance: none;
+  text-align: left;
+  cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--topo-accent) 32%, var(--tj-line-1));
+  border-radius: 6px;
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--topo-accent) 15%, var(--tj-bg-2)) 0%,
+    var(--tj-bg-2) 62%
+  );
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--tj-bg-0) 38%, transparent);
+  transition: border-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+}
+.tj-topology-node::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--topo-accent);
+}
+.tj-topology-node:hover {
+  z-index: 2;
+  border-color: color-mix(in srgb, var(--topo-accent) 72%, var(--tj-line-2));
+}
+.tj-topology-node:focus-visible {
+  z-index: 3;
+  outline: none;
+  box-shadow: 0 0 0 2px var(--tj-cyan-400);
+}
+.tj-topology-node.is-selected {
+  z-index: 4;
+  border-color: var(--tj-cyan-400);
+  box-shadow:
+    0 0 0 1px var(--tj-cyan-400),
+    0 0 18px color-mix(in srgb, var(--tj-cyan-500) 30%, transparent);
+  background: linear-gradient(
+    96deg,
+    color-mix(in srgb, var(--topo-accent) 24%, var(--tj-bg-3)) 0%,
+    var(--tj-bg-3) 66%
+  );
+}
+.tj-topology-node.is-dim {
+  opacity: 0.24;
+}
+.tj-topology-node.has-risk {
+  border-color: color-mix(in srgb, var(--topo-accent) 56%, var(--tj-line-1));
+}
+
+.tj-topology-node-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--topo-accent);
+  background: color-mix(in srgb, var(--topo-accent) 13%, transparent);
+}
+
+.tj-topology-node-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+.tj-topology-node-title {
+  overflow: hidden;
+  color: var(--tj-text-1);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tj-topology-node-sub {
+  overflow: hidden;
+  color: var(--tj-text-4);
+  font-size: 10px;
+  line-height: 1.3;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tj-topology-node-badge {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid color-mix(in srgb, var(--topo-accent) 42%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--topo-accent) 14%, transparent);
+  color: var(--topo-accent);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+.tj-topology-node-score {
+  flex: 0 0 auto;
+  color: var(--tj-text-3);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* ---------- 泳道底部“展开其余 N 个节点” ---------- */
+.tj-topology-expand {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  margin: 0;
+  border: 1px dashed color-mix(in srgb, var(--lane-accent) 46%, var(--tj-line-2));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--lane-accent) 6%, transparent);
+  color: var(--tj-text-2);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.tj-topology-expand:hover {
+  border-color: color-mix(in srgb, var(--lane-accent) 70%, var(--tj-line-2));
+  background: color-mix(in srgb, var(--lane-accent) 14%, transparent);
+  color: var(--tj-text-1);
+}
+.tj-topology-expand:focus-visible {
+  outline: 1px solid var(--tj-cyan-400);
+  outline-offset: 1px;
+}
+
+/* ---------- 动效（motion 降级：暂停/减少动效时组件不渲染，并由 CSS 兜底关闭） ---------- */
+.tj-topology-motion {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.tj-topology-motion__beam {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -12%;
+  height: 96px;
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--tj-cyan-500) 9%, transparent),
+    transparent
+  );
+  animation: tj-topology-scan 7.5s linear infinite;
+}
+@keyframes tj-topology-scan {
+  0% { top: -12%; opacity: 0; }
+  10% { opacity: 0.9; }
+  90% { opacity: 0.9; }
+  100% { top: 100%; opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-topology-edge-flow,
+  .tj-topology-motion__beam {
+    animation: none !important;
+  }
+  .tj-topology-edge,
+  .tj-topology-node,
+  .tj-topology-expand {
+    transition: none;
+  }
+}
+html[data-reduce-motion='true'] .tj-topology-edge-flow,
+html[data-reduce-motion='true'] .tj-topology-motion__beam {
+  animation: none !important;
+}
+html[data-reduce-motion='true'] .tj-topology-edge,
+html[data-reduce-motion='true'] .tj-topology-node,
+html[data-reduce-motion='true'] .tj-topology-expand {
+  transition: none;
+}
+
+/* ---------- 图例（位于画布上方，不遮挡节点） ---------- */
+.tj-topology-legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.tj-topology-legend-dot--external { background: var(--tj-sev-info); border-radius: 1px; transform: rotate(45deg); }
+.tj-topology-legend-dot--internal { background: var(--tj-cyan-500); }
+.tj-topology-legend-dot--probe { background: var(--tj-gold-500); border-radius: 2px; }
+
+.tj-topology-legend-line {
+  display: inline-block;
+  width: 22px;
+  border-radius: 999px;
+  vertical-align: middle;
+}
+.tj-topology-legend-line--thin { height: 1px; background: var(--topo-edge, var(--tj-cyan-500)); }
+.tj-topology-legend-line--thick { height: 3px; background: var(--topo-edge, var(--tj-cyan-500)); }
+.tj-topology-legend-line--risk {
+  height: 2px;
+  background: repeating-linear-gradient(90deg, var(--tj-cinnabar-500) 0 4px, transparent 4px 7px);
+}

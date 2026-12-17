@@ -761,3 +761,19 @@
 ### 22.4 未验证边界
  - 本轮未启动前后端服务，也未做浏览器视口矩阵实测；响应式断点与窄屏/矮屏无溢出结论来自 CSS/网格静态复核与单测，不冒充实机证据；四主题 × 多分辨率截图、真实滚轮/触摸跟手仍需在集成环境人工补验。
  - `PlaceholderScreen` 已无路由引用，仅同步了过时画布文案；未改变其结构。
+
+## 23. 2026-12-17 访问关系图、网段资产与渲染防御加固
+
+### 23.1 访问关系图（TopologyPage）
+- 移除 ECharts graph，改为自定义三栏分层 SVG（外部端点→内部资产→采集探针）：跨栏贝塞尔箭头、同栏绕行、可点击/键盘聚焦连线与按钮节点；节点按风险着色；线宽随流量、涉警发光+流光；每栏默认折叠（6/6/4）并可展开，选中被折叠节点自动展开。
+- 保留时间窗/含探针/网段防抖筛选/暂停/全屏/右侧详情/风险节点/Top 流量；增加 fit/滚轮指针锚缩放/拖拽平移/键盘缩放复位方向键；scope 变化才复位，realtime 刷新保持视角；空态/加载/错误/截断/降级语义与 data-testid 保留。
+- 新增 `TopologyPage.test.tsx`(13)、`topologyLayout.test.ts`(16)、`topologyView.test.ts`(13)；`npm --prefix src/frontend test -- src/pages/screen` 18 files/131 tests，全量 89 files/708 tests（子代理实跑）。
+- 未验证：真实浏览器四主题/响应式/全屏/真实数据+WS 联调、双指捏合/pointer capture/wheel deltaMode/reduced-motion/80 节点性能均未测。
+
+### 23.2 按网段批量添加资产
+- 新增资产弹窗支持按 CIDR 批量添加，预览主机数、跳过已存在 IP、单次最多 1024 个主机地址、结果展示创建/跳过/截断；后端 `POST /assets/batch-subnet` 原子提交并写审计。
+- 后端 `tests/assets/test_assets_subnet_batch.py`、前端 `assets/{subnet.test.ts,AssetFormModal.subnet.test.tsx,api/ops/assets.test.ts}` 覆盖；未做真实浏览器交互与超大网段性能实测。
+
+### 23.3 渲染错误防御加固
+- API 层新增 `api/normalize.ts` 对分页/告警/事件/资产/大屏响应做确定性数组/对象归一，图表与 DataTable 增加防御性读取；新增 `normalize.test.ts`、`arrayProps.test.tsx`、`theme.test.ts`、`DataTable.test.tsx`、`ops/assets.test.ts` 等。
+- 未验证边界：线上偶发 `Cannot read properties of undefined (reading 'length')` 无法唯一复现；本轮为响应归一 + 组件兜底 + 单测加固，不声称锁定单一根因，未做真实浏览器复现。

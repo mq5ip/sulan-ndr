@@ -22,6 +22,7 @@ from .schemas import (
     ImportRequest,
     MergeRequest,
     NetworkSettingsUpdate,
+    SubnetBatchCreate,
     asset_to_dict,
     candidate_to_dict,
 )
@@ -257,6 +258,17 @@ def create_asset(
 ) -> dict:
     asset = service.create_asset(db, payload, request=request, user=actor)
     return asset_to_dict(asset)
+
+
+@router.post("/batch-subnet", status_code=201)
+def batch_create_subnet(
+    request: Request,
+    payload: SubnetBatchCreate,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_role("analyst")),
+) -> dict:
+    """Create one asset per host address of a CIDR; existing IPs are skipped."""
+    return service.batch_create_subnet(db, payload, request=request, user=actor)
 
 
 # ---------------------------------------------------------------------------

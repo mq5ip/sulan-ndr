@@ -1,6 +1,7 @@
 import { useMemo, type KeyboardEvent } from 'react';
 import type { CSSProperties } from 'react';
 import { cn } from '@/lib/cn';
+import { asArray, asRecord, asText } from '@/lib/arrays';
 import { normalizeSeverity, SEVERITY_LABEL, SEVERITY_ORDER, SEVERITY_VAR } from '@/components/domain/SeverityBadge';
 import { formatNumber, formatPercent } from '@/lib/format';
 import { EChart } from './EChart';
@@ -48,8 +49,11 @@ export function SeverityDonut({
 }: SeverityDonutProps) {
   const rows = useMemo(
     () =>
-      data
-        .map((d) => ({ severity: normalizeSeverity(d.severity), count: Math.max(0, Number(d.count) || 0) }))
+      asArray<SeverityDatum>(data)
+        .map((item) => {
+          const d = asRecord(item);
+          return { severity: normalizeSeverity(asText(d.severity)), count: Math.max(0, Number(d.count) || 0) };
+        })
         .filter((d) => d.count > 0)
         .sort((a, b) => SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity)),
     [data],
