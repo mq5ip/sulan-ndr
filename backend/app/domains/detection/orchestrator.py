@@ -146,6 +146,22 @@ def _handle_flow_event(event: Any) -> None:
             db.commit()
             if created or updated:
                 logger.info("flow event ids detection: created=%s updated=%s", created, updated)
+            # Application identification is a metadata annotation only.  It runs
+            # in its own transaction so a failure can never roll back IDS alerts.
+            try:
+                app_result = detection_service.identify_apps(
+                    db, flow=flow, dns_records=dns_list, tls_sessions=tls_list
+                )
+                db.commit()
+                if app_result.get("matched_count"):
+                    logger.info(
+                        "flow event app identification: matched=%s primary=%s",
+                        app_result.get("matched_count"),
+                        (app_result.get("primary") or {}).get("app_id"),
+                    )
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                logger.exception("flow event app identification failed")
         except Exception:  # noqa: BLE001
             db.rollback()
             logger.exception("flow event detection failed")

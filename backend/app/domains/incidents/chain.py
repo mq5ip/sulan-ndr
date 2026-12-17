@@ -15,6 +15,8 @@ from app.models.incident import AttackChain, AttackChainEdge, AttackChainNode, I
 from app.models.log import LogEntry
 from app.models.traffic import DnsRecord, Flow, TlsSession
 
+from .mitre import merge_mitre_tactics, resolve_alert_mitre
+
 KILL_CHAIN_ORDER = (
     "recon",
     "initial_access",
@@ -169,6 +171,7 @@ def build_attack_chain(
     phase_by_alert: dict[int, tuple[str, bool, float]] = {}
     for alert in alerts:
         phase_by_alert[alert.id] = infer_phase(alert)
+    mitre_by_alert = {a.id: resolve_alert_mitre(a) for a in alerts}
 
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[tuple[str, str], dict[str, Any]] = {}
@@ -190,8 +193,8 @@ def build_attack_chain(
                 "timestamp": alert_times[alert.id],
                 "confidence": round(min(0.95, conf if inferred else max(conf, _confidence(alert.confidence))), 2),
                 "is_inferred": inferred,
-                "mitre_tactic": alert.mitre_tactic,
-                "mitre_technique": alert.mitre_technique,
+                "mitre_tactic": mitre_by_alert[alert.id][0],
+                "mitre_technique": mitre_by_alert[alert.id][1],
                 "evidence": {
                     "alert_uid": alert.alert_uid,
                     "severity": alert.severity,
@@ -270,8 +273,8 @@ def build_attack_chain(
                     "timestamp": ts,
                     "confidence": 0.75,
                     "is_inferred": True,
-                    "mitre_tactic": first.mitre_tactic if linked else None,
-                    "mitre_technique": None,
+                    "mitre_tactic": mitre_by_alert[first.id][0] if linked else None,
+                    "mitre_technique": mitre_by_alert[first.id][1] if linked else None,
                     "evidence": {
                         "asset_id": asset.id,
                         "ip": asset.ip,
@@ -313,8 +316,8 @@ def build_attack_chain(
                 "timestamp": _dt(flow.start_time, alert_times[alert.id]),
                 "confidence": 0.8,
                 "is_inferred": True,
-                "mitre_tactic": alert.mitre_tactic,
-                "mitre_technique": alert.mitre_technique,
+                "mitre_tactic": mitre_by_alert[alert.id][0],
+                "mitre_technique": mitre_by_alert[alert.id][1],
                 "evidence": {
                     "flow_id": flow.id,
                     "flow_key": flow.flow_key,
@@ -364,8 +367,8 @@ def build_attack_chain(
                     "timestamp": _dt(record.query_time, alert_times[alert.id]),
                     "confidence": 0.75,
                     "is_inferred": True,
-                    "mitre_tactic": alert.mitre_tactic,
-                    "mitre_technique": None,
+                    "mitre_tactic": mitre_by_alert[alert.id][0],
+                    "mitre_technique": mitre_by_alert[alert.id][1],
                     "evidence": {
                         "dns_record_id": record.id,
                         "query_name": record.query_name,
@@ -409,8 +412,8 @@ def build_attack_chain(
                     "timestamp": _dt(session.handshake_time, alert_times[alert.id]),
                     "confidence": 0.75,
                     "is_inferred": True,
-                    "mitre_tactic": alert.mitre_tactic,
-                    "mitre_technique": None,
+                    "mitre_tactic": mitre_by_alert[alert.id][0],
+                    "mitre_technique": mitre_by_alert[alert.id][1],
                     "evidence": {
                         "tls_session_id": session.id,
                         "sni": session.sni,
@@ -467,6 +470,9 @@ def build_attack_chain(
                     best_rank = rank
                     matched_alert = alert
             phase, _, _ = phase_by_alert[matched_alert.id] if matched_alert else ("unknown", True, 0.3)
+            log_tactic, log_technique = (
+                mitre_by_alert[matched_alert.id] if matched_alert is not None else (None, None)
+            )
             key = f"log:{entry.id}"
             _add_node(
                 nodes,
@@ -480,8 +486,8 @@ def build_attack_chain(
                     "timestamp": ts,
                     "confidence": 0.55,
                     "is_inferred": True,
-                    "mitre_tactic": None,
-                    "mitre_technique": None,
+                    "mitre_tactic": log_tactic,
+                    "mitre_technique": log_technique,
                     "evidence": {
                         "log_id": entry.id,
                         "source_name": entry.source_name,
@@ -672,6 +678,11 @@ def build_attack_chain(
         updated_incident = True
     if (not incident.attack_stage or incident.attack_stage == "unknown") and known_phases:
         incident.attack_stage = known_phases[0]
+        updated_incident = True
+    known_tactics = merge_mitre_tactics(*(mitre_by_alert[a.id][0] for a in alerts))
+    merged_tactics = merge_mitre_tactics(list(incident.mitre_tactics or []), known_tactics)
+    if merged_tactics != list(incident.mitre_tactics or []):
+        incident.mitre_tactics = merged_tactics
         updated_incident = True
     if updated_incident:
         db.flush()

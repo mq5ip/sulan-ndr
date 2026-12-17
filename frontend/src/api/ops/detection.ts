@@ -1,6 +1,7 @@
 import { api } from '@/api/client';
 import type { Page } from '@/types/api';
 import type {
+  AppSignature,
   AvSignature,
   DetectionSummary,
   EngineListResponse,
@@ -74,5 +75,28 @@ export const detectionApi = {
   },
   exportAvSignatures(): Promise<RuleExportResponse> {
     return api.get<RuleExportResponse>('/detection/av-signatures/export', { format: 'json' });
+  },
+
+  // ---- 应用特征（应用指纹）----
+  listAppSignatures(params: Params = {}): Promise<Page<AppSignature>> {
+    return api.get<Page<AppSignature>>('/detection/app-signatures', params);
+  },
+  getAppSignature(id: number): Promise<AppSignature> {
+    return api.get<AppSignature>(`/detection/app-signatures/${id}`);
+  },
+  createAppSignature(body: Record<string, unknown>): Promise<AppSignature> {
+    return api.post<AppSignature>('/detection/app-signatures', body);
+  },
+  updateAppSignature(id: number, body: Record<string, unknown>): Promise<AppSignature> {
+    return api.patch<AppSignature>(`/detection/app-signatures/${id}`, body);
+  },
+  deleteAppSignature(id: number): Promise<void> {
+    return api.delete<void>(`/detection/app-signatures/${id}`);
+  },
+  importAppSignatures(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
+    return api.post<RuleImportResult>('/detection/app-signatures/import', body);
+  },
+  exportAppSignatures(): Promise<RuleExportResponse> {
+    return api.get<RuleExportResponse>('/detection/app-signatures/export', { format: 'json' });
   },
 };

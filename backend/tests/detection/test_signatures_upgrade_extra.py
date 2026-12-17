@@ -91,6 +91,23 @@ def _av_rule(signature_id, name="Test AV rule", pattern="MALWARE-TEST-STRING-XYZ
     return rule
 
 
+def _app_rule(app_id, name="Test app rule", host="app-rule.example", **extra):
+    rule = {
+        "app_id": app_id,
+        "name": name,
+        "description": "test app rule",
+        "category": "test_app",
+        "protocol": "http",
+        "severity": "high",
+        "enabled": True,
+        "confidence": 90,
+        "tags": ["test"],
+        "match": {"protocols": ["http"], "http_hosts": [host]},
+    }
+    rule.update(extra)
+    return rule
+
+
 def _allow_http(db):
     update_settings(db, [{"key": "upgrade.allow_http", "value": True}])
     db.commit()
@@ -184,7 +201,9 @@ def test_fresh_db_builtin_bootstrap_and_status_extensions(client, viewer_headers
     assert body["ids"]["rule_count"] == 105
     assert body["av"]["version"] == "1.0.0-builtin"
     assert body["av"]["rule_count"] == 53
-    assert {p["kind"] for p in body["active_packages"]} == {"ips", "av"}
+    assert body["app"]["version"] == "1.0.0-builtin"
+    assert body["app"]["rule_count"] == 93
+    assert {p["kind"] for p in body["active_packages"]} == {"ips", "av", "app"}
     for p in body["active_packages"]:
         assert p["status"] == "active"
         assert p["source"] == "builtin"
@@ -194,6 +213,7 @@ def test_fresh_db_builtin_bootstrap_and_status_extensions(client, viewer_headers
     # extended builtin descriptions
     b_ips = body["builtin"]["ips"]
     b_av = body["builtin"]["av"]
+    b_app = body["builtin"]["app"]
     assert b_ips["kind"] == "ips"
     assert b_ips["source"] == "builtin"
     assert b_ips["version"] == "1.0.0-builtin"
@@ -213,6 +233,14 @@ def test_fresh_db_builtin_bootstrap_and_status_extensions(client, viewer_headers
     assert b_av["status"] == "active"
     assert b_av["package_id"] == body["av"]["package_id"]
     assert b_av["checksum_sha256"] != b_ips["checksum_sha256"]
+    assert b_app["kind"] == "app" and b_app["source"] == "builtin"
+    assert b_app["version"] == "1.0.0-builtin" and b_app["rule_count"] == 93
+    assert len(b_app["checksum_sha256"]) == 64
+    assert b_app["active"] is True and b_app["status"] == "active"
+    assert b_app["available"] is True and b_app["installed"] is True
+    assert b_app["package_id"] == body["app"]["package_id"]
+    assert b_app["active_version"] == "1.0.0-builtin" and b_app["active_source"] == "builtin"
+    assert b_app["checksum_sha256"] not in {b_ips["checksum_sha256"], b_av["checksum_sha256"]}
 
     # auto upgrade scheduling fields
     assert body["auto_enabled"] is True
@@ -242,6 +270,8 @@ def test_fresh_db_builtin_bootstrap_and_status_extensions(client, viewer_headers
     assert _ids_count(client, viewer_headers, is_builtin="true", protocol="dns") >= 1
     av_total = client.get("/api/v1/detection/av-signatures", headers=viewer_headers, params={"is_builtin": "true", "page_size": 1}).json()["total"]
     assert av_total == 53
+    app_total = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"is_builtin": "true", "page_size": 1}).json()["total"]
+    assert app_total == 93
 
     flow = SimpleNamespace(
         id=None,
@@ -432,9 +462,9 @@ def test_probe_source_requires_valid_feed_json(client, admin_headers, viewer_hea
 
 
 # ---------------------------------------------------------------------------
-# 3. kind=all upgrade (manifest with two packages), default interval from setting
+ # 3. kind=all upgrade (manifest with three packages), default interval from setting
 # ---------------------------------------------------------------------------
-def test_upgrade_kind_all_both_packages_and_default_interval(client, admin_headers, viewer_headers, db_session):
+def test_upgrade_kind_all_three_packages_and_default_interval(client, admin_headers, viewer_headers, db_session):
     _allow_http(db_session)
     update_settings(db_session, [{"key": "upgrade.interval_minutes", "value": 120}])
     db_session.commit()
@@ -443,17 +473,22 @@ def test_upgrade_kind_all_both_packages_and_default_interval(client, admin_heade
         _ips_rule(190800, pattern="union select"),
     ])
     av_pkg = _package("av", "2.0.0-all", [_av_rule(290800, pattern="ALL-AV-MARKER")])
+    app_pkg = _package("app", "2.0.0-all", [
+        _app_rule("app-upgrade-all-290800", name="All upgrade app", host="all-app.example"),
+    ])
     manifest = json.dumps({
         "format": "sulan-upgrade-manifest",
         "packages": [
             {"kind": "ips", "version": "2.0.0-all", "url": "/ips.json", "sha256": hashlib.sha256(ips_pkg).hexdigest()},
             {"kind": "av", "version": "2.0.0-all", "url": "/av.json", "sha256": hashlib.sha256(av_pkg).hexdigest()},
+            {"kind": "app", "version": "2.0.0-all", "url": "/app.json", "sha256": hashlib.sha256(app_pkg).hexdigest()},
         ],
     }).encode("utf-8")
     httpd, base = _start_server({
         "/feed.json": (200, manifest, {}),
         "/ips.json": (200, ips_pkg, {}),
         "/av.json": (200, av_pkg, {}),
+        "/app.json": (200, app_pkg, {}),
     })
     try:
         created_resp = client.post(API + "/upgrade-sources", headers=admin_headers, json={"name": "t36-all-src", "kind": "all", "url": base + "/feed.json"})
@@ -465,17 +500,19 @@ def test_upgrade_kind_all_both_packages_and_default_interval(client, admin_heade
         assert hist["kind"] == "all"
         assert hist["to_version"] == "2.0.0-all"
         assert hist["package_id"] is not None
-        assert len(hist["detail"]["applied"]) == 2
-        assert {a["kind"] for a in hist["detail"]["applied"]} == {"ips", "av"}
-        assert [s["step"] for s in hist["detail"]["steps"]].count("activate") == 2
+        assert len(hist["detail"]["applied"]) == 3
+        assert {a["kind"] for a in hist["detail"]["applied"]} == {"ips", "av", "app"}
+        assert [s["step"] for s in hist["detail"]["steps"]].count("activate") == 3
         assert hist["finished_at"] is not None
 
         st = client.get(API + "/status", headers=viewer_headers).json()
         assert st["ids"]["version"] == "2.0.0-all"
         assert st["av"]["version"] == "2.0.0-all"
+        assert st["app"]["version"] == "2.0.0-all"
         assert st["ids"]["rule_count"] == 2
         assert st["av"]["rule_count"] == 1
-        assert {p["kind"] for p in st["active_packages"]} == {"ips", "av"}
+        assert st["app"]["rule_count"] == 1
+        assert {p["kind"] for p in st["active_packages"]} == {"ips", "av", "app"}
         assert all(p["source"] == "upgrade" and p["status"] == "active" for p in st["active_packages"])
         assert st["builtin"]["ips"]["active"] is False
         assert st["builtin"]["ips"]["status"] == "superseded"
@@ -484,6 +521,10 @@ def test_upgrade_kind_all_both_packages_and_default_interval(client, admin_heade
         assert st["builtin"]["ips"]["package_id"] is not None  # builtin package still installed (inactive)
         assert st["builtin"]["av"]["active"] is False
         assert st["builtin"]["av"]["status"] == "superseded"
+        assert st["builtin"]["app"]["active"] is False
+        assert st["builtin"]["app"]["status"] == "superseded"
+        assert st["builtin"]["app"]["active_version"] == "2.0.0-all"
+        assert st["builtin"]["app"]["active_source"] == "upgrade"
 
         r190800 = client.get("/api/v1/detection/ids-rules", headers=viewer_headers, params={"q": "190800"}).json()["items"]
         assert any(str(x["sid"]) == "190800" and x["enabled"] for x in r190800)
@@ -491,6 +532,11 @@ def test_upgrade_kind_all_both_packages_and_default_interval(client, admin_heade
         assert any(str(x["sid"]) == "100002" and not x["enabled"] for x in r100002)
         av = client.get("/api/v1/detection/av-signatures", headers=viewer_headers, params={"q": "290800"}).json()["items"]
         assert any(str(x["signature_id"]) == "290800" and x["enabled"] for x in av)
+        app_rules = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "app-upgrade-all-290800"}).json()["items"]
+        assert len(app_rules) == 1 and app_rules[0]["enabled"] is True
+        assert app_rules[0]["source"] == "upgrade" and app_rules[0]["match"]["http_hosts"] == ["all-app.example"]
+        old_app = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "app-0001", "page_size": 200}).json()["items"]
+        assert any(x["app_id"] == "app-0001" and x["enabled"] is False for x in old_app)
         assert any(h["action"] == "download" and h["status"] == "success" for h in client.get(API + "/upgrade-history", headers=viewer_headers).json()["items"])
     finally:
         httpd.shutdown()
@@ -567,7 +613,7 @@ def test_upgrade_failures_keep_active_version(client, admin_headers, viewer_head
         assert st["ids"]["package_id"] == ids_pkg0
         assert st["builtin"]["ips"]["active"] is True
         assert st["builtin"]["ips"]["status"] == "active"
-        assert len(st["active_packages"]) == 2
+        assert len(st["active_packages"]) == 3
         # a marker rule from failed packages must never exist
         found = client.get("/api/v1/detection/ids-rules", headers=viewer_headers, params={"q": "190900"}).json()["items"]
         assert found == []

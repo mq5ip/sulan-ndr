@@ -10,7 +10,7 @@ import { PageHeader, SectionCard, StatCard } from '@/components/domain';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useListQuery } from '@/hooks/useListQuery';
 import { OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
-import { aiApi, type Rec } from '@/api/ops/ai';
+import { aiApi, type Rec, type ReportDownloadFormat } from '@/api/ops/ai';
 import { incidentsApi } from '@/api/ops/incidents';
 import { errorMessage } from '@/api/client';
 import { formatDateTime } from '@/lib/format';
@@ -20,11 +20,32 @@ const TYPE_LABEL: Record<string, string> = { daily: '每日报告', weekly: '每
 const TYPE_TONE: Record<string, 'cyan' | 'gold' | 'cinnabar' | 'purple'> = { daily: 'cyan', weekly: 'gold', incident: 'cinnabar', custom: 'purple' };
 const STATUS_LABEL: Record<string, string> = { generating: '生成中', ready: '已生成', failed: '生成失败' };
 const STATUS_TONE: Record<string, 'cyan' | 'ok' | 'cinnabar'> = { generating: 'cyan', ready: 'ok', failed: 'cinnabar' };
-const FORMAT_LABEL: Record<string, string> = { markdown: 'Markdown', md: 'Markdown', json: 'JSON' };
+const FORMAT_LABEL: Record<string, string> = {
+  markdown: 'Markdown', md: 'Markdown', json: 'JSON', docx: 'Word (.docx)', word: 'Word (.docx)', pdf: 'PDF (.pdf)',
+};
+const FORMAT_OPTIONS: { value: 'markdown' | 'json' | 'docx' | 'pdf'; label: string }[] = [
+  { value: 'markdown', label: 'Markdown' },
+  { value: 'json', label: 'JSON' },
+  { value: 'docx', label: 'Word (.docx)' },
+  { value: 'pdf', label: 'PDF (.pdf)' },
+];
+const DOWNLOAD_FORMATS: ReportDownloadFormat[] = ['md', 'json', 'docx', 'pdf'];
+const PREVIEW_DOWNLOAD_LABEL: Record<ReportDownloadFormat, string> = { md: '下载 MD', json: '下载 JSON', docx: '下载 Word', pdf: '下载 PDF' };
+
+function normalizeFormat(value: unknown): 'markdown' | 'json' | 'docx' | 'pdf' {
+  const f = String(value ?? 'markdown').trim().toLowerCase();
+  if (f === 'json') return 'json';
+  if (f === 'docx' || f === 'word') return 'docx';
+  if (f === 'pdf') return 'pdf';
+  return 'markdown';
+}
+function formatLabel(value: unknown): string {
+  const f = String(value ?? '').trim().toLowerCase();
+  return FORMAT_LABEL[f] ?? (f || 'Markdown');
+}
 
 function reportFormat(r: Rec): 'markdown' | 'json' {
-  const f = String(r.format ?? 'markdown').toLowerCase();
-  return f === 'json' ? 'json' : 'markdown';
+  return normalizeFormat(r.format) === 'json' ? 'json' : 'markdown';
 }
 function defaultPeriod(reportType: string): { start: string; end: string } {
   const end = new Date();
@@ -102,7 +123,7 @@ export default function ReportsPage() {
     onError: (e) => toast.error(errorMessage(e, '删除失败')),
   });
 
-  const download = async (r: Rec, fmt: 'md' | 'json') => {
+  const download = async (r: Rec, fmt: ReportDownloadFormat) => {
     setDownloading(`${r.id}-${fmt}`);
     try {
       await aiApi.downloadReport(Number(r.id), fmt, `${r.report_uid || `report-${r.id}`}.${fmt}`);
@@ -128,7 +149,7 @@ export default function ReportsPage() {
       ),
     },
     { id: 'report_type', header: '类型', sortable: true, width: 110, cell: (r) => <Tag tone={TYPE_TONE[r.report_type] ?? 'neutral'}>{TYPE_LABEL[r.report_type] ?? r.report_type}</Tag> },
-    { id: 'format', header: '格式', width: 96, cell: (r) => <span className="text-[12px] text-ink-2">{FORMAT_LABEL[String(r.format).toLowerCase()] ?? r.format}</span> },
+    { id: 'format', header: '格式', width: 112, cell: (r) => <span className="text-[12px] text-ink-2">{formatLabel(r.format)}</span> },
     { id: 'status', header: '状态', width: 96, cell: (r) => <Tag tone={STATUS_TONE[r.status] ?? 'neutral'}>{STATUS_LABEL[r.status] ?? r.status}</Tag> },
     {
       id: 'period', header: '统计周期',
@@ -137,12 +158,13 @@ export default function ReportsPage() {
     { id: 'provider', header: '生成引擎', width: 120, cell: (r) => r.is_fallback ? <span className="text-[12px] text-gold-300">本地降级</span> : (<div><div className="text-[12px] text-ink-2">{r.provider || '—'}</div><div className="truncate text-[11px] text-ink-3">{r.model || ''}</div></div>) },
     { id: 'created_at', header: '生成时间', sortable: true, width: 150, cell: (r) => <span className="font-mono text-[12px] text-ink-3">{formatDateTime(r.created_at)}</span> },
     {
-      id: 'actions', header: '操作', align: 'right', width: 250,
+      id: 'actions', header: '操作', align: 'right', width: 396,
       cell: (r) => (
         <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
           <Button size="sm" variant="ghost" icon={<Eye size={13} />} onClick={() => setPreviewId(Number(r.id))}>预览</Button>
-          <Button size="sm" variant="ghost" icon={<Download size={13} />} loading={downloading === `${r.id}-md`} disabled={r.status !== 'ready'} onClick={() => void download(r, 'md')}>MD</Button>
-          <Button size="sm" variant="ghost" icon={<Download size={13} />} loading={downloading === `${r.id}-json`} disabled={r.status !== 'ready'} onClick={() => void download(r, 'json')}>JSON</Button>
+          {DOWNLOAD_FORMATS.map((fmt) => (
+            <Button key={fmt} size="sm" variant="ghost" icon={<Download size={13} />} title={`下载 ${FORMAT_LABEL[fmt]} 文件`} loading={downloading === `${r.id}-${fmt}`} disabled={r.status !== 'ready'} onClick={() => void download(r, fmt)}>{fmt.toUpperCase()}</Button>
+          ))}
           <RoleButton minRole="analyst" size="sm" variant="ghost" icon={<Trash2 size={13} />} disabled={deleteTarget !== null} onClick={() => setDeleteTarget(r)}>删除</RoleButton>
         </div>
       ),
@@ -208,14 +230,13 @@ export default function ReportsPage() {
           {genError ? <Banner tone="danger">{genError}</Banner> : null}
           <div className="grid gap-3 sm:grid-cols-3">
             <Field label="报告类型" required>
-              <Select value={genForm.report_type} onChange={(e) => { const t = e.target.value; const p = defaultPeriod(t); setGenForm({ ...genForm, report_type: t, start: p.start, end: p.end, ref_id: '' }); }}>
+              <Select aria-label="报告类型" value={genForm.report_type} onChange={(e) => { const t = e.target.value; const p = defaultPeriod(t); setGenForm({ ...genForm, report_type: t, start: p.start, end: p.end, ref_id: '' }); }}>
                 {Object.entries(TYPE_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
               </Select>
             </Field>
             <Field label="输出格式" required>
-              <Select value={genForm.format} onChange={(e) => setGenForm({ ...genForm, format: e.target.value })}>
-                <option value="markdown">Markdown</option>
-                <option value="json">JSON</option>
+              <Select aria-label="输出格式" value={genForm.format} onChange={(e) => setGenForm({ ...genForm, format: e.target.value })}>
+                {FORMAT_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
               </Select>
             </Field>
             <Field label="报告标题" hint="留空自动命名">
@@ -246,9 +267,10 @@ export default function ReportsPage() {
         title={preview?.title || '报告预览'} description={preview ? `${TYPE_LABEL[preview.report_type] ?? preview.report_type} · ${preview.report_uid}` : undefined}
         size="xl"
         headerExtra={preview ? (
-          <div className="flex items-center gap-2">
-            <Button size="sm" variant="secondary" icon={<Download size={13} />} loading={downloading === `${preview.id}-md`} disabled={preview.status !== 'ready'} onClick={() => void download(preview, 'md')}>下载 MD</Button>
-            <Button size="sm" variant="secondary" icon={<Download size={13} />} loading={downloading === `${preview.id}-json`} disabled={preview.status !== 'ready'} onClick={() => void download(preview, 'json')}>下载 JSON</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {DOWNLOAD_FORMATS.map((fmt) => (
+              <Button key={fmt} size="sm" variant="secondary" icon={<Download size={13} />} loading={downloading === `${preview.id}-${fmt}`} disabled={preview.status !== 'ready'} onClick={() => void download(preview, fmt)}>{PREVIEW_DOWNLOAD_LABEL[fmt]}</Button>
+            ))}
           </div>
         ) : undefined}
       >

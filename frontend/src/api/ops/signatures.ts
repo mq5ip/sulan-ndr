@@ -25,7 +25,7 @@ export const signaturesApi = {
   packageDetail(id: number): Promise<SignaturePackage> {
     return api.get<SignaturePackage>(`/signatures/packages/${id}`);
   },
-  importPackage(file: File, kind?: 'ips' | 'av'): Promise<SignaturePackage> {
+  importPackage(file: File, kind?: 'ips' | 'av' | 'app'): Promise<SignaturePackage> {
     const form = new FormData();
     form.append('file', file, file.name);
     if (kind) form.append('kind', kind);
@@ -60,7 +60,7 @@ export const signaturesApi = {
   testSource(id: number): Promise<UpgradeSourceTestResult> {
     return api.post<UpgradeSourceTestResult>(`/signatures/upgrade-sources/${id}/test`, {});
   },
-  runUpgrade(body: { kind?: 'ips' | 'av'; source_id?: number } = {}): Promise<UpgradeRunResponse> {
+  runUpgrade(body: { kind?: 'ips' | 'av' | 'app'; source_id?: number } = {}): Promise<UpgradeRunResponse> {
     return api.post<UpgradeRunResponse>('/signatures/upgrade/run', body);
   },
   upgradeSummary(): Promise<UpgradeSummary> {
@@ -69,7 +69,7 @@ export const signaturesApi = {
   checkUpgrade(body: { source_id?: number } = {}): Promise<UpgradeCheckResponse> {
     return api.post<UpgradeCheckResponse>('/signatures/upgrade/check', body);
   },
-  restoreBuiltin(kind: 'ips' | 'av'): Promise<BuiltinRestoreResponse> {
+  restoreBuiltin(kind: 'ips' | 'av' | 'app'): Promise<BuiltinRestoreResponse> {
     return api.post<BuiltinRestoreResponse>(`/signatures/builtin/${kind}/restore`, {});
   },
   upgradeHistory(params: Params = {}): Promise<Page<UpgradeHistoryItem>> {

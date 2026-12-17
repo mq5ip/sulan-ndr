@@ -1,4 +1,4 @@
-// 检测中心：检测概览 / IDS 规则 / AV 特征 / 特征库升级 / 检测引擎
+// 检测中心：检测概览 / IDS 规则 / AV 特征 / 应用特征 / 特征库升级 / 检测引擎
 import { useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
@@ -6,6 +6,7 @@ import {
   Activity,
   DatabaseZap,
   FileSearch,
+  Network,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -31,10 +32,11 @@ import { detectionApi } from '@/api/ops/detection';
 import { OpsErrorBanner, useOpsRole } from '@/components/ops/common';
 import { IdsRulesTab } from './IdsRulesTab';
 import { AvSignaturesTab } from './AvSignaturesTab';
+import { AppSignaturesTab } from './AppSignaturesTab';
 import { SignatureUpgradeTab } from './SignatureUpgradeTab';
 import { EnginesTab } from './EnginesTab';
 
-const TABS = ['overview', 'ids', 'av', 'upgrade', 'engines'] as const;
+const TABS = ['overview', 'ids', 'av', 'app', 'upgrade', 'engines'] as const;
 type DetectionTab = (typeof TABS)[number];
 
 function normalizeTab(raw: string): DetectionTab {
@@ -57,6 +59,7 @@ export default function DetectionPage() {
   const summary = summaryQuery.data;
   const ids = summary?.ids_rules;
   const av = summary?.av_signatures;
+  const app = summary?.app_signatures;
   const files = summary?.files;
   const engines = useMemo(() => (Array.isArray(summary?.engines) ? summary.engines : []), [summary]);
   const enabledEngines = engines.filter((e) => e.enabled).length;
@@ -69,7 +72,7 @@ export default function DetectionPage() {
       <PageHeader
         title="检测引擎与规则"
         icon={<ShieldCheck size={20} />}
-        description="多引擎威胁检测管线：IDS 规则、AV 特征、特征库版本与检测引擎的统一管理。"
+        description="多引擎威胁检测管线：IDS 规则、AV 特征、应用特征、特征库版本与检测引擎的统一管理。"
         meta={
           <div className="flex flex-wrap items-center gap-2 text-caption text-ink-3">
             <Tag tone="outline">GET /api/v1/detection</Tag>
@@ -78,6 +81,7 @@ export default function DetectionPage() {
               <>
                 <Tag tone="cyan">IPS 特征库 {sig.ids ?? '—'}</Tag>
                 <Tag tone="gold">AV 特征库 {sig.av ?? '—'}</Tag>
+                <Tag tone="ok">应用特征库 {sig.app ?? '—'}</Tag>
               </>
             ) : null}
           </div>
@@ -105,7 +109,7 @@ export default function DetectionPage() {
         <OpsErrorBanner error={summaryQuery.error} fallback="检测概览加载失败" onRetry={() => void summaryQuery.refetch()} />
       ) : null}
 
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         <StatCard
           label="IDS 规则"
           value={ids?.total ?? '—'}
@@ -125,6 +129,16 @@ export default function DetectionPage() {
           loading={summaryQuery.isLoading}
           hint={av ? `已启用 ${av.enabled ?? 0} · 内置 ${av.builtin ?? 0} · 自定义 ${av.custom ?? 0}` : undefined}
           onClick={() => goTab('av')}
+        />
+        <StatCard
+          label="应用特征"
+          value={app?.total ?? '—'}
+          unit="条"
+          icon={<Network size={16} />}
+          tone="ok"
+          loading={summaryQuery.isLoading}
+          hint={app ? `已启用 ${app.enabled ?? 0} · 内置 ${app.builtin ?? 0} · 自定义 ${app.custom ?? 0}` : undefined}
+          onClick={() => goTab('app')}
         />
         <StatCard
           label="已扫描文件"
@@ -161,6 +175,10 @@ export default function DetectionPage() {
             AV 特征
             {av ? <Badge count={av.total} tone="gold" /> : null}
           </TabsTrigger>
+          <TabsTrigger value="app">
+            应用特征
+            {app ? <Badge count={app.total} tone="ok" /> : null}
+          </TabsTrigger>
           <TabsTrigger value="upgrade">
             特征库升级
           </TabsTrigger>
@@ -190,7 +208,7 @@ export default function DetectionPage() {
                 <OpsErrorBanner error={summaryQuery.error} fallback="检测概览加载失败" onRetry={() => void summaryQuery.refetch()} />
               ) : summary ? (
                 <div className="space-y-4">
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                     <div className="rounded-md border border-line-1 bg-bg-1 p-3">
                       <div className="mb-2 flex items-center justify-between">
                         <span className="flex items-center gap-1.5 text-small font-medium text-ink-1">
@@ -205,6 +223,25 @@ export default function DetectionPage() {
                         <span>已启用 <span className="font-mono text-ok">{ids?.enabled ?? 0}</span></span>
                         <span>内置 <span className="font-mono text-ink-1">{ids?.builtin ?? 0}</span></span>
                         <span>自定义 <span className="font-mono text-cyan-400">{ids?.custom ?? 0}</span></span>
+                      </div>
+                    </div>
+                    <div className="rounded-md border border-line-1 bg-bg-1 p-3">
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="flex items-center gap-1.5 text-small font-medium text-ink-1">
+                          <Network size={14} className="text-ok" /> 应用特征
+                        </span>
+                        <Button variant="ghost" size="sm" onClick={() => goTab('app')}>
+                          管理
+                        </Button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-caption text-ink-2">
+                        <span>总数 <span className="font-mono text-ink-1">{app?.total ?? 0}</span></span>
+                        <span>已启用 <span className="font-mono text-ok">{app?.enabled ?? 0}</span></span>
+                        <span>内置 <span className="font-mono text-ink-1">{app?.builtin ?? 0}</span></span>
+                        <span>自定义 <span className="font-mono text-cyan-400">{app?.custom ?? 0}</span></span>
+                      </div>
+                      <div className="mt-2 text-caption text-ink-3">
+                        当前版本 <span className="font-mono text-ink-2">{sig?.app ?? '—'}</span>
                       </div>
                     </div>
                     <div className="rounded-md border border-line-1 bg-bg-1 p-3">
@@ -228,15 +265,21 @@ export default function DetectionPage() {
                     <div className="mb-2 text-small font-medium text-ink-1">文件扫描判定</div>
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {[
-                        { label: '恶意', value: files?.malicious ?? 0, cls: 'text-sev-critical' },
-                        { label: '可疑', value: files?.suspicious ?? 0, cls: 'text-sev-high' },
-                        { label: '安全', value: files?.clean ?? 0, cls: 'text-ok' },
-                        { label: '未扫描', value: files?.unscanned ?? 0, cls: 'text-ink-2' },
+                        { label: '恶意', verdict: 'malicious', value: files?.malicious ?? 0, cls: 'text-sev-critical' },
+                        { label: '可疑', verdict: 'suspicious', value: files?.suspicious ?? 0, cls: 'text-sev-high' },
+                        { label: '安全', verdict: 'clean', value: files?.clean ?? 0, cls: 'text-ok' },
+                        { label: '未扫描', verdict: 'unscanned', value: files?.unscanned ?? 0, cls: 'text-ink-2' },
                       ].map((item) => (
-                        <div key={item.label} className="rounded-md border border-line-1 bg-bg-1 px-3 py-2">
+                        <button
+                          key={item.label}
+                          type="button"
+                          aria-label={`查看文件扫描判定：${item.label}`}
+                          onClick={() => navigate(`/capture?tab=files&av_verdict=${item.verdict}`)}
+                          className="w-full cursor-pointer rounded-md border border-line-1 bg-bg-1 px-3 py-2 text-left transition-colors hover:border-cyan-400/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400/60"
+                        >
                           <div className="text-caption text-ink-3">{item.label}</div>
                           <div className={`tj-nums font-mono text-h2 font-semibold ${item.cls}`}>{item.value}</div>
-                        </div>
+                        </button>
                       ))}
                     </div>
                     <div className="mt-2 text-caption text-ink-3">
@@ -256,6 +299,9 @@ export default function DetectionPage() {
                 </Button>
                 <Button variant="secondary" icon={<FileSearch size={14} />} onClick={() => goTab('av')}>
                   管理 AV 特征
+                </Button>
+                <Button variant="secondary" icon={<Network size={14} />} onClick={() => goTab('app')}>
+                  管理应用特征
                 </Button>
                 <Button variant="secondary" icon={<DatabaseZap size={14} />} onClick={() => goTab('upgrade')}>
                   查看特征库版本与升级
@@ -279,6 +325,9 @@ export default function DetectionPage() {
         </TabsContent>
         <TabsContent value="av" className="mt-4">
           <AvSignaturesTab />
+        </TabsContent>
+        <TabsContent value="app" className="mt-4">
+          <AppSignaturesTab />
         </TabsContent>
         <TabsContent value="upgrade" className="mt-4">
           <SignatureUpgradeTab initialAction={tab === 'upgrade' ? initialActionFromSearch() : null} />

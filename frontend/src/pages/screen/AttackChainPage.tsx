@@ -16,6 +16,7 @@ import {
 import { incidentsApi } from '@/api/ops/incidents';
 import { dashboardsApi } from '@/api/ops/dashboards';
 import { KILL_CHAIN_PHASES } from '@/components/domain/KillChainRibbon';
+import { tacticLabel } from '@/components/domain/MitreBadge';
 import { SeverityBadge, normalizeSeverity, severityLabel } from '@/components/domain/SeverityBadge';
 import { Button } from '@/components/ui/Button';
 import { cn } from '@/lib/cn';
@@ -260,6 +261,41 @@ function EvidenceSection({ title, children }: { title: string; children: ReactNo
       </h3>
       {children}
     </section>
+  );
+}
+
+/**
+ * 节点详情的 ATT&CK 映射。技术、战术任一存在即可渲染；纯战术节点显示中文战术名，
+ * 同时保留后端返回的原始战术编号，避免只识别 T 编号时把无技术的战术节点整段隐藏。
+ */
+export function NodeMitreMapping({ mitre_tactic, mitre_technique }: { mitre_tactic?: string | null; mitre_technique?: string | null }) {
+  const tactic = (mitre_tactic ?? '').trim();
+  const technique = (mitre_technique ?? '').trim();
+  if (!tactic && !technique) return null;
+  const label = tacticLabel(tactic);
+  return (
+    <EvidenceSection title="MITRE ATT&CK 映射">
+      <div className="flex flex-wrap items-center gap-1.5" data-testid="attack-chain-node-mitre">
+        {technique ? (
+          <span
+            className="inline-flex h-6 items-center gap-1 rounded-sm border border-[color-mix(in_srgb,var(--tj-simulated)_38%,transparent)] bg-[color-mix(in_srgb,var(--tj-simulated)_10%,transparent)] px-1.5 font-mono text-[10px] text-simulated"
+            title="MITRE ATT&CK 技术"
+          >
+            <Crosshair size={10} aria-hidden />
+            {technique}
+          </span>
+        ) : null}
+        {tactic ? (
+          <span
+            className="inline-flex h-6 items-center gap-1 rounded-sm border border-[color-mix(in_srgb,var(--tj-gold-500)_38%,transparent)] bg-[color-mix(in_srgb,var(--tj-gold-500)_9%,transparent)] px-1.5 font-mono text-[10px] text-gold-500"
+            title="MITRE ATT&CK 战术"
+          >
+            <span>{label}</span>
+            {label !== tactic ? <span className="text-[9px] opacity-70">{tactic}</span> : null}
+          </span>
+        ) : null}
+      </div>
+    </EvidenceSection>
   );
 }
 
@@ -1379,29 +1415,10 @@ export default function AttackChainPage() {
                     ) : null}
                   </div>
                   <div className="tj-screen-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
-                    {selectedNode.mitre_tactic || selectedNode.mitre_technique ? (
-                      <EvidenceSection title="MITRE ATT&CK 映射">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {selectedNode.mitre_technique ? (
-                            <span
-            className="inline-flex h-6 items-center gap-1 rounded-sm border border-[color-mix(in_srgb,var(--tj-simulated)_38%,transparent)] bg-[color-mix(in_srgb,var(--tj-simulated)_10%,transparent)] px-1.5 font-mono text-[10px] text-simulated"
-                              title="MITRE ATT&CK 技术"
-                            >
-                              <Crosshair size={10} aria-hidden />
-                              {selectedNode.mitre_technique}
-                            </span>
-                          ) : null}
-                          {selectedNode.mitre_tactic ? (
-                            <span
-                              className="inline-flex h-6 items-center rounded-sm border border-[color-mix(in_srgb,var(--tj-gold-500)_38%,transparent)] bg-[color-mix(in_srgb,var(--tj-gold-500)_9%,transparent)] px-1.5 font-mono text-[10px] text-gold-500"
-                              title="MITRE ATT&CK 战术"
-                            >
-                              {selectedNode.mitre_tactic}
-                            </span>
-                          ) : null}
-                        </div>
-                      </EvidenceSection>
-                    ) : null}
+                    <NodeMitreMapping
+                      mitre_tactic={selectedNode.mitre_tactic}
+                      mitre_technique={selectedNode.mitre_technique}
+                    />
 
                     <EvidenceSection title="关联对象">
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-caption">

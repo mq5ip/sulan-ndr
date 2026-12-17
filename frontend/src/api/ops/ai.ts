@@ -4,6 +4,7 @@ import { downloadFile } from './download';
 
 export type Rec = Record<string, any>;
 type Params = Record<string, string | number | boolean | null | undefined>;
+export type ReportDownloadFormat = 'md' | 'json' | 'docx' | 'pdf';
 
 export interface AiStreamDone {
   type: 'done';
@@ -97,7 +98,7 @@ export const aiApi = {
   createReport(body: Rec): Promise<Rec> { return api.post('/ai/reports', body); },
   getReport(id: number): Promise<Rec> { return api.get(`/ai/reports/${id}`); },
   deleteReport(id: number): Promise<void> { return api.delete(`/ai/reports/${id}`); },
-  downloadReport(id: number, format: 'md' | 'json', fallbackName?: string): Promise<string> {
+  downloadReport(id: number, format: ReportDownloadFormat, fallbackName?: string): Promise<string> {
     return downloadFile(`/ai/reports/${id}/download`, { format }, fallbackName ?? `report-${id}.${format}`);
   },
   usage(params: Params = {}): Promise<Rec> { return api.get('/ai/usage', params); },

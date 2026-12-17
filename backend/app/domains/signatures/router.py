@@ -48,7 +48,7 @@ logger = logging.getLogger("ndr.signatures.api")
 
 router = APIRouter(prefix="/signatures", tags=["signatures"])
 
-_KINDS = ("ips", "av")
+_KINDS = ("ips", "av", "app")
 _AUTH_TYPES = ("none", "bearer", "basic", "header")
 
 # Templates only: no default URL is shipped. Every template requires an explicit
@@ -136,8 +136,12 @@ def _kind_status(db, kind: str) -> dict:
     }
 
 
-def _versions(db) -> tuple[str, str]:
-    return get_version_setting(db, "ips"), get_version_setting(db, "av")
+def _versions(db) -> tuple[str, str, str]:
+    return (
+        get_version_setting(db, "ips"),
+        get_version_setting(db, "av"),
+        get_version_setting(db, "app"),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -187,6 +191,7 @@ def signature_status(db=Depends(get_db), _user: User = Depends(require_role("vie
     return {
         "ids": _kind_status(db, "ips"),
         "av": _kind_status(db, "av"),
+        "app": _kind_status(db, "app"),
         "active_packages": [package_to_dict(p) for p in active_packages],
         "sources": source_items,
         "builtin": builtin,
@@ -241,7 +246,7 @@ async def import_package(
     if kind is not None:
         kind = kind.strip().lower() or None
         if kind not in _KINDS:
-            raise ValidationAppError("kind 必须是 ips 或 av 之一", details=[{"field": "kind", "message": "kind 必须是 ips 或 av 之一"}])
+            raise ValidationAppError("kind 必须是 ips、av 或 app 之一", details=[{"field": "kind", "message": "kind 必须是 ips、av 或 app 之一"}])
     max_mb = int(get_setting(db, "upgrade.max_package_mb", 50) or 50)
     raw = await read_upload_bytes(file, max(1, max_mb) * 1024 * 1024)
     if not raw:
@@ -344,11 +349,12 @@ def activate(package_id: int, request: Request, db=Depends(get_db), user: User =
     )
     db.commit()
     db.refresh(pkg)
-    ids_version, av_version = _versions(db)
+    ids_version, av_version, app_version = _versions(db)
     return {
         "package": package_to_dict(pkg),
         "ids_version": ids_version,
         "av_version": av_version,
+        "app_version": app_version,
     }
 
 
@@ -370,11 +376,12 @@ def rollback(package_id: int, request: Request, db=Depends(get_db), user: User =
     )
     db.commit()
     db.refresh(target)
-    ids_version, av_version = _versions(db)
+    ids_version, av_version, app_version = _versions(db)
     return {
         "package": package_to_dict(target),
         "ids_version": ids_version,
         "av_version": av_version,
+        "app_version": app_version,
         "rolled_back_package_id": pkg.id,
     }
 
@@ -455,8 +462,8 @@ def create_source(payload: UpgradeSourceCreate, request: Request, db=Depends(get
     if db.scalar(select(UpgradeSource.id).where(UpgradeSource.name == name)) is not None:
         raise ConflictError("升级源名称已存在", details={"reason": "name_exists", "field": "name"})
     kind = (payload.kind or "all").strip().lower()
-    if kind not in ("ips", "av", "all"):
-        raise ValidationAppError("kind 必须是 ips/av/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/all 之一"}])
+    if kind not in (*_KINDS, "all"):
+        raise ValidationAppError("kind 必须是 ips/av/app/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/app/all 之一"}])
     url, http_used = _validate_url(db, payload.url, "url")
     if not url:
         raise ValidationAppError("url 不能为空", details=[{"field": "url", "message": "url 不能为空"}])
@@ -597,8 +604,8 @@ def update_source(source_id: int, payload: UpgradeSourceUpdate, request: Request
             changed.append("name")
     if "kind" in data:
         kind = (data["kind"] or "").strip().lower()
-        if kind not in ("ips", "av", "all"):
-            raise ValidationAppError("kind 必须是 ips/av/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/all 之一"}])
+        if kind not in (*_KINDS, "all"):
+            raise ValidationAppError("kind 必须是 ips/av/app/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/app/all 之一"}])
         src.kind = kind
         changed.append("kind")
     if "url" in data:
@@ -777,7 +784,7 @@ def restore_builtin(
 ):
     normalized = (kind or "").strip().lower()
     if normalized not in _KINDS:
-        raise ValidationAppError("kind 必须是 ips 或 av 之一", details=[{"field": "kind", "message": "kind 必须是 ips 或 av 之一"}])
+        raise ValidationAppError("kind 必须是 ips、av 或 app 之一", details=[{"field": "kind", "message": "kind 必须是 ips、av 或 app 之一"}])
     result = restore_builtin_package(db, normalized, actor_label=user.username)
     pkg = result["package"]
     write_audit(
@@ -796,12 +803,13 @@ def restore_builtin(
     )
     db.commit()
     db.refresh(pkg)
-    ids_version, av_version = _versions(db)
+    ids_version, av_version, app_version = _versions(db)
     return {
         "kind": normalized,
         "package": package_to_dict(pkg),
         "ids_version": ids_version,
         "av_version": av_version,
+        "app_version": app_version,
         "already_active": bool(result["already_active"]),
         "builtin": builtin_status(db, normalized),
     }

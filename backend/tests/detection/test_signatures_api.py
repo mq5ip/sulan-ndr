@@ -153,9 +153,13 @@ def test_status_and_builtin_packages(client, viewer_headers, analyst_headers):
     assert body["av"]["version"] == "1.0.0-builtin"
     assert body["av"]["rule_count"] >= 30
     assert body["av"]["package_id"]
-    assert len(body["active_packages"]) == 2
+    assert body["app"]["version"] == "1.0.0-builtin"
+    assert body["app"]["rule_count"] == 93
+    assert body["app"]["package_id"]
+    assert body["app"]["activated_at"]
+    assert len(body["active_packages"]) == 3
     kinds = {p["kind"] for p in body["active_packages"]}
-    assert kinds == {"ips", "av"}
+    assert kinds == {"ips", "av", "app"}
     for p in body["active_packages"]:
         assert p["status"] == "active"
         assert p["source"] == "builtin"
@@ -166,13 +170,13 @@ def test_status_and_builtin_packages(client, viewer_headers, analyst_headers):
     pkgs = client.get(API + "/packages", headers=viewer_headers)
     assert pkgs.status_code == 200, pkgs.text
     pb = pkgs.json()
-    assert pb["total"] >= 2 and pb["page"] == 1
+    assert pb["total"] >= 3 and pb["page"] == 1
     for p in pb["items"]:
         assert "file_path" not in p
     av_list = client.get(API + "/packages", params={"kind": "av"}, headers=viewer_headers).json()
     assert av_list["total"] == 1 and av_list["items"][0]["kind"] == "av"
     act_list = client.get(API + "/packages", params={"status": "active", "source": "builtin"}, headers=viewer_headers).json()
-    assert act_list["total"] == 2
+    assert act_list["total"] == 3
 
     active_ips = next(p for p in body["active_packages"] if p["kind"] == "ips")
     detail = client.get(API + "/packages/" + str(active_ips["id"]), headers=viewer_headers)
@@ -274,6 +278,7 @@ def test_activate_and_rollback_restores_rules(client, db_session, admin_headers,
     assert ab["package"]["id"] == pkg_id and ab["package"]["status"] == "active"
     assert ab["ids_version"] == "2.0.0-act"
     assert ab["av_version"] == "1.0.0-builtin"
+    assert ab["app_version"] == "1.0.0-builtin"
     assert "file_path" not in ab["package"]
 
     st = client.get(API + "/status", headers=admin_headers).json()
@@ -307,6 +312,7 @@ def test_activate_and_rollback_restores_rules(client, db_session, admin_headers,
     assert rbb["package"]["id"] == builtin_id and rbb["package"]["status"] == "active"
     assert rbb["ids_version"] == "1.0.0-builtin"
     assert rbb["av_version"] == "1.0.0-builtin"
+    assert rbb["app_version"] == "1.0.0-builtin"
 
     v2_after = client.get(API + "/packages/" + str(pkg_id), headers=admin_headers).json()
     assert v2_after["status"] == "rolled_back"

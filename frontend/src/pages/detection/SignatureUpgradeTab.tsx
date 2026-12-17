@@ -5,6 +5,7 @@ import {
   ArrowUpCircle,
   Download,
   History,
+  Network,
   Pencil,
   Play,
   Plus,
@@ -51,7 +52,7 @@ import type {
   UpgradeSource,
 } from '@/types/ops';
 
-const KIND_LABEL: Record<string, string> = { ips: 'IPS 入侵防御', av: 'AV 病毒库', all: '全部' };
+const KIND_LABEL: Record<string, string> = { ips: 'IPS 入侵防御', av: 'AV 病毒库', app: '应用特征', all: '全部（IPS/AV/应用）' };
 
 function kindLabel(kind?: string | null): string {
   return kind ? KIND_LABEL[kind] ?? kind : '—';
@@ -173,7 +174,7 @@ function ImportPackageModal({ open, onOpenChange, onDone }: { open: boolean; onO
     setBusy(true);
     setError(null);
     try {
-      const pkg = await signaturesApi.importPackage(file, kind === 'ips' || kind === 'av' ? kind : undefined);
+      const pkg = await signaturesApi.importPackage(file, kind === 'ips' || kind === 'av' || kind === 'app' ? kind : undefined);
       toast.success(`离线包 ${pkg.version ? `v${pkg.version} ` : ''}已导入（状态：${pkg.status}），激活后生效`, { title: '导入成功' });
       onDone();
       onOpenChange(false);
@@ -231,6 +232,7 @@ function ImportPackageModal({ open, onOpenChange, onDone }: { open: boolean; onO
             <option value="">自动判定</option>
             <option value="ips">IPS 入侵防御规则</option>
             <option value="av">AV 病毒库</option>
+            <option value="app">应用特征库</option>
           </Select>
         </Field>
         <Banner tone="info">离线导入与激活均需管理员权限，并写入审计日志；校验失败（SIGNATURE_INVALID / CHECKSUM_MISMATCH）时不会产生任何变更。</Banner>
@@ -390,9 +392,10 @@ function SourceModal({ open, onOpenChange, source, onSaved }: { open: boolean; o
           </Field>
           <Field label="特征类型" required htmlFor="src-kind" error={errors.kind}>
             <Select id="src-kind" value={form.kind} onChange={(e) => set('kind', e.target.value)} disabled={saving || isBuiltin}>
-              <option value="all">全部（IPS + AV）</option>
+              <option value="all">全部（IPS + AV + 应用）</option>
               <option value="ips">IPS 入侵防御</option>
               <option value="av">AV 病毒库</option>
+              <option value="app">应用特征</option>
             </Select>
           </Field>
         </div>
@@ -452,10 +455,10 @@ function RunUpgradeModal({
   open: boolean;
   onOpenChange: (o: boolean) => void;
   sources: UpgradeSource[];
-  defaultKind: 'ips' | 'av';
+  defaultKind: 'ips' | 'av' | 'app';
   onDone: (historyId?: number) => void;
 }) {
-  const [kind, setKind] = useState<'ips' | 'av'>(defaultKind);
+  const [kind, setKind] = useState<'ips' | 'av' | 'app'>(defaultKind);
   const [sourceId, setSourceId] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -511,13 +514,14 @@ function RunUpgradeModal({
             id="up-kind"
             value={kind}
             onChange={(e) => {
-              setKind(e.target.value === 'av' ? 'av' : 'ips');
+              setKind(e.target.value === 'av' ? 'av' : e.target.value === 'app' ? 'app' : 'ips');
               setSourceId('');
             }}
             disabled={busy}
           >
             <option value="ips">IPS 入侵防御</option>
             <option value="av">AV 病毒库</option>
+            <option value="app">应用特征</option>
           </Select>
         </Field>
         <Field label="升级源" htmlFor="up-source" hint={candidates.length === 0 ? '没有匹配的已启用升级源；将尝试由系统默认计划选择，如失败请先配置升级源。' : '留空由服务端自动选择已启用的来源'}>
@@ -554,7 +558,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
 
   const [importOpen, setImportOpen] = useState(false);
   const [runOpen, setRunOpen] = useState(false);
-  const [runKind, setRunKind] = useState<'ips' | 'av'>('ips');
+  const [runKind, setRunKind] = useState<'ips' | 'av' | 'app'>('ips');
   const [pkgDetailId, setPkgDetailId] = useState<number | null>(null);
   const [histDetailId, setHistDetailId] = useState<number | null>(null);
   const [sourceForm, setSourceForm] = useState<{ open: boolean; source: UpgradeSource | null }>({ open: false, source: null });
@@ -566,7 +570,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
   const [testResults, setTestResults] = useState<Record<number, { ok: boolean; message: string }>>({});
   const [checkResult, setCheckResult] = useState<UpgradeCheckResponse | null>(null);
   const [checking, setChecking] = useState(false);
-  const [restoreConfirm, setRestoreConfirm] = useState<'ips' | 'av' | null>(null);
+  const [restoreConfirm, setRestoreConfirm] = useState<'ips' | 'av' | 'app' | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [autoDraft, setAutoDraft] = useState<{ enabled: boolean; interval: string }>({ enabled: true, interval: '360' });
   const [autoSaving, setAutoSaving] = useState(false);
@@ -718,7 +722,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
     try {
       const kind = restoreConfirm;
       const res = await signaturesApi.restoreBuiltin(kind);
-      const version = kind === 'ips' ? res.ids_version : res.av_version;
+      const version = kind === 'ips' ? res.ids_version : kind === 'app' ? res.app_version : res.av_version;
       toast.success(
         res.already_active ? `${kindLabel(kind)} 内置特征库当前已生效` : `已恢复内置 ${kindLabel(kind)} 特征库${version ? ` · v${version}` : ''}`,
         { title: '已恢复内置库' }
@@ -734,7 +738,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
 
   const sources = useMemo(() => sourcesQuery.data?.items ?? [], [sourcesQuery.data]);
 
-  const openRun = (kind: 'ips' | 'av') => {
+  const openRun = (kind: 'ips' | 'av' | 'app') => {
     setRunKind(kind);
     setRunOpen(true);
   };
@@ -802,7 +806,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
   /* ---------------- 列定义 ---------------- */
   const pkgColumns: DataTableColumn<SignaturePackage>[] = [
     { id: 'id', header: 'ID', accessor: 'id', width: '64px', cell: (r) => <span className="font-mono text-caption text-ink-3">#{r.id}</span> },
-    { id: 'kind', header: '类型', accessor: 'kind', width: '96px', cell: (r) => <Tag tone={r.kind === 'av' ? 'purple' : 'cyan'}>{r.kind === 'av' ? 'AV' : r.kind === 'ips' ? 'IPS' : r.kind}</Tag> },
+    { id: 'kind', header: '类型', accessor: 'kind', width: '96px', cell: (r) => <Tag tone={r.kind === 'app' ? 'ok' : r.kind === 'av' ? 'purple' : 'cyan'}>{r.kind === 'app' ? 'APP' : r.kind === 'av' ? 'AV' : r.kind === 'ips' ? 'IPS' : r.kind}</Tag> },
     { id: 'version', header: '版本', accessor: 'version', cell: (r) => <span className="font-mono text-ink-1">{r.version}</span> },
     { id: 'rule_count', header: '规则数', accessor: 'rule_count', width: '84px', align: 'right', cell: (r) => <span className="tj-nums font-mono text-ink-2">{r.rule_count ?? '—'}</span> },
     {
@@ -921,7 +925,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
 
   const histColumns: DataTableColumn<UpgradeHistoryItem>[] = [
     { id: 'id', header: 'ID', accessor: 'id', width: '64px', cell: (r) => <span className="font-mono text-caption text-ink-3">#{r.id}</span> },
-    { id: 'kind', header: '类型', accessor: 'kind', width: '80px', cell: (r) => <Tag tone={r.kind === 'av' ? 'purple' : 'cyan'}>{r.kind ? (r.kind === 'av' ? 'AV' : r.kind === 'ips' ? 'IPS' : r.kind) : '—'}</Tag> },
+    { id: 'kind', header: '类型', accessor: 'kind', width: '80px', cell: (r) => <Tag tone={r.kind === 'app' ? 'ok' : r.kind === 'av' ? 'purple' : 'cyan'}>{r.kind ? (r.kind === 'app' ? 'APP' : r.kind === 'av' ? 'AV' : r.kind === 'ips' ? 'IPS' : r.kind) : '—'}</Tag> },
     { id: 'action', header: '动作', accessor: 'action', width: '92px', cell: (r) => <span className="text-caption text-ink-2">{r.action || 'upgrade'}</span> },
     {
       id: 'status',
@@ -948,7 +952,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
   ];
 
   /* ---------------- 状态卡片 ---------------- */
-  const renderKindState = (title: string, state: SignatureKindState | undefined, kind: 'ips' | 'av', builtin: BuiltinSignatureState | undefined, icon: React.ReactNode, tone: 'cyan' | 'gold') => (
+  const renderKindState = (title: string, state: SignatureKindState | undefined, kind: 'ips' | 'av' | 'app', builtin: BuiltinSignatureState | undefined, icon: React.ReactNode, tone: 'cyan' | 'gold' | 'ok') => (
     <SectionCard
       title={title}
       tone={tone === 'gold' ? 'gold' : 'default'}
@@ -971,7 +975,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
       ) : (
         <div className="space-y-3" data-testid={`sig-kind-state-${kind}`}>
           <div className="flex items-start gap-4">
-            <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-md ${tone === 'gold' ? 'bg-gold-soft text-gold-500' : 'bg-cyan-soft text-cyan-400'}`}>{icon}</div>
+            <div className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-md ${tone === 'gold' ? 'bg-gold-soft text-gold-500' : tone === 'ok' ? 'bg-cyan-soft text-ok' : 'bg-cyan-soft text-cyan-400'}`}>{icon}</div>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-caption text-ink-3">当前生效版本</span>
@@ -1077,9 +1081,10 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
     <div className="space-y-4">
       {statusQuery.isError ? <OpsErrorBanner error={statusQuery.error} fallback="特征库状态加载失败" onRetry={() => void statusQuery.refetch()} /> : null}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-3">
         {renderKindState('IPS 入侵防御规则库', statusQuery.data?.ids, 'ips', statusQuery.data?.builtin?.ips, <RefreshCw size={20} />, 'cyan')}
         {renderKindState('AV 病毒特征库', statusQuery.data?.av, 'av', statusQuery.data?.builtin?.av, <History size={20} />, 'gold')}
+        {renderKindState('应用特征库', statusQuery.data?.app, 'app', statusQuery.data?.builtin?.app, <Network size={20} />, 'ok')}
       </div>
 
       {/* 联网升级与调度 */}
@@ -1322,7 +1327,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
       {/* 离线包 */}
       <SectionCard
         title="特征包（离线包）"
-        description="已导入的 IPS / AV 特征包；激活切换生效版本，回滚用于故障恢复"
+        description="已导入的 IPS / AV / 应用特征包；激活切换生效版本，回滚用于故障恢复"
         tone="gold"
         padding="sm"
         actions={
@@ -1331,6 +1336,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
               <option value="">全部类型</option>
               <option value="ips">IPS</option>
               <option value="av">AV</option>
+              <option value="app">应用</option>
             </Select>
             <Select aria-label="特征包状态筛选" className="w-[112px]" value={pkgStatus} onChange={(e) => { setPkgStatus(e.target.value); setPkgPage(1); }}>
               <option value="">全部状态</option>
@@ -1371,7 +1377,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
       {/* 升级源 */}
       <SectionCard
         title="升级源"
-        description="配置 IPS / AV 特征库的拉取来源、鉴权与自动更新计划"
+        description="配置 IPS / AV / 应用特征库的拉取来源、鉴权与自动更新计划"
         padding="sm"
         actions={
           <div className="flex flex-wrap items-center gap-2">
@@ -1416,6 +1422,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
               <option value="">全部类型</option>
               <option value="ips">IPS</option>
               <option value="av">AV</option>
+              <option value="app">应用</option>
             </Select>
             <Select aria-label="升级历史状态筛选" className="w-[112px]" value={histStatus} onChange={(e) => { setHistStatus(e.target.value); setHistPage(1); }}>
               <option value="">全部状态</option>

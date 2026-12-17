@@ -129,20 +129,14 @@ export interface ScreenKpiProps {
   icon?: ReactNode;
   color?: string;
   className?: string;
+  onClick?: () => void;
   'data-testid'?: string;
 }
 
-export function ScreenKpi({ label, value, unit, sub, icon, color = 'var(--tj-cyan-500)', className, 'data-testid': testId }: ScreenKpiProps) {
+export function ScreenKpi({ label, value, unit, sub, icon, color = 'var(--tj-cyan-500)', className, onClick, 'data-testid': testId }: ScreenKpiProps) {
   const style = { '--kpi': color } as CSSProperties;
-  return (
-    <div
-      style={style}
-      data-testid={testId}
-      className={cn(
-        'tj-screen-kpi relative flex min-w-0 flex-col overflow-hidden rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-2)_86%,transparent)] px-4 py-3',
-        className,
-      )}
-    >
+  const content = (
+    <>
       <span className="absolute inset-y-0 left-0 w-[2px] bg-[color:var(--kpi)]" aria-hidden />
       <div className="flex items-center justify-between gap-2">
         <span className="truncate text-caption tracking-[0.14em] text-ink-3">{label}</span>
@@ -160,6 +154,28 @@ export function ScreenKpi({ label, value, unit, sub, icon, color = 'var(--tj-cya
         {unit ? <span className="shrink-0 text-small text-ink-3">{unit}</span> : null}
       </div>
       {sub ? <div className="mt-2 truncate text-caption text-ink-3">{sub}</div> : null}
+    </>
+  );
+  const baseClass = cn(
+    'tj-screen-kpi relative flex min-w-0 flex-col overflow-hidden rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-2)_86%,transparent)] px-4 py-3',
+    className,
+  );
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        style={style}
+        data-testid={testId}
+        className={cn(baseClass, 'w-full cursor-pointer text-left transition-colors hover:border-line-2 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500')}
+      >
+        {content}
+      </button>
+    );
+  }
+  return (
+    <div style={style} data-testid={testId} className={baseClass}>
+      {content}
     </div>
   );
 }

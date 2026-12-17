@@ -45,6 +45,13 @@ from app.models.traffic import DnsRecord, Flow, RecoveredFile, TlsSession
 
 from . import rules as rules_mod
 from .chain import build_attack_chain, get_chain_for_incident, KILL_CHAIN_ORDER
+from .mitre import (
+    complete_mitre,
+    infer_incident_tactics,
+    infer_mitre,
+    merge_mitre_tactics,
+    resolve_alert_mitre,
+)
 from .schemas import (
     AlertCreate,
     AlertUpdate,
@@ -340,6 +347,15 @@ def _check_alert_refs(db: Session, payload: AlertCreate) -> None:
 def create_alert(db: Session, payload: AlertCreate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
     _check_alert_refs(db, payload)
     now = utcnow()
+    mitre_tactic, mitre_technique = complete_mitre(
+        payload.mitre_tactic, payload.mitre_technique,
+        alert_type=payload.alert_type or "manual",
+        kill_chain_phase=payload.kill_chain_phase,
+        title=payload.title,
+        description=payload.description,
+        tags=payload.tags,
+        evidence=payload.evidence,
+    )
     alert = Alert(
         alert_uid=generate_alert_uid(),
         title=payload.title,
@@ -362,8 +378,8 @@ def create_alert(db: Session, payload: AlertCreate, *, request: Any = None, user
         tls_session_id=payload.tls_session_id,
         file_id=payload.file_id,
         ioc_id=payload.ioc_id,
-        mitre_tactic=payload.mitre_tactic,
-        mitre_technique=payload.mitre_technique,
+        mitre_tactic=mitre_tactic,
+        mitre_technique=mitre_technique,
         kill_chain_phase=payload.kill_chain_phase,
         dedup_key=None,
         hit_count=1,
@@ -597,7 +613,8 @@ def escalate_alert(db: Session, alert_id: int, payload: EscalateRequest, *, requ
     else:
         severity = payload.severity or alert.severity or "medium"
         phases = [alert.kill_chain_phase] if alert.kill_chain_phase and alert.kill_chain_phase in _PHASE_RANK else []
-        tactics = [alert.mitre_tactic] if alert.mitre_tactic else []
+        effective_tactic, _ = _sync_alert_mitre(alert)
+        tactics = [effective_tactic] if effective_tactic else []
         incident = Incident(
             incident_uid=_next_incident_uid(db, now),
             title=((payload.title or alert.title or "安全事件")[:255]),
@@ -816,6 +833,25 @@ def _next_incident_uid(db: Session, now: datetime) -> str:
     return f"{prefix}{max_n + 1:04d}"
 
 
+def _incident_alerts(db: Session, incident_id: int) -> list[Alert]:
+    return list(
+        db.execute(
+            select(Alert).where(Alert.incident_id == incident_id)
+            .order_by(Alert.last_seen.desc(), Alert.id.desc())
+        ).scalars().all()
+    )
+
+
+def _sync_alert_mitre(alert: Alert) -> tuple[str | None, str | None]:
+    """Resolve an alert's effective MITRE fields and backfill missing columns."""
+    tactic, technique = resolve_alert_mitre(alert)
+    if tactic and not alert.mitre_tactic:
+        alert.mitre_tactic = tactic
+    if technique and not alert.mitre_technique:
+        alert.mitre_technique = technique
+    return tactic, technique
+
+
 def _recompute_incident(
     db: Session,
     incident: Incident,
@@ -851,12 +887,19 @@ def _recompute_incident(
             incident.kill_chain_phases = phases
         tactics: list[str] = []
         for a in alerts:
-            if a.mitre_tactic and a.mitre_tactic not in tactics:
-                tactics.append(a.mitre_tactic)
-        if tactics:
-            incident.mitre_tactics = tactics
+            tactic, _ = _sync_alert_mitre(a)
+            if tactic:
+                tactics.append(tactic)
+        merged_tactics = merge_mitre_tactics(list(incident.mitre_tactics or []), tactics)
+        if not merged_tactics:
+            merged_tactics = infer_incident_tactics(incident)
+        incident.mitre_tactics = merged_tactics
         if not keep_risk:
             incident.risk_score = _recompute_risk(incident.severity, len(alerts))
+    if not alerts and not (incident.mitre_tactics or []):
+        inferred_tactics = infer_incident_tactics(incident)
+        if inferred_tactics:
+            incident.mitre_tactics = inferred_tactics
     incident.updated_at = now
     db.flush()
 
@@ -997,6 +1040,7 @@ def get_incident(db: Session, incident_id: int) -> dict[str, Any]:
         alert_ids=alert_ids,
         comments_count=comments_count,
         latest_attack_chain=_latest_chain_summary(db, incident_id),
+        alerts=_incident_alerts(db, incident_id),
     )
 
 
@@ -1037,14 +1081,12 @@ def create_incident(db: Session, payload: IncidentCreate, *, request: Any = None
     firsts = [ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
     lasts = [ensure_utc(a.last_seen) or ensure_utc(a.first_seen) or ensure_utc(a.created_at) or now for a in alerts]
     phases: list[str] = []
-    tactics: list[str] = []
     for a in alerts:
         p = (a.kill_chain_phase or "").strip().lower()
         if p in _PHASE_RANK and p not in phases:
             phases.append(p)
-        if a.mitre_tactic and a.mitre_tactic not in tactics:
-            tactics.append(a.mitre_tactic)
     phases.sort(key=lambda p: _PHASE_RANK[p])
+    tactics = merge_mitre_tactics(*(resolve_alert_mitre(a)[0] for a in alerts))
     src_ip = payload.src_ip or next((a.src_ip for a in alerts if a.src_ip), None)
     dst_ip = payload.dst_ip or next((a.dst_ip for a in alerts if a.dst_ip), None)
     inc = Incident(
@@ -1103,7 +1145,7 @@ def create_incident(db: Session, payload: IncidentCreate, *, request: Any = None
     publish_after_commit(db, "incident.created", _incident_event_payload(inc))
     db.commit()
     db.refresh(inc)
-    return incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id), comments_count=0)
+    return incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id), comments_count=0, alerts=alerts)
 
 
 def update_incident(db: Session, incident_id: int, payload: IncidentUpdate, *, request: Any = None, user: Any = None) -> dict[str, Any]:
@@ -1200,7 +1242,13 @@ def update_incident(db: Session, incident_id: int, payload: IncidentUpdate, *, r
     db.refresh(inc)
     alert_ids = _incident_alert_ids(db, inc.id)
     comments_count = int(db.scalar(select(func.count()).select_from(IncidentComment).where(IncidentComment.incident_id == inc.id)) or 0)
-    return incident_to_dict(inc, alert_ids=alert_ids, comments_count=comments_count, latest_attack_chain=_latest_chain_summary(db, inc.id))
+    return incident_to_dict(
+        inc,
+        alert_ids=alert_ids,
+        comments_count=comments_count,
+        latest_attack_chain=_latest_chain_summary(db, inc.id),
+        alerts=_incident_alerts(db, inc.id),
+    )
 
 
 def delete_incident(db: Session, incident_id: int, *, request: Any = None, user: Any = None) -> None:
@@ -1379,7 +1427,7 @@ def link_incident_alerts(db: Session, incident_id: int, payload: IncidentAlertsR
         "linked": linked,
         "skipped": skipped,
         "alerts": [alert_to_dict(a) for a in alerts],
-        "incident": incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id)),
+        "incident": incident_to_dict(inc, alert_ids=_incident_alert_ids(db, inc.id), alerts=alerts),
     }
 
 
@@ -1685,10 +1733,19 @@ def _create_correlated_incident(
         [(a.kill_chain_phase or "").strip().lower() for a in cluster if a.kill_chain_phase in _PHASE_RANK],
         KILL_CHAIN_ORDER,
     )
-    tactics: list[str] = []
-    for a in cluster:
-        if a.mitre_tactic and a.mitre_tactic not in tactics:
-            tactics.append(a.mitre_tactic)
+    tactics = merge_mitre_tactics(*(resolve_alert_mitre(a)[0] for a in cluster))
+    if not tactics:
+        rule_tactic, _ = infer_mitre(
+            alert_type=rule.attack_type or rule.name,
+            title=rule.name,
+            description=rule.description,
+            tags=rule.mitre_stages,
+        )
+        stage_tactics = [
+            infer_mitre(kill_chain_phase=stage)[0]
+            for stage in (rule.mitre_stages or [])
+        ]
+        tactics = merge_mitre_tactics(rule_tactic, stage_tactics)
     asset_ids: list[int] = []
     for a in cluster:
         if a.asset_id and int(a.asset_id) not in asset_ids:

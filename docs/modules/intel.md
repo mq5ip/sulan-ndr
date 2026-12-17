@@ -168,5 +168,5 @@
   - `test_ioc_feed_parse.py`（8）：lines/hosts/ips/domains/urls 解析、自定义注释前缀与 sinkhole、指标推断、超限与非法格式、运行时拼装标准测试串过滤、空内容/BOM。
   - `test_ioc_sources_api.py`（6）：播种门控矩阵、播种幂等与运营字段保留、bootstrap 与调度门控（`NDR_INTEL_FEED_AUTO`）、CRUD/RBAC/过滤/审计/删除保留 IOC、出站校验 422、内置源 409 `BUILTIN_SOURCE` 限制。
   - `test_ioc_sources_sync.py`（10）：生命周期（创建/304/更新/停用/恢复/保留命中字段/删源保留 IOC）、冲突保留、失败与空 feed 不停用、超限原子失败、重定向/SSRF/大小/超时守卫、`/test` 只读与审计、并发 409 与 sync-all、到期调度与门控、测试串过滤不出现在结果、feed IOC 端到端 matcher 告警（flow + DNS）。
-- 既有 t6 用例 `backend/tests/domains/test_intel_*.py`、`backend/tests/domains/test_analytics_*.py` 保持全绿；表数相关断言已同步为 60 张（`tests/core/test_auth_captcha_2fa.py`、`tests/capture/test_tls_decrypt.py`、`deploy/tests/verify_deploy.sh`）。
+- 既有 t6 用例 `backend/tests/domains/test_intel_*.py`、`backend/tests/domains/test_analytics_*.py` 保持全绿；表数相关断言当时已同步为 60 张（`tests/core/test_auth_captcha_2fa.py`、`tests/capture/test_tls_decrypt.py`、`deploy/tests/verify_deploy.sh`）。2026-12-17 应用特征库新增 `app_signatures` 后，当前表数为 61（见 `CONTRACT_CHANGES.md`）。
 - 运行方式（测试全程不访问公网，使用本地 127.0.0.1 随机端口 HTTP 服务器）：`cd backend && PYTHONDONTWRITEBYTECODE=1 python -B -m pytest tests/intel tests/domains/test_intel_*.py -q -p no:cacheprovider`。

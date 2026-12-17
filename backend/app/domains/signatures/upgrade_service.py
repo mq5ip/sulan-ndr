@@ -346,7 +346,7 @@ def seed_builtin_sources(db, *, force: bool = False) -> dict:
 # start jobs
 # ---------------------------------------------------------------------------
 def _allowed_for_requested(kind: str) -> list[str]:
-    return ["ips", "av"] if kind == "all" else [kind]
+    return list(KINDS) if kind == "all" else [kind]
 
 
 def start_upgrade(
@@ -358,18 +358,18 @@ def start_upgrade(
     auto: bool = False,
 ) -> UpgradeHistory:
     kind = (kind or "all").strip().lower()
-    if kind not in ("ips", "av", "all"):
-        raise ValidationAppError("kind 必须是 ips/av/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/all 之一"}])
+    if kind not in (*KINDS, "all"):
+        raise ValidationAppError("kind 必须是 ips/av/app/all 之一", details=[{"field": "kind", "message": "kind 必须是 ips/av/app/all 之一"}])
     source: UpgradeSource | None = None
     if source_id is not None:
         source = db.get(UpgradeSource, int(source_id))
         if source is None:
             raise NotFoundError("升级源不存在", details={"source_id": source_id})
-        if source.kind in ("ips", "av"):
+        if source.kind in KINDS:
             kind = source.kind
     else:
         candidates = db.scalars(select(UpgradeSource).where(UpgradeSource.enabled == True)).all()  # noqa: E712
-        if kind in ("ips", "av"):
+        if kind in KINDS:
             candidates = [s for s in candidates if s.kind in (kind, "all")]
         if not candidates:
             raise ValidationAppError(
@@ -623,7 +623,7 @@ def _run_upgrade_job(history_id: int) -> None:
             sources = [source] if source is not None else []
         else:
             sources = list(db.scalars(select(UpgradeSource).where(UpgradeSource.enabled == True).order_by(UpgradeSource.id)).all())  # noqa: E712
-            if requested_kind in ("ips", "av"):
+            if requested_kind in KINDS:
                 sources = [s for s in sources if s.kind in (requested_kind, "all")]
         if not sources:
             errors.append("未配置可用的升级源，请先配置自定义或镜像 URL 后再触发升级")
@@ -634,7 +634,7 @@ def _run_upgrade_job(history_id: int) -> None:
         max_bytes = max(1, max_mb) * 1024 * 1024
         for source in sources:
             source_id = source.id
-            s_kind = source.kind if source.kind in ("ips", "av") else requested_kind
+            s_kind = source.kind if source.kind in KINDS else requested_kind
             allowed = _allowed_for_requested(s_kind)
             src_ok = True
             try:

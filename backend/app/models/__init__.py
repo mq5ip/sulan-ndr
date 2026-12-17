@@ -20,7 +20,7 @@ from .incident import (
     IncidentComment, IncidentTimeline,
 )
 from .intel import IntelCache, IntelProvider, IntelQuery, Ioc, IocSource, SandboxSubmission
-from .signature import AvSignature, IdsRule, SignaturePackage, UpgradeHistory, UpgradeSource
+from .signature import AppSignature, AvSignature, IdsRule, SignaturePackage, UpgradeHistory, UpgradeSource
 from .response import (
     FirewallDevice, ResponseAction, ResponseActionLog, ResponsePolicy,
 )
@@ -52,7 +52,7 @@ __all__ = [
     # intel
     "Ioc", "IocSource", "IntelProvider", "IntelCache", "IntelQuery", "SandboxSubmission",
     # signatures
-    "IdsRule", "AvSignature", "SignaturePackage", "UpgradeSource", "UpgradeHistory",
+    "IdsRule", "AvSignature", "AppSignature", "SignaturePackage", "UpgradeSource", "UpgradeHistory",
     # response
     "FirewallDevice", "ResponsePolicy", "ResponseAction", "ResponseActionLog",
     # notification

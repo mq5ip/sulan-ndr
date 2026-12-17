@@ -62,6 +62,7 @@ export const routes: RouteObject[] = [
       { index: true, element: <Navigate to="/dashboard" replace /> },
       ...consoleRoutes.map(toRouteObject),
       { path: '/broadcasts', element: <Navigate to="/notifications?tab=broadcasts" replace /> },
+      { path: '/traffic', element: <Navigate to="/search?scope=flows" replace /> },
     ],
   },
   {

@@ -412,7 +412,7 @@ def test_builtin_registry_and_seed_idempotent(db_session):
     specs = adapters.builtin_specs()
     assert len(specs) >= 2
     kinds = {s["kind"] for s in specs}
-    assert {"ips", "av"}.issubset(kinds)
+    assert {"ips", "av", "app"}.issubset(kinds)
     for spec in specs:
         assert spec["url"].startswith("https://")
         assert spec["adapter"] in adapters.ADAPTERS
@@ -489,8 +489,8 @@ def test_builtin_source_api_fields_protection_and_restore(client, admin_headers,
     r = client.post(API + "/upgrade-sources/builtin/restore", headers=admin_headers)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["seeded"] == 2 and body["existing"] == 0 and body["skipped"] is False
-    assert {s["key"] for s in body["sources"]} == {"et_open_ips", "urlhaus_domains_av"}
+    assert body["seeded"] == 3 and body["existing"] == 0 and body["skipped"] is False
+    assert {s["key"] for s in body["sources"]} == {"et_open_ips", "urlhaus_domains_av", "abusech_ja3_app"}
     audit = db_session.scalar(select(AuditLog).where(AuditLog.action == "signatures.source.seed_builtin").order_by(AuditLog.id.desc()).limit(1))
     assert audit is not None and audit.outcome == "success"
 
@@ -498,7 +498,7 @@ def test_builtin_source_api_fields_protection_and_restore(client, admin_headers,
     assert r.status_code == 200
     items = r.json()["items"]
     by_key = {i["builtin_key"]: i for i in items if i.get("is_builtin")}
-    assert set(by_key) == {"et_open_ips", "urlhaus_domains_av"}
+    assert set(by_key) == {"et_open_ips", "urlhaus_domains_av", "abusech_ja3_app"}
     et = by_key["et_open_ips"]
     assert et["source_kind"] == "builtin" and et["target_kind"] == "ips" and et["adapter"] == "et_open"
     assert et["display_name"] and et["url"] == adapters.ET_OPEN_URL and et["kind"] == "ips"
@@ -506,12 +506,15 @@ def test_builtin_source_api_fields_protection_and_restore(client, admin_headers,
     assert et["enabled"] is True and et["auto_update"] is True and 60 <= et["interval_minutes"] <= 10080
     av = by_key["urlhaus_domains_av"]
     assert av["adapter"] == "urlhaus_domains" and av["target_kind"] == "av" and av["kind"] == "av"
+    app = by_key["abusech_ja3_app"]
+    assert app["adapter"] == "abusech_ja3" and app["target_kind"] == "app" and app["kind"] == "app"
+    assert app["url"] == adapters.ABUSECH_JA3_URL and app["is_builtin"] is True
 
     st = client.get(API + "/status", headers=viewer_headers).json()
-    assert st["source_count"] == 2 and st["builtin_source_count"] == 2 and st["custom_source_count"] == 0
-    assert st["auto_upgrade"]["builtin_source_count"] == 2
+    assert st["source_count"] == 3 and st["builtin_source_count"] == 3 and st["custom_source_count"] == 0
+    assert st["auto_upgrade"]["builtin_source_count"] == 3
     status_sources = {s["builtin_key"]: s for s in st["sources"] if s.get("builtin_key")}
-    assert set(status_sources) == {"et_open_ips", "urlhaus_domains_av"}
+    assert set(status_sources) == {"et_open_ips", "urlhaus_domains_av", "abusech_ja3_app"}
     assert status_sources["et_open_ips"]["is_builtin"] is True
     assert st["builtin"]["ips"]["source"] == "builtin" and st["builtin"]["ips"]["active"] is True
     assert st["builtin"]["av"]["source"] == "builtin" and st["builtin"]["av"]["active"] is True
@@ -550,7 +553,7 @@ def test_builtin_source_api_fields_protection_and_restore(client, admin_headers,
     assert r.status_code == 403
 
     r = client.post(API + "/upgrade-sources/builtin/restore", headers=admin_headers)
-    assert r.status_code == 200 and r.json()["seeded"] == 0 and r.json()["existing"] == 2
+    assert r.status_code == 200 and r.json()["seeded"] == 0 and r.json()["existing"] == 3
 
     # reserved builtin URLs cannot be claimed by custom sources
     r = client.post(API + "/upgrade-sources", headers=admin_headers, json={"name": "custom-reserved", "kind": "ips", "url": adapters.ET_OPEN_URL})
@@ -836,6 +839,95 @@ def test_upgrade_kind_filtering_and_rollback_on_partial_failure(client, admin_he
         pkgs = client.get(API + "/packages", headers=viewer_headers, params={"kind": "av", "page_size": 100}).json()["items"]
         assert not any(p["version"] == av_v2.version and p["status"] == "active" for p in pkgs)
         assert any(p["version"] == av_v1.version and p["status"] == "active" for p in pkgs)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 12. app kind: abuse.ch JA3 adapter source upgrade activates and rolls back
+# ---------------------------------------------------------------------------
+def test_app_adapter_upgrade_and_rollback(client, admin_headers, viewer_headers, db_session, monkeypatch):
+    _allow_local_resolution(monkeypatch)
+    _allow_http(db_session)
+    md5 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    body = (
+        "# synthetic local CSV fixture for abuse.ch JA3 conversion\n"
+        + md5 + ",2021-01-01 00:00:00,2021-02-01 00:00:00,Tofsee\n"
+    ).encode("utf-8")
+    routes = {"/ja3.csv": (200, body, {"Content-Type": "text/csv; charset=utf-8"})}
+    httpd, base = _start_server(routes)
+    try:
+        def _resolve(source):
+            if getattr(source, "url", "") == base + "/ja3.csv":
+                return adapters.ADAPTERS["abusech_ja3"]
+            return None
+
+        monkeypatch.setattr(adapters, "resolve_adapter", _resolve)
+        r = client.post(API + "/upgrade-sources", headers=admin_headers, json={
+            "name": "local-app-ja3", "kind": "app", "url": base + "/ja3.csv", "interval_minutes": 60,
+        })
+        assert r.status_code == 201, r.text
+        src = r.json()
+        sid = src["id"]
+        assert src["kind"] == "app" and src["target_kind"] == "app" and src["adapter"] is None
+
+        expected = adapters.convert_abusech_ja3(body)
+        assert expected.kind == "app" and len(expected.rules) == 94
+        probe_resp = client.post(API + "/upgrade-sources/" + str(sid) + "/test", headers=admin_headers)
+        assert probe_resp.status_code == 200, probe_resp.text
+        probe = probe_resp.json()
+        assert probe["ok"] is True and probe["http_status"] == 200
+        assert probe["adapter"] == "abusech_ja3" and probe["rules_count"] == 94
+        assert probe["version"] == expected.version and probe["rules_count"] == len(expected.rules)
+        assert probe["sha256"] == hashlib.sha256(expected.raw).hexdigest()
+        assert probe["summary"]["selected_ja3"] == 1 and probe["summary"]["builtin_rules"] == 93
+
+        r = client.post(API + "/upgrade/run", headers=admin_headers, json={"kind": "app", "source_id": sid})
+        assert r.status_code == 202, r.text
+        hist = _wait_history(client, viewer_headers, r.json()["history_id"])
+        assert hist["status"] == "success", hist
+        assert hist["kind"] == "app"
+        assert hist["from_version"] == "1.0.0-builtin" and hist["to_version"] == expected.version
+        assert hist["checksum"] == hashlib.sha256(expected.raw).hexdigest()
+        steps = hist["detail"]["steps"]
+        assert any(s.get("step") == "convert" and s.get("adapter") == "abusech_ja3" and s.get("rules_count") == 94 for s in steps)
+        assert any(s.get("step") == "activate" for s in steps)
+
+        st = client.get(API + "/status", headers=viewer_headers).json()
+        assert st["app"]["version"] == expected.version and st["app"]["rule_count"] == 94
+        active = [p for p in st["active_packages"] if p["kind"] == "app"]
+        assert len(active) == 1 and active[0]["version"] == expected.version and active[0]["source"] == "upgrade"
+        got = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "ja3-" + md5}).json()
+        assert got["total"] == 1
+        rule = got["items"][0]
+        assert rule["app_id"] == "ja3-" + md5 and rule["enabled"] is True and rule["is_builtin"] is True
+        assert rule["source"] == "upgrade" and rule["severity"] == "high" and rule["protocol"] == "tls"
+        assert rule["match"]["tls_ja3"] == [md5] and "abuse.ch" in rule["description"]
+        builtin_generic = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "app-0001"}).json()["items"]
+        assert any(it["app_id"] == "app-0001" and it["enabled"] is True for it in builtin_generic)
+        # the adapter package embeds the complete builtin baseline, so existing rules stay enabled but become upgrade-managed
+        older = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "app-0093"}).json()["items"]
+        assert any(it["app_id"] == "app-0093" and it["enabled"] is True and it["source"] == "upgrade" for it in older)
+
+        # idempotent second run: same feed is already_current and activation remains stable
+        r2 = client.post(API + "/upgrade/run", headers=admin_headers, json={"kind": "app", "source_id": sid})
+        assert r2.status_code == 202, r2.text
+        hist2 = _wait_history(client, viewer_headers, r2.json()["history_id"])
+        assert hist2["status"] == "success" and hist2["detail"]["applied"] == []
+        assert any(s.get("step") == "skip" and s.get("reason") == "already_current" for s in hist2["detail"]["steps"])
+
+        # rollback restores the builtin app baseline; downloaded JA3 rule is retained but disabled
+        rollback = client.post(API + "/packages/" + str(hist["package_id"]) + "/rollback", headers=admin_headers)
+        assert rollback.status_code == 200, rollback.text
+        rb = rollback.json()
+        assert rb["app_version"] == "1.0.0-builtin"
+        st2 = client.get(API + "/status", headers=viewer_headers).json()
+        assert st2["app"]["version"] == "1.0.0-builtin" and st2["app"]["rule_count"] == 93
+        after = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "ja3-" + md5}).json()["items"]
+        assert len(after) == 1 and after[0]["enabled"] is False
+        restored = client.get("/api/v1/detection/app-signatures", headers=viewer_headers, params={"q": "app-0001"}).json()["items"]
+        assert any(it["app_id"] == "app-0001" and it["enabled"] is True for it in restored)
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -2,7 +2,7 @@
 
 > 域代码：`backend/app/domains/ai/` ｜ 路由前缀：`/api/v1/ai` ｜ 模型：`ai_providers`、`ai_conversations`、`ai_messages`、`ai_insights`、`ai_reports`、`ai_usage`（`backend/app/models/ai.py`）｜ 测试：`backend/tests/ai/`
 
-本域提供 AI 研判（告警/告警上下文 -> 结构化判定与处置建议）、安全助手会话（非流式与 SSE 流式）、AI 报告生成（日报/周报/事件报告/自定义，Markdown/JSON 落盘）、用量统计，以及 OpenAI 兼容模型服务商管理与本地规则引擎降级。
+本域提供 AI 研判（告警/告警上下文 -> 结构化判定与处置建议）、安全助手会话（非流式与 SSE 流式）、AI 报告生成（日报/周报/事件报告/自定义，Markdown/JSON 落盘与 Word `.docx`/PDF 导出）、用量统计，以及 OpenAI 兼容模型服务商管理与本地规则引擎降级。
 
 核心原则：
 
@@ -21,7 +21,8 @@
 | `local_engine.py` | 本地规则引擎与启发式模板（洞察、建议、报告叙述、聊天兜底）。 |
 | `chat_service.py` | 会话/消息 CRUD（仅本人）、上下文预算截断（`ai.context_max_tokens`）、标题自动生成、非流式发送 `send_message`、流式准备 `prepare_stream_turn` 与 `stream_chat` SSE 生成器、`ai_usage` 记录。 |
 | `insight_service.py` | 洞察生成与 `input_hash` 缓存（`ai.insight_cache_ttl_seconds`）、远程 JSON 容错解析、失败/禁用降级、`AiInsight` 落库、`ai.insight` 事件与审计。 |
-| `report_service.py` | 报告创建（`daily`/`weekly`/`incident`/`custom`）、数据聚合与 KPI、本地/远程叙述、Markdown/JSON 渲染、落盘 `<data_dir>/reports/<report_uid>.md|json`、列表/详情/下载/删除、`ai.report` 事件与审计。 |
+| `report_service.py` | 报告创建（`daily`/`weekly`/`incident`/`custom`）、数据聚合与 KPI、本地/远程叙述、Markdown/JSON 渲染、落盘 `<data_dir>/reports/<report_uid>.md/.json/.docx/.pdf`、`available_formats`、Word/PDF 下载（缺失时按需重建）、列表/详情/下载/删除、`ai.report` 事件与审计。 |
+| `report_exporters.py` | 纯 Python 标准库导出：Markdown 块解析（标题/段落/列表/表格/建议标记）；DOCX 用 `zipfile` + WordprocessingML（标题/表格/列表/样式，建议章节高亮）；PDF 用 Type0 CJK（`STSong-Light`/`UniGB-UCS2-H`）+ ToUnicode CMap，A4 自动分页、表头跨页重复、长行换行、页眉页脚，不依赖系统字体，不新增生产依赖。 |
 | `usage_service.py` | 用量聚合 `get_usage`：`group_by` ∈ `day`/`provider`/`model`/`user`，admin 可看全部/按 `user_id` 过滤，非 admin 仅自己。 |
 | `schemas.py` | 请求体模型。 |
 | `router.py` | 路由装配（前缀 `/ai`，导出 `router`，14 条路径）。 |
@@ -124,9 +125,11 @@ POST /api/v1/ai/providers
 
 ## 6. 报告
 
-- `POST /ai/reports`（analyst+）：`report_type` ∈ `daily`（近 24h）/`weekly`（近 7d）/`incident`（必须 `ref_type`+`ref_id`）/`custom`（给定周期），`format` ∈ `markdown`/`json`；周期校验 `end > start` 且 ≤366 天。
+- `POST /ai/reports`（analyst+）：`report_type` ∈ `daily`（近 24h）/`weekly`（近 7d）/`incident`（必须 `ref_type`+`ref_id`）/`custom`（给定周期），`format` ∈ `markdown`（默认）/`json`/`docx`/`pdf`（经 `strip().lower()` 归一，非法值 422）；周期校验 `end > start` 且 ≤366 天。
 - 聚合告警、事件、攻击链、IOC 命中、响应动作与流量 KPI；叙述可走远程 Provider（隐私脱敏、仅输出 JSON 的指令），失败自动本地叙述并记入 `limitations`。
-- 落盘 `<data_dir>/reports/<report_uid>.md` 与 `.json`；`GET /ai/reports/{id}/download?format=md|json` 以附件下载；未完成（`status != ready`）下载/内容缺失 → 409 `CONFLICT`（`reason: report_not_ready`）。`DELETE /ai/reports/{id}` 同时删除落盘文件。
+- 成功生成时总是落盘 `<data_dir>/reports/<report_uid>.md`、`.json`、`.docx`、`.pdf` 四件，`file_path` 指向所选 `format`；序列化返回 `available_formats`（`status=ready` 且正文非空时为 `["md","json","docx","pdf"]`，否则 `[]`）。落盘 `OSError` 仅追加 `limitations` 并将 `file_path=null`，不影响报告 `ready`。
+- Word/PDF 导出包含 Markdown 全部九章（概览 KPI、概述与关键发现、告警统计与重点告警、安全事件、攻击链摘要、IOC/情报命中、响应处置动作、研判建议、局限与声明）；「研判建议」在 DOCX 用独立 `AdviceHeading` 样式与暖色底纹/红色边线，在 PDF 用红框逐条编号且跨页不截断。PDF 内嵌 ToUnicode CMap，中文可检索/复制、长行与表格单元格换行、表头跨页重复、页脚含总页数。
+- `GET /ai/reports/{id}/download?format=md|json|docx|pdf`（`markdown` 视为 `md`，默认 `md`）以附件下载，`Content-Disposition: attachment; filename="<report_uid>.<ext>"`；media type 见 `docs/API.md` §16.4。未完成（`status != ready`）下载 → 409 `CONFLICT`（`reason: report_not_ready`）；内容缺失 → 409（`reason: report_not_ready, format`）；docx/pdf 文件缺失或为空时从 `content_markdown` 按需重建并 best-effort 写回，导出失败 500 `EXPORT_FAILED`；`DELETE /ai/reports/{id}` 同时删除四类落盘文件。
 - 写 `ai_usage`（`request_type="report"`）、审计 `ai.report.create`/`ai.report.download`/`ai.report.delete`，发布 `ai.report` 事件（WS topic `ai`）。
 
 ## 7. 用量

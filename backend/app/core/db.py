@@ -205,6 +205,11 @@ def _ensure_schema_compat() -> None:
 
             Base.metadata.tables["ioc_sources"].create(bind=engine, checkfirst=True)
             logger.info("schema migration: created table ioc_sources")
+        if "app_signatures" not in table_names:
+            from app.models import Base
+
+            Base.metadata.tables["app_signatures"].create(bind=engine, checkfirst=True)
+            logger.info("schema migration: created table app_signatures")
         _ensure_perf_indexes(insp, table_names, bind=engine)
     except Exception:  # pragma: no cover - never block startup on migration probe
         logger.exception("schema compatibility check failed")

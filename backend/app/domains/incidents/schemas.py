@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.time import to_iso
+from .mitre import infer_incident_tactics, infer_mitre, merge_mitre_tactics, resolve_alert_mitre
 
 SEVERITY = Literal["critical", "high", "medium", "low", "info"]
 PRIORITY = Literal["critical", "high", "medium", "low"]
@@ -333,6 +334,7 @@ def _evidence_field(alert: Any, include: bool) -> Any:
 
 
 def alert_to_dict(alert: Any, *, include_evidence: bool = False) -> dict[str, Any]:
+    mitre_tactic, mitre_technique = resolve_alert_mitre(alert)
     data: dict[str, Any] = {
         "id": alert.id,
         "alert_uid": alert.alert_uid,
@@ -347,8 +349,8 @@ def alert_to_dict(alert: Any, *, include_evidence: bool = False) -> dict[str, An
         "rule_id": alert.rule_id,
         "rule_sid": alert.rule_sid,
         "av_signature_id": alert.av_signature_id,
-        "mitre_tactic": alert.mitre_tactic,
-        "mitre_technique": alert.mitre_technique,
+        "mitre_tactic": mitre_tactic,
+        "mitre_technique": mitre_technique,
         "kill_chain_phase": alert.kill_chain_phase,
         "src_ip": alert.src_ip,
         "src_port": alert.src_port,
@@ -386,6 +388,7 @@ def alert_to_dict(alert: Any, *, include_evidence: bool = False) -> dict[str, An
 
 
 def alert_summary(alert: Any) -> dict[str, Any]:
+    mitre_tactic, _ = resolve_alert_mitre(alert)
     return {
         "id": alert.id,
         "alert_uid": alert.alert_uid,
@@ -400,7 +403,7 @@ def alert_summary(alert: Any) -> dict[str, Any]:
         "asset_id": alert.asset_id,
         "incident_id": alert.incident_id,
         "kill_chain_phase": alert.kill_chain_phase,
-        "mitre_tactic": alert.mitre_tactic,
+        "mitre_tactic": mitre_tactic,
         "first_seen": _iso(alert.first_seen),
         "last_seen": _iso(alert.last_seen),
     }
@@ -412,7 +415,17 @@ def incident_to_dict(
     alert_ids: list[int] | None = None,
     comments_count: int | None = None,
     latest_attack_chain: dict[str, Any] | None = None,
+    alerts: list[Any] | None = None,
 ) -> dict[str, Any]:
+    # Stored values win; linked alerts fill gaps and also contribute new tactics.
+    # Only when both are empty do we infer from the incident's own metadata.
+    effective_tactics = merge_mitre_tactics(getattr(inc, "mitre_tactics", None))
+    if alerts:
+        effective_tactics = merge_mitre_tactics(
+            effective_tactics, [resolve_alert_mitre(alert)[0] for alert in alerts]
+        )
+    if not effective_tactics:
+        effective_tactics = infer_incident_tactics(inc)
     data: dict[str, Any] = {
         "id": inc.id,
         "incident_uid": inc.incident_uid,
@@ -426,7 +439,7 @@ def incident_to_dict(
         "attack_type": inc.attack_type,
         "attack_stage": inc.attack_stage,
         "kill_chain_phases": list(inc.kill_chain_phases or []),
-        "mitre_tactics": list(inc.mitre_tactics or []),
+        "mitre_tactics": effective_tactics,
         "src_ip": inc.src_ip,
         "dst_ip": inc.dst_ip,
         "affected_asset_ids": list(inc.affected_asset_ids or []),
@@ -498,6 +511,12 @@ def comment_to_dict(comment: Any) -> dict[str, Any]:
 
 
 def node_to_dict(node: Any) -> dict[str, Any]:
+    tactic = node.mitre_tactic
+    technique = node.mitre_technique
+    if not tactic and not technique:
+        # Chains persisted before the MITRE backfill keep NULL columns. Infer a
+        # tactic from the already stored phase instead of returning an empty UI.
+        tactic, technique = infer_mitre(kill_chain_phase=node.phase)
     return {
         "id": node.id,
         "chain_id": node.chain_id,
@@ -510,8 +529,8 @@ def node_to_dict(node: Any) -> dict[str, Any]:
         "timestamp": _iso(node.timestamp),
         "confidence": node.confidence,
         "is_inferred": bool(node.is_inferred),
-        "mitre_tactic": node.mitre_tactic,
-        "mitre_technique": node.mitre_technique,
+        "mitre_tactic": tactic,
+        "mitre_technique": technique,
         "evidence": dict(node.evidence or {}),
         "order_index": node.order_index,
         "created_at": _iso(node.created_at),

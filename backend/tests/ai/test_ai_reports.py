@@ -70,6 +70,7 @@ def test_daily_report_fallback_content_files_usage_audit_and_event(client, users
     assert b["report_uid"].startswith("RPT-")
     assert b["title"].startswith("每日安全报告 ")
     assert b["report_type"] == "daily" and b["format"] == "markdown" and b["status"] == "ready"
+    assert b["available_formats"] == ["md", "json", "docx", "pdf"]
     assert b["ref_type"] is None and b["ref_id"] is None
     assert b["period_start"].endswith("Z") and b["period_end"].endswith("Z")
     assert b["provider"] == "fallback" and b["model"] == "fallback"
@@ -104,9 +105,13 @@ def test_daily_report_fallback_content_files_usage_audit_and_event(client, users
 
     md_file = _reports_dir() / (b["report_uid"] + ".md")
     json_file = _reports_dir() / (b["report_uid"] + ".json")
-    assert md_file.exists() and json_file.exists()
+    docx_file = _reports_dir() / (b["report_uid"] + ".docx")
+    pdf_file = _reports_dir() / (b["report_uid"] + ".pdf")
+    assert md_file.exists() and json_file.exists() and docx_file.exists() and pdf_file.exists()
     assert md_file.read_text(encoding="utf-8") == md
     assert json.loads(json_file.read_text(encoding="utf-8")) == cj
+    assert docx_file.read_bytes()[:2] == b"PK"
+    assert pdf_file.read_bytes().startswith(b"%PDF-")
 
     usage = _usage_rows()
     assert len(usage) == 1
@@ -144,6 +149,8 @@ def test_weekly_custom_json_and_incident_reports(client, analyst_headers, db_ses
     assert w["content_json"]["title"] == "本周安全态势"
     assert (_reports_dir() / (w["report_uid"] + ".md")).exists()
     assert (_reports_dir() / (w["report_uid"] + ".json")).exists()
+    assert (_reports_dir() / (w["report_uid"] + ".docx")).exists()
+    assert (_reports_dir() / (w["report_uid"] + ".pdf")).exists()
 
     ps_custom = to_iso(now - timedelta(hours=6))
     pe_custom = to_iso(now - timedelta(hours=1))
@@ -193,7 +200,7 @@ def test_report_validation_listing_filters_and_delete(client, analyst_headers, v
     now = utcnow()
     cases = [
         {"report_type": "bogus"},
-        {"report_type": "daily", "format": "pdf"},
+        {"report_type": "daily", "format": "xml"},
         {"report_type": "daily", "prompt": 123},
         {"report_type": "daily", "prompt": "x" * 2001},
         {"report_type": "daily", "title": "x" * 256},
@@ -242,10 +249,12 @@ def test_report_validation_listing_filters_and_delete(client, analyst_headers, v
     rid = created[0]["id"]
     uid = created[0]["report_uid"]
     assert client.delete(R + "/" + str(rid), headers=viewer_headers).status_code == 403
+    for suffix in (".md", ".json", ".docx", ".pdf"):
+        assert (_reports_dir() / (uid + suffix)).exists(), suffix
     assert client.delete(R + "/" + str(rid), headers=analyst_headers).status_code == 204
     assert client.get(R + "/" + str(rid), headers=analyst_headers).status_code == 404
-    assert not (_reports_dir() / (uid + ".md")).exists()
-    assert not (_reports_dir() / (uid + ".json")).exists()
+    for suffix in (".md", ".json", ".docx", ".pdf"):
+        assert not (_reports_dir() / (uid + suffix)).exists(), suffix
     assert client.delete(R + "/999999", headers=analyst_headers).status_code == 404
     assert [a for a, _o, _t in audit_rows("ai.report.")].count("ai.report.delete") == 1
 
@@ -359,7 +368,22 @@ def test_report_download_formats_not_ready_and_listing(client, analyst_headers, 
     assert "attachment" in js.headers["content-disposition"] and uid + ".json" in js.headers["content-disposition"]
     assert json.loads(js.text) == rep["content_json"]
 
-    assert client.get(R + "/" + str(rid) + "/download?format=pdf", headers=analyst_headers).status_code == 422
+    docx = client.get(R + "/" + str(rid) + "/download?format=docx", headers=analyst_headers)
+    assert docx.status_code == 200, docx.text
+    assert docx.headers["content-type"].split(";")[0].strip() == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert "attachment" in docx.headers["content-disposition"] and uid + ".docx" in docx.headers["content-disposition"]
+    assert docx.content[:2] == b"PK"
+    assert docx.content == (_reports_dir() / (uid + ".docx")).read_bytes()
+
+    pdf = client.get(R + "/" + str(rid) + "/download?format=pdf", headers=analyst_headers)
+    assert pdf.status_code == 200, pdf.text
+    assert pdf.headers["content-type"].split(";")[0].strip() == "application/pdf"
+    assert "attachment" in pdf.headers["content-disposition"] and uid + ".pdf" in pdf.headers["content-disposition"]
+    assert pdf.content.startswith(b"%PDF-") and pdf.content.rstrip().endswith(b"%%EOF")
+    assert pdf.content == (_reports_dir() / (uid + ".pdf")).read_bytes()
+
+    for bad in ("xml", "exe", "html"):
+        assert client.get(R + "/" + str(rid) + "/download?format=" + bad, headers=analyst_headers).status_code == 422
     assert client.get(R + "/999999/download", headers=analyst_headers).status_code == 404
 
     # not-ready report cannot be downloaded
@@ -382,17 +406,18 @@ def test_report_download_formats_not_ready_and_listing(client, analyst_headers, 
     db_session.add(nr)
     db_session.commit()
     db_session.refresh(nr)
-    for fmt in ("md", "json"):
+    for fmt in ("md", "json", "docx", "pdf"):
         rr = client.get(R + "/" + str(nr.id) + "/download?format=" + fmt, headers=analyst_headers)
         assert rr.status_code == 409
         err = rr.json()["error"]
         assert err["code"] == "CONFLICT" and err["details"]["reason"] == "report_not_ready"
     detail = client.get(R + "/" + str(nr.id), headers=analyst_headers)
     assert detail.status_code == 200 and detail.json()["status"] == "generating"
+    assert detail.json()["available_formats"] == []
 
     # download audit rows
     downloads = [a for a, _o, _t in audit_rows("ai.report.") if a == "ai.report.download"]
-    assert len(downloads) == 3
+    assert len(downloads) == 5
 
 
 def test_report_generation_failure_recorded(client, analyst_headers, monkeypatch):
@@ -410,7 +435,10 @@ def test_report_generation_failure_recorded(client, analyst_headers, monkeypatch
     usage = _usage_rows()
     assert len(usage) == 1 and usage[0][0] == "report" and usage[0][4] is False
     assert ("ai.report.create", "failure", "user") in audit_rows("ai.report.")
-    dl = client.get(R + "/" + str(b["id"]) + "/download", headers=analyst_headers)
-    assert dl.status_code == 409 and dl.json()["error"]["details"]["reason"] == "report_not_ready"
+    for suffix in (".md", ".json", ".docx", ".pdf"):
+        assert not (_reports_dir() / (b["report_uid"] + suffix)).exists()
+    for fmt in ("md", "json", "docx", "pdf"):
+        dl = client.get(R + "/" + str(b["id"]) + "/download?format=" + fmt, headers=analyst_headers)
+        assert dl.status_code == 409 and dl.json()["error"]["details"]["reason"] == "report_not_ready"
     # list shows the failed report with status filter
     assert client.get(R + "?status=failed", headers=analyst_headers).json()["total"] == 1

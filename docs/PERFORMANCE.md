@@ -25,7 +25,7 @@
 - 新增复合索引：
   - `alerts(first_seen,id)`、`iocs(last_seen,id)`、`recovered_files(first_seen,id)`
   - `flows(start_time,id)`、`dns_records(query_time,id)`、`tls_sessions(handshake_time,id)`、`log_entries(event_time,id)`
-- 保留既有单列/业务索引；`Base.metadata.tables` 仍为 60，未新增表，旧库无需重建表数据。
+- 保留既有单列/业务索引；T81 当时 `Base.metadata.tables` 为 60，未新增表，旧库无需重建表数据。**当前表数为 61**（2026-12-17 应用特征库新增 `app_signatures`，见 `CONTRACT_CHANGES.md` 与 `modules/signatures.md` §10；表数断言已同步 61）。
 - 迁移测试注入独立 `bind`，避免测试环境全局 engine 副作用。
 
 ### 2.2 仪表盘缓存与实时统计
@@ -60,7 +60,7 @@
 
 自动化覆盖（均在 `python -B -m pytest -c src/backend/pytest.ini src/backend/tests/soc src/backend/tests/search src/backend/tests/core -q -p no:warnings` 中运行）：
 
-- `src/backend/tests/core/test_perf_indexes.py`：断言 60 张表不变、所有 perf 索引已声明，并模拟旧库删除索引后由迁移恢复。
+- `src/backend/tests/core/test_perf_indexes.py`：断言 60 张表不变的 T81 时点断言（当前新增 `app_signatures` 后已同步为 61 张），所有 perf 索引已声明，并模拟旧库删除索引后由迁移恢复。
 - `src/backend/tests/core/test_dashboard_cache_perf.py`：断言 `_db_stamp` 仅 1 条 UNION ALL（无 COUNT）、相对窗口缓存键一致而绝对窗口不一致、TTL 内缓存命中且 realtime 绕过、威胁统计 SQL ≤2 条。
 - `src/backend/tests/search/test_search_performance.py`：断言单 scope 查询仅 1 条 SQL 且含 `count(*) OVER()`，`EXPLAIN QUERY PLAN` 显示使用时间索引而非全表扫描。
 
@@ -73,6 +73,6 @@
 | `realtime_threat_stats` SQL 条数 | 6 | 2 |
 | 单 scope 搜索 SQL 条数 | 2（COUNT+SELECT） | 1（`count(*) OVER()`） |
 | 搜索时间过滤查询计划 | SCAN | `SEARCH flows USING INDEX ix_flows_start_time...` |
-| 表数量 | 60 | 60 |
+| 表数量 | 60 | 60（T81 当时；当前 61，含 `app_signatures`） |
 
 API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/docs/API.md` 增加 t3 性能说明，未删除/重命名任何响应键或参数。

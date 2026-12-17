@@ -436,6 +436,17 @@ export default function EventDetailPage() {
     { id: 'status', header: '状态', width: '96px', cell: (r) => <StatusPill status={r.status} size="sm" /> },
     { id: 'last_seen', header: '最近发生', width: '130px', cell: (r) => (r.last_seen ? <span className="font-mono text-caption text-ink-2">{formatDateTime(r.last_seen)}</span> : <Dash />) },
     {
+      id: 'mitre',
+      header: 'MITRE ATT&CK',
+      width: '190px',
+      cell: (r) =>
+        r.mitre_technique || r.mitre_tactic ? (
+          <MitreBadge technique={r.mitre_technique} tactic={r.mitre_tactic} />
+        ) : (
+          <Dash />
+        ),
+    },
+    {
       id: 'actions',
       header: '拆分',
       width: '92px',
@@ -623,13 +634,15 @@ export default function EventDetailPage() {
                   </SectionCard>
                   <SectionCard title="MITRE ATT&CK 战术" padding="sm">
                     {incident.mitre_tactics && incident.mitre_tactics.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="flex flex-wrap gap-1.5" data-testid="incident-mitre-tactics">
                         {incident.mitre_tactics.map((t) => (
-                          <MitreBadge key={t} tactic={t} compact />
+                          <MitreBadge key={t} tactic={t} />
                         ))}
                       </div>
                     ) : (
-                      <div className="text-caption text-ink-3">暂无 MITRE 战术映射</div>
+                      <div className="text-caption text-ink-3">
+                        事件及关联告警均未命中确定性 ATT&CK 映射（缺少已知告警类型、攻击阶段或规则线索）。
+                      </div>
                     )}
                   </SectionCard>
                   <SectionCard title="受影响资产" padding="sm">
@@ -780,7 +793,9 @@ export default function EventDetailPage() {
                                       ) : n.ref_type === 'flow' && n.ref_id != null ? (
                                         <span className="font-mono">流 #{String(n.ref_id)}</span>
                                       ) : null}
-                                      {n.mitre_technique ? <MitreBadge technique={n.mitre_technique} tactic={n.mitre_tactic} compact /> : null}
+                                      {n.mitre_technique || n.mitre_tactic ? (
+                                        <MitreBadge technique={n.mitre_technique} tactic={n.mitre_tactic} />
+                                      ) : null}
                                     </div>
                                     {n.evidence != null ? (
                                       <div className="mt-1 text-caption text-ink-2">

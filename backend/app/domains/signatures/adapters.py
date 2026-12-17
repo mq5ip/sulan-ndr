@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import hashlib
+import csv
 import io
 import json
 import logging
 import re
 import tarfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .validation import (
@@ -17,6 +19,7 @@ from .validation import (
     SEVERITIES,
     canonical_rules_checksum,
     normalize_av_signature,
+    normalize_app_signature,
     normalize_ids_rule,
     validate_package_payload,
 )
@@ -25,12 +28,16 @@ logger = logging.getLogger("ndr.signatures.adapters")
 
 ET_OPEN_URL = "https://rules.emergingthreats.net/open/suricata/emerging.rules.tar.gz"
 URLHAUS_DOMAINS_URL = "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains.txt"
+ABUSECH_JA3_URL = "https://sslbl.abuse.ch/blacklist/ja3_fingerprints.csv"
 
 ET_MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
 ET_MAX_UNCOMPRESSED_BYTES = 96 * 1024 * 1024
 ET_MAX_MEMBERS = 512
 ET_MAX_RULE_FILE_BYTES = 32 * 1024 * 1024
 URLHAUS_MAX_BYTES = 8 * 1024 * 1024
+ABUSECH_JA3_MAX_BYTES = 4 * 1024 * 1024
+_JA3_MD5_RE = re.compile(r"^[0-9a-f]{32}$")
+_APP_BUILTIN_PATH = Path(__file__).resolve().parent / "data" / "app_builtin.json"
 PATTERN_MIN_LEN = 4
 PATTERN_MAX_LEN = 512
 
@@ -653,9 +660,129 @@ def convert_urlhaus_domains(body: bytes, *, max_rules: int = MAX_PACKAGE_RULES) 
     return ConvertedFeed(kind="av", version=version, rules=rules, raw=raw, summary=summary)
 
 
+def _builtin_app_rules() -> list[dict]:
+    """Load the shipped application fingerprints used by the hybrid app feed."""
+    try:
+        doc = json.loads(_APP_BUILTIN_PATH.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("内置应用特征文件不可读: " + str(exc)) from exc
+    payload = validate_package_payload(doc, expected_kind="app")
+    return list(payload["rules"])
+
+
+def convert_abusech_ja3(body: bytes, *, max_rules: int = MAX_PACKAGE_RULES) -> ConvertedFeed:
+    """Convert the abuse.ch SSLBL JA3 fingerprint CSV into an app signature package.
+
+    The resulting package is hybrid: it keeps the shipped application fingerprints and
+    appends malicious TLS ClientHello JA3 fingerprints from the feed. JA3 rules only
+    match the TLS JA3 field (never ports). The source is a supplemental malicious-TLS
+    signal; it is not a complete application catalogue.
+    """
+    if not body:
+        raise ValueError("abuse.ch JA3 数据为空")
+    if len(body) > ABUSECH_JA3_MAX_BYTES:
+        raise ValueError("abuse.ch JA3 数据超过大小上限 " + str(ABUSECH_JA3_MAX_BYTES) + " 字节")
+    text = body.decode("utf-8", "replace")
+    cap = max(1, min(int(max_rules), MAX_PACKAGE_RULES))
+    builtin_rules = _builtin_app_rules()
+    if len(builtin_rules) >= cap:
+        raise ValueError(
+            "规则上限 " + str(cap) + " 不足以同时保留内置应用指纹（" + str(len(builtin_rules)) + " 条）与 JA3 情报"
+        )
+    stats: dict[str, Any] = {
+        "total_lines": 0, "valid_ja3": 0, "duplicates": 0, "invalid": 0,
+        "test_marker_filtered": 0, "selected_ja3": 0, "truncated": 0,
+        "builtin_rules": len(builtin_rules),
+    }
+    fingerprints: dict[str, tuple[str, str, str]] = {}
+    for raw_line in text.splitlines():
+        stats["total_lines"] += 1
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if contains_test_marker(line):
+            stats["test_marker_filtered"] += 1
+            continue
+        try:
+            row = next(csv.reader([line]))
+        except Exception:  # noqa: BLE001
+            stats["invalid"] += 1
+            continue
+        if len(row) < 4:
+            stats["invalid"] += 1
+            continue
+        md5 = row[0].strip().lower()
+        if not _JA3_MD5_RE.match(md5):
+            stats["invalid"] += 1
+            continue
+        if md5 in fingerprints:
+            stats["duplicates"] += 1
+            continue
+        reason = (row[3] or "").strip()[:80] or "未标注"
+        first_seen = row[1].strip()[:32]
+        last_seen = row[2].strip()[:32]
+        if contains_test_marker(reason + " " + first_seen + " " + last_seen):
+            stats["test_marker_filtered"] += 1
+            continue
+        fingerprints[md5] = (reason, first_seen, last_seen)
+    stats["valid_ja3"] = len(fingerprints)
+    if not fingerprints:
+        raise ValueError("abuse.ch JA3 数据中没有合法指纹")
+    remaining = cap - len(builtin_rules)
+    chosen = sorted(fingerprints)[:remaining]
+    stats["truncated"] = max(0, len(fingerprints) - len(chosen))
+    ja3_rules: list[dict] = []
+    for md5 in chosen:
+        reason, first_seen, last_seen = fingerprints[md5]
+        draft = {
+            "app_id": "ja3-" + md5,
+            "name": ("恶意 TLS JA3 指纹 " + md5 + "（" + reason + "）")[:255],
+            "description": (
+                "abuse.ch SSLBL JA3 黑名单：恶意 TLS 客户端指纹 " + md5 +
+                "；家族/原因 " + reason + "；首次发现 " + (first_seen or "未知") +
+                "，最后发现 " + (last_seen or "未知") +
+                "。仅匹配 TLS ClientHello 的 JA3 MD5，不代表样本文件或其他协议。"
+            ),
+            "category": "malicious_tls",
+            "protocol": "tls",
+            "severity": "high",
+            "enabled": True,
+            "confidence": 85.0,
+            "tags": ["ja3", "abuse.ch", "sslbl", "malicious-tls"],
+            "match": {"protocols": ["tls"], "tls_ja3": [md5]},
+        }
+        try:
+            normalized = normalize_app_signature(draft, require_app_id=True)
+        except Exception:  # noqa: BLE001
+            stats["invalid"] += 1
+            continue
+        if contains_test_marker(json.dumps(normalized, ensure_ascii=False)):
+            stats["test_marker_filtered"] += 1
+            continue
+        ja3_rules.append(normalized)
+    if not ja3_rules:
+        raise ValueError("abuse.ch JA3 数据中没有可转换的应用特征")
+    stats["selected_ja3"] = len(ja3_rules)
+    rules = builtin_rules + ja3_rules
+    checksum = canonical_rules_checksum(rules)
+    version = "appja3-" + checksum[:16]
+    description = (
+        "应用指纹增强包：保留内置应用特征 " + str(len(builtin_rules)) + " 条，并附加 abuse.ch SSLBL JA3 恶意 TLS 指纹 " +
+        str(len(ja3_rules)) + " 条（上限 " + str(cap) + "）。仅识别应用协议/TLS 指纹，不执行样本。"
+    )
+    raw, _doc = _build_package("app", version, rules, description)
+    summary = {
+        "adapter": "abusech_ja3", "source": "abuse.ch SSLBL JA3 Fingerprint Blacklist",
+        "rules_count": len(rules), "version": version, "checksum": checksum,
+        **stats,
+    }
+    return ConvertedFeed(kind="app", version=version, rules=rules, raw=raw, summary=summary)
+
+
 ADAPTERS: dict[str, FeedAdapter] = {
     "et_open": FeedAdapter("et_open", "ips", "ET Open Suricata 公开规则集", convert_et_open),
     "urlhaus_domains": FeedAdapter("urlhaus_domains", "av", "URLhaus 恶意域名列表", convert_urlhaus_domains),
+    "abusech_ja3": FeedAdapter("abusech_ja3", "app", "abuse.ch SSLBL JA3 指纹黑名单（应用特征增强）", convert_abusech_ja3),
 }
 
 BUILTIN_SOURCES: list[dict[str, Any]] = [
@@ -686,6 +813,20 @@ BUILTIN_SOURCES: list[dict[str, Any]] = [
         "homepage": "https://urlhaus.abuse.ch/",
         "license": "URLhaus（abuse.ch）公开恶意域名数据；具体使用条款见 abuse.ch / URLhaus 官网，本项目仅在运行时下载并做受限翻译。",
         "description": "实时下载 URLhaus domains 恶意域名列表，将合法域名翻译为 AV 字符串特征（不区分大小写，上限 2000 条），用于在捕获文件中匹配恶意域名痕迹；不执行、不生成任何样本。",
+    },
+    {
+        "key": "abusech_ja3_app",
+        "name": "abuse.ch SSLBL JA3 指纹（应用特征增强）",
+        "display_name": "abuse.ch SSLBL JA3 指纹（应用特征增强）",
+        "kind": "app",
+        "target_kind": "app",
+        "url": ABUSECH_JA3_URL,
+        "adapter": "abusech_ja3",
+        "enabled": True,
+        "auto_update": True,
+        "homepage": "https://sslbl.abuse.ch/ja3-fingerprints/",
+        "license": "abuse.ch SSLBL JA3 Fingerprint Blacklist；使用条款见 https://sslbl.abuse.ch/blacklist/ 。本项目仅在运行时下载转换，不再分发原始情报。",
+        "description": "下载 abuse.ch SSLBL JA3 恶意 TLS 指纹 CSV，与内置应用指纹合并为应用特征包（保留内置识别并追加 JA3 恶意指纹）；源站内容最后更新于 2021-08-03（以实际响应为准），仅作补充情报，不代表完整最新威胁库。",
     },
 ]
 
@@ -740,10 +881,10 @@ def source_meta(source: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "ADAPTERS", "BUILTIN_SOURCES", "ConvertedFeed", "ET_MAX_ARCHIVE_BYTES",
+    "ABUSECH_JA3_MAX_BYTES", "ABUSECH_JA3_URL", "ADAPTERS", "BUILTIN_SOURCES", "ConvertedFeed", "ET_MAX_ARCHIVE_BYTES",
     "ET_MAX_MEMBERS", "ET_MAX_RULE_FILE_BYTES", "ET_MAX_UNCOMPRESSED_BYTES",
     "ET_OPEN_URL", "FeedAdapter", "URLHAUS_DOMAINS_URL", "URLHAUS_MAX_BYTES",
     "builtin_spec_by_key", "builtin_spec_by_url", "builtin_specs",
-    "contains_test_marker", "convert_et_open", "convert_urlhaus_domains",
+    "contains_test_marker", "convert_abusech_ja3", "convert_et_open", "convert_urlhaus_domains",
     "resolve_adapter", "source_meta",
 ]

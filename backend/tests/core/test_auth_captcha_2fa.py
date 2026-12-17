@@ -700,7 +700,7 @@ def test_migration_adds_totp_columns_to_legacy_users_table(tmp_path, monkeypatch
     proc, summary = run_migrate()
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert summary is not None and summary["ok"] is True
-    assert summary["tables_total"] == 60
+    assert summary["tables_total"] == 61
     assert summary["added_columns"] and any(
         c["table"] == "users" and c["column"] == "totp_enabled"
         for c in summary["added_columns"]
@@ -728,4 +728,4 @@ def test_migration_adds_totp_columns_to_legacy_users_table(tmp_path, monkeypatch
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert second is not None and second["ok"] is True
     assert second["added_columns"] == [] and second["added_tables"] == []
-    assert second["tables_total"] == 60
+    assert second["tables_total"] == 61

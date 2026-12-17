@@ -15,7 +15,7 @@ from app.core.errors import AppError, ValidationAppError
 
 PACKAGE_FORMAT = "sulan-signature-package"
 PACKAGE_FORMAT_VERSION = 1
-KINDS = ("ips", "av")
+KINDS = ("ips", "av", "app")
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 IDS_PROTOCOLS = ("http", "dns", "tls", "generic", "any")
 IDS_PATTERN_TYPES = ("contains", "regex", "exact", "prefix", "suffix")
@@ -30,6 +30,22 @@ AV_HEURISTICS = (
 )
 PATTERN_ENCODINGS = ("hex", "ascii", "base64")
 MAX_PACKAGE_RULES = 2000
+# Application fingerprint ("app") signatures: protocol labels emitted by the capture
+# analyzer. "any" is only accepted as the top-level label, never in match.protocols.
+APP_PROTOCOLS = ("http", "tls", "dns", "ssh", "smtp", "ftp", "ftp-data", "smb", "modbus", "mqtt", "icmp", "any")
+APP_MATCH_KEYS = {
+    "protocols",
+    "http_hosts",
+    "http_host_suffixes",
+    "http_user_agent_contains",
+    "http_server_contains",
+    "tls_sni",
+    "tls_sni_suffixes",
+    "tls_ja3",
+    "dns_domains",
+    "dns_suffixes",
+    "dst_ports",
+}
 
 IDS_MATCH_KEYS = {
     "app_protocol",
@@ -70,6 +86,18 @@ IDS_RULE_FIELDS = (
     "confidence",
     "tags",
     "references",
+)
+
+APP_SIGNATURE_FIELDS = (
+    "name",
+    "description",
+    "category",
+    "protocol",
+    "severity",
+    "enabled",
+    "confidence",
+    "tags",
+    "match",
 )
 
 AV_SIGNATURE_FIELDS = (
@@ -439,6 +467,136 @@ def normalize_av_signature(data: Any, *, require_sid: bool = False) -> dict:
     return out
 
 
+_APP_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_.-]{0,251}[a-z0-9])?$")
+_APP_JA3_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _app_unique(values: list) -> list:
+    seen: set = set()
+    out: list = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
+def _app_host_values(match: dict, key: str, *, suffix: bool = False) -> list[str]:
+    raw = _as_str_list(match.get(key), "match." + key, lower=True, max_items=100, max_len=253)
+    out: list[str] = []
+    for idx, value in enumerate(raw):
+        value = value.rstrip(".")
+        if suffix:
+            if value.startswith("*."):
+                value = value[2:]
+            value = value.lstrip(".")
+            if not value:
+                _vfail(f"match.{key}[{idx}]", "后缀不能为空")
+        if ".." in value or not _APP_HOST_RE.match(value):
+            _vfail(f"match.{key}[{idx}]", "不是合法的主机名/域名（仅支持字母、数字、点、下划线和连字符）")
+        out.append(value)
+    return _app_unique(out)
+
+
+def validate_app_match(match: Any) -> dict:
+    """Validate/normalize the metadata conditions of an application fingerprint.
+
+    All conditions inside one rule are AND-ed; entries inside a list are OR-ed.
+    Host/SNI/DNS comparisons are case-insensitive. dst_ports is only ever an
+    auxiliary narrowing condition and must be combined with a protocol or a
+    content-derived signal.
+    """
+    if match is None:
+        match = {}
+    if not isinstance(match, dict):
+        _vfail("match", "match 必须是对象")
+    for key in match:
+        if key not in APP_MATCH_KEYS:
+            _vfail(f"match.{key}", f"match 包含不支持的键: {key}")
+    out: dict[str, Any] = {}
+    protocols = _app_unique(_as_str_list(match.get("protocols"), "match.protocols", lower=True, max_items=8, max_len=32))
+    for proto in protocols:
+        if proto not in APP_PROTOCOLS or proto == "any":
+            _vfail("match.protocols", "match.protocols 必须是 " + "/".join(APP_PROTOCOLS[:-1]) + " 之一")
+    if protocols:
+        out["protocols"] = protocols
+    for key, suffix in (
+        ("http_hosts", False),
+        ("http_host_suffixes", True),
+        ("tls_sni", False),
+        ("tls_sni_suffixes", True),
+        ("dns_domains", False),
+        ("dns_suffixes", True),
+    ):
+        values = _app_host_values(match, key, suffix=suffix)
+        if values:
+            out[key] = values
+    for key in ("http_user_agent_contains", "http_server_contains"):
+        values = _app_unique(_as_str_list(match.get(key), "match." + key, lower=True, max_items=100, max_len=512))
+        if values:
+            out[key] = values
+    if match.get("tls_ja3") is not None:
+        ja3 = _app_unique(_as_str_list(match.get("tls_ja3"), "match.tls_ja3", lower=True, max_items=100, max_len=64))
+        for idx, value in enumerate(ja3):
+            if not _APP_JA3_RE.match(value):
+                _vfail(f"match.tls_ja3[{idx}]", "tls_ja3 必须是 32 位十六进制的 JA3 MD5 指纹")
+        if ja3:
+            out["tls_ja3"] = ja3
+    if match.get("dst_ports") is not None:
+        ports = _as_int_list(match.get("dst_ports"), "match.dst_ports", minimum=1, maximum=65535, max_items=32)
+        ports = _app_unique(ports)
+        if ports:
+            out["dst_ports"] = ports
+    return out
+
+
+def normalize_app_signature(data: Any, *, require_app_id: bool = False) -> dict:
+    """Validate and normalize an application fingerprint signature."""
+    if not isinstance(data, dict):
+        _vfail("signature", "应用特征必须是 JSON 对象")
+    out: dict[str, Any] = {}
+    app_id = data.get("app_id")
+    if require_app_id:
+        app_id = _need(data, "app_id")
+    if app_id is not None:
+        app_id = _as_str(app_id, "app_id", max_len=64)
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", app_id):
+            _vfail("app_id", "app_id 仅允许字母数字开头，并可包含 . _ : -")
+        out["app_id"] = app_id
+    out["name"] = _as_str(_need(data, "name"), "name", max_len=255)
+    out["description"] = _as_opt_str(data, "description", max_len=8000)
+    category = data.get("category")
+    out["category"] = _as_str(category if category not in (None, "") else "generic", "category", max_len=64).lower()
+    severity = _as_str(_need(data, "severity"), "severity", max_len=16).lower()
+    if severity not in SEVERITIES:
+        _vfail("severity", "severity 必须是 " + "/".join(SEVERITIES) + " 之一")
+    out["severity"] = severity
+    protocol = _as_str(data.get("protocol") or "any", "protocol", max_len=32).lower()
+    if protocol not in APP_PROTOCOLS:
+        _vfail("protocol", "protocol 必须是 " + "/".join(APP_PROTOCOLS) + " 之一")
+    out["enabled"] = _as_bool(data.get("enabled", True), "enabled")
+    out["confidence"] = _as_float(data.get("confidence", 80.0) if data.get("confidence") is not None else 80.0, "confidence")
+    out["tags"] = _as_str_list(data.get("tags"), "tags", max_items=50)
+    match = validate_app_match(data.get("match"))
+    protocols = list(match.get("protocols") or [])
+    if protocol == "any" and protocols:
+        protocol = protocols[0]
+    elif protocol != "any":
+        if protocols and protocol not in protocols:
+            _vfail("match.protocols", "match.protocols 必须包含 protocol=" + protocol)
+        if not protocols:
+            protocols = [protocol]
+    if protocol not in APP_PROTOCOLS:
+        _vfail("protocol", "protocol 必须是 " + "/".join(APP_PROTOCOLS) + " 之一")
+    if protocols:
+        match["protocols"] = protocols
+    out["protocol"] = protocol
+    if not match or set(match) <= {"dst_ports"}:
+        _vfail("match", "应用特征至少需要协议、域名/主机、UA、Server、SNI 或 JA3 等识别条件；端口不能单独作为识别依据")
+    out["match"] = match
+    return out
+
+
 def canonical_rules_checksum(rules: list) -> str:
     """SHA256 over the canonical JSON serialization of the rules array."""
     blob = json.dumps(rules, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -462,7 +620,7 @@ def validate_package_payload(
         _pinvalid("不支持的 format_version，仅支持 1")
     kind = payload.get("kind")
     if kind not in KINDS:
-        _pinvalid("特征包 kind 必须是 ips 或 av")
+        _pinvalid("特征包 kind 必须是 ips、av 或 app")
     if expected_kind and kind != expected_kind:
         _pinvalid("特征包 kind=" + str(kind) + " 与指定的 kind=" + str(expected_kind) + " 不一致")
     version = payload.get("version")
@@ -504,10 +662,14 @@ def validate_package_payload(
                 if rule.get("sid") in (None, ""):
                     _vfail("sid", "必填字段缺失")
                 normalized.append(normalize_ids_rule(rule, require_sid=True, allow_unsafe_regex=allow_unsafe_regex))
-            else:
+            elif kind == "av":
                 if rule.get("signature_id") in (None, ""):
                     _vfail("signature_id", "必填字段缺失")
                 normalized.append(normalize_av_signature(rule, require_sid=True))
+            else:
+                if rule.get("app_id") in (None, ""):
+                    _vfail("app_id", "必填字段缺失")
+                normalized.append(normalize_app_signature(rule, require_app_id=True))
         except ValidationAppError as exc:
             field = None
             if isinstance(exc.details, list) and exc.details:

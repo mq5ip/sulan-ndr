@@ -11,6 +11,7 @@ import type { RecoveredFileItem } from '@/types/ops';
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/lib/format';
 import { toast } from '@/stores/toast';
 import { AV_VERDICT_LABEL, AV_VERDICT_TONE, recentRangeIso, shortSha } from './captureUtils';
+import { useUrlParam } from '@/hooks/useUrlParam';
 
 const FILE_TIME_PRESETS = [
   { key: 'all', label: '全部时间', hours: 0 },
@@ -21,11 +22,14 @@ const FILE_TIME_PRESETS = [
 const FILE_TYPES = ['pe', 'elf', 'pdf', 'office', 'script', 'archive', 'image', 'text', 'binary', 'other'];
 const FILE_TYPE_LABEL: Record<string, string> = { pe: 'PE', elf: 'ELF', pdf: 'PDF', office: 'Office', script: '脚本', archive: '压缩包', image: '图片', text: '文本', binary: '二进制', other: '其他' };
 const PROTOCOLS = ['http', 'ftp', 'smtp', 'imap', 'pop3', 'smb', 'dns', 'other'];
+const AV_VERDICT_VALUES = new Set(Object.keys(AV_VERDICT_LABEL));
 
 export function FilesTab() {
   const { canWrite } = useOpsRole();
   const [q, setQ] = useState('');
-  const [verdict, setVerdict] = useState('');
+  const [verdictRaw, setVerdictRaw] = useUrlParam('av_verdict');
+  const verdict = AV_VERDICT_VALUES.has(verdictRaw) ? verdictRaw : '';
+  // 兼容从其它控制台页面通过 `av_verdict=unscanned` 跳转查看未扫描文件。
   const [fileType, setFileType] = useState('');
   const [protocol, setProtocol] = useState('');
   const [quarantined, setQuarantined] = useState('');
@@ -36,6 +40,8 @@ export function FilesTab() {
   const [sort, setSort] = useState('-first_seen');
   const [detailId, setDetailId] = useState<number | null>(null);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
+
+  const setVerdict = (next: string) => { setVerdictRaw(AV_VERDICT_VALUES.has(next) ? next : ''); setPage(1); };
 
   const changePreset = (key: string) => {
     setPreset(key); const p = FILE_TIME_PRESETS.find((x) => x.key === key);
@@ -95,14 +101,14 @@ export function FilesTab() {
           <div className="flex flex-wrap items-center gap-2">
             <FilterSearchInput value={q} onChange={(v) => { setQ(v); setPage(1); }} placeholder="搜索文件名 / SHA-256 / MD5 / URL…" className="w-64" />
             <Select aria-label="文件时间窗" className="w-32" value={preset} onChange={(e) => changePreset(e.target.value)}>{FILE_TIME_PRESETS.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</Select>
-            <Select aria-label="AV 判定筛选" className="w-28" value={verdict} onChange={(e) => { setVerdict(e.target.value); setPage(1); }}><option value="">全部判定</option>{Object.entries(AV_VERDICT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
+            <Select aria-label="AV 判定筛选" className="w-28" value={verdict} onChange={(e) => setVerdict(e.target.value)}><option value="">全部判定</option>{Object.entries(AV_VERDICT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</Select>
             <Select aria-label="文件类型筛选" className="w-28" value={fileType} onChange={(e) => { setFileType(e.target.value); setPage(1); }}><option value="">全部类型</option>{FILE_TYPES.map((t) => <option key={t} value={t}>{FILE_TYPE_LABEL[t] ?? t}</option>)}</Select>
             <Select aria-label="来源协议筛选" className="w-28" value={protocol} onChange={(e) => { setProtocol(e.target.value); setPage(1); }}><option value="">全部协议</option>{PROTOCOLS.map((p) => <option key={p} value={p}>{p.toUpperCase()}</option>)}</Select>
             <Select aria-label="隔离状态筛选" className="w-28" value={quarantined} onChange={(e) => { setQuarantined(e.target.value); setPage(1); }}><option value="">隔离不限</option><option value="true">已隔离</option><option value="false">未隔离</option></Select>
             <span className="text-caption text-ink-3">共 {total} 个文件</span>
             <div className="ml-auto flex items-center gap-2">
               <Button size="sm" variant="ghost" icon={<RefreshCw size={13} />} loading={filesQuery.isFetching} onClick={() => void filesQuery.refetch()}>刷新</Button>
-              {filterCount > 0 ? <Button size="sm" variant="ghost" onClick={() => { setQ(''); setVerdict(''); setFileType(''); setProtocol(''); setQuarantined(''); setPreset('all'); setRange({}); setPage(1); }}>重置筛选</Button> : null}
+              {filterCount > 0 ? <Button size="sm" variant="ghost" onClick={() => { setQ(''); setVerdictRaw(''); setFileType(''); setProtocol(''); setQuarantined(''); setPreset('all'); setRange({}); setPage(1); }}>重置筛选</Button> : null}
             </div>
           </div>
         </div>

@@ -83,8 +83,36 @@ class AvSignature(TimestampMixin, Base):
     created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class AppSignature(TimestampMixin, Base):
+    """Application fingerprint: metadata-only match conditions (no payload)."""
+
+    __tablename__ = "app_signatures"
+    __table_args__ = (
+        Index("ix_app_signatures_enabled", "enabled"),
+        Index("ix_app_signatures_category", "category"),
+        Index("ix_app_signatures_protocol", "protocol"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    app_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    category: Mapped[str] = mapped_column(String(64), default="generic", nullable=False)
+    protocol: Mapped[str] = mapped_column(String(32), default="any", nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), default="medium", nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=80.0, nullable=False)
+    # normalized metadata conditions (see validation.validate_app_match)
+    match: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    is_builtin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), default="custom", nullable=False)
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
 class SignaturePackage(CreatedAtMixin, Base):
-    """An installed IPS/AV rule package snapshot; exactly one active per kind."""
+    """An installed IPS/AV/App rule package snapshot; exactly one active per kind."""
 
     __tablename__ = "signature_packages"
     __table_args__ = (
@@ -115,7 +143,7 @@ class UpgradeSource(TimestampMixin, Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
-    # ips | av | all
+    # ips | av | app | all
     kind: Mapped[str] = mapped_column(String(8), default="all", nullable=False)
     url: Mapped[str] = mapped_column(String(1024), nullable=False)
     mirror_url: Mapped[str | None] = mapped_column(String(1024), nullable=True)

@@ -106,6 +106,42 @@ export interface RuleImportResult {
   [extra: string]: unknown;
 }
 
+export interface AppSignatureMatch {
+  protocols?: string[];
+  http_hosts?: string[];
+  http_host_suffixes?: string[];
+  http_user_agent_contains?: string[];
+  http_server_contains?: string[];
+  tls_sni?: string[];
+  tls_sni_suffixes?: string[];
+  tls_ja3?: string[];
+  dns_domains?: string[];
+  dns_suffixes?: string[];
+  dst_ports?: number[];
+  [extra: string]: unknown;
+}
+
+export interface AppSignature {
+  id: number;
+  app_id: string;
+  name: string;
+  description?: string | null;
+  category: string;
+  protocol: string;
+  severity: string;
+  enabled: boolean;
+  confidence?: number;
+  match: AppSignatureMatch;
+  tags?: string[] | null;
+  is_builtin?: boolean;
+  source?: string | null;
+  version?: string | number | null;
+  created_by?: string | number | null;
+  created_at?: string;
+  updated_at?: string;
+  [extra: string]: unknown;
+}
+
 export interface RuleExportResponse {
   items: Record<string, unknown>[];
   total?: number;
@@ -114,6 +150,7 @@ export interface RuleExportResponse {
 export interface DetectionSummary {
   ids_rules?: { total: number; enabled: number; builtin: number; custom: number };
   av_signatures?: { total: number; enabled: number; builtin: number; custom: number };
+  app_signatures?: { total: number; enabled: number; builtin: number; custom: number };
   engines?: { total?: number; enabled?: number; items?: EngineInfo[] } | EngineInfo[];
   files?: {
     total: number;
@@ -125,7 +162,7 @@ export interface DetectionSummary {
     unscanned?: number;
   };
   last_scan_at?: string | null;
-  signature_version?: { ids?: string | null; av?: string | null };
+  signature_version?: { ids?: string | null; av?: string | null; app?: string | null };
   [extra: string]: unknown;
 }
 
@@ -160,9 +197,10 @@ export interface SignatureKindState {
 export interface SignatureStatus {
   ids?: SignatureKindState;
   av?: SignatureKindState;
+  app?: SignatureKindState;
   active_packages?: SignaturePackage[];
   sources?: UpgradeSource[];
-  builtin?: { ips?: BuiltinSignatureState; av?: BuiltinSignatureState };
+  builtin?: { ips?: BuiltinSignatureState; av?: BuiltinSignatureState; app?: BuiltinSignatureState };
   auto_enabled?: boolean;
   interval_minutes?: number;
   next_check?: string | null;
@@ -288,7 +326,7 @@ export interface UpgradeSummary {
   enabled_source_count?: number;
   auto_source_count?: number;
   sources?: UpgradeSourceSchedule[];
-  builtin?: { ips?: BuiltinSignatureState; av?: BuiltinSignatureState };
+  builtin?: { ips?: BuiltinSignatureState; av?: BuiltinSignatureState; app?: BuiltinSignatureState };
   source_templates?: UpgradeSourceTemplate[];
   [extra: string]: unknown;
 }
@@ -323,6 +361,7 @@ export interface BuiltinRestoreResponse {
   package?: SignaturePackage;
   ids_version?: string | null;
   av_version?: string | null;
+  app_version?: string | null;
   already_active?: boolean;
   builtin?: BuiltinSignatureState;
   [extra: string]: unknown;
@@ -330,7 +369,7 @@ export interface BuiltinRestoreResponse {
 
 export interface SignaturePackage {
   id: number;
-  kind: 'ips' | 'av' | string;
+  kind: 'ips' | 'av' | 'app' | string;
   version: string;
   checksum_sha256?: string | null;
   source?: string | null;
@@ -348,7 +387,7 @@ export interface SignaturePackage {
 export interface UpgradeSource {
   id: number;
   name: string;
-  kind: 'ips' | 'av' | 'all' | string;
+  kind: 'ips' | 'av' | 'app' | 'all' | string;
   url: string;
   mirror_url?: string | null;
   enabled: boolean;
@@ -1307,4 +1346,3 @@ export interface IocSourceSyncAllResult {
   duration_ms?: number | null;
   [extra: string]: unknown;
 }
-

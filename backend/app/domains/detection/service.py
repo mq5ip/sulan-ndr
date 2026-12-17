@@ -1,4 +1,4 @@
-"""Detection service: engine status, summary, IDS run and AV file scanning."""
+"""Detection service: engine status, summary, IDS run, AV scanning and app identification."""
 from __future__ import annotations
 
 import logging
@@ -24,10 +24,11 @@ from app.core import (
     utcnow,
 )
 from app.models.alert import Alert
-from app.models.signature import AvSignature, IdsRule
+from app.domains.incidents.mitre import infer_mitre
+from app.models.signature import AppSignature, AvSignature, IdsRule
 from app.models.traffic import RecoveredFile
 
-from . import av_engine, ids_engine
+from . import app_engine, av_engine, ids_engine
 from .ids_engine import ScanContext
 
 logger = logging.getLogger("ndr.detection")
@@ -45,6 +46,13 @@ _ENGINE_DEFS: list[dict[str, Any]] = [
         "display_name": "病毒特征（AV）检测引擎",
         "category": "signature",
         "description": "对捕获文件计算 MD5/SHA1/SHA256 并执行字节、字符串与静态启发式特征匹配（不执行样本）。",
+        "notes": None,
+    },
+    {
+        "name": "app",
+        "display_name": "应用特征（应用识别）引擎",
+        "category": "signature",
+        "description": "依据流量元数据（HTTP Host/UA/Server、TLS SNI/JA3、DNS 域名与应用协议）匹配应用指纹库，识别应用类型与风险；仅匹配已解析元数据，不解密载荷、不执行样本。",
         "notes": None,
     },
     {
@@ -79,7 +87,7 @@ _ENGINE_DEFS: list[dict[str, Any]] = [
 
 _ENGINE_NAMES = [d["name"] for d in _ENGINE_DEFS]
 _DEFAULT_ENGINES = {name: True for name in _ENGINE_NAMES}
-_PATCHABLE_ENGINES = ("ids", "av")
+_PATCHABLE_ENGINES = ("ids", "av", "app")
 
 _RISK_BY_SEVERITY = {"info": 10.0, "low": 25.0, "medium": 50.0, "high": 75.0, "critical": 95.0}
 
@@ -99,6 +107,8 @@ def _enabled_count(db, name: str) -> Optional[int]:
         return int(db.scalar(select(func.count()).select_from(IdsRule).where(IdsRule.enabled == True)) or 0)  # noqa: E712
     if name == "av":
         return int(db.scalar(select(func.count()).select_from(AvSignature).where(AvSignature.enabled == True)) or 0)  # noqa: E712
+    if name == "app":
+        return int(db.scalar(select(func.count()).select_from(AppSignature).where(AppSignature.enabled == True)) or 0)  # noqa: E712
     return None
 
 
@@ -149,7 +159,7 @@ def set_engine_enabled(db, name: str, enabled: bool, *, user=None) -> dict:
         raise NotFoundError("引擎不存在", code="ENGINE_NOT_FOUND")
     if name not in _PATCHABLE_ENGINES:
         raise ValidationAppError(
-            "仅 ids/av 签名引擎可以通过该接口启停",
+            "仅 ids/av/app 签名引擎可以通过该接口启停",
             details=[{"field": "name", "message": "引擎 " + name + " 不支持通过该接口启停"}],
         )
     cfg = _engine_config(db)
@@ -167,6 +177,7 @@ def _engine_status(db) -> dict:
     return {
         "ids": {"enabled": bool(cfg.get("ids", True)), "status": "ready" if cfg.get("ids", True) else "disabled"},
         "av": {"enabled": bool(cfg.get("av", True)), "status": "ready" if cfg.get("av", True) else "disabled"},
+        "app": {"enabled": bool(cfg.get("app", True)), "status": "ready" if cfg.get("app", True) else "disabled"},
         "behavior": {"enabled": bool(cfg.get("behavior", default["behavior"])), "status": "degraded" if cfg.get("behavior", True) else "disabled"},
         "anomaly": {"enabled": bool(cfg.get("anomaly", default["anomaly"])), "status": "degraded" if cfg.get("anomaly", True) else "disabled"},
         "intel": {"enabled": bool(cfg.get("intel", default["intel"])), "status": "degraded" if cfg.get("intel", True) else "disabled"},
@@ -183,6 +194,9 @@ def summary(db) -> dict:
     sig_total = int(db.scalar(select(func.count()).select_from(AvSignature)) or 0)
     sig_enabled = int(db.scalar(select(func.count()).select_from(AvSignature).where(AvSignature.enabled == True)) or 0)  # noqa: E712
     sig_builtin = int(db.scalar(select(func.count()).select_from(AvSignature).where(AvSignature.is_builtin == True)) or 0)  # noqa: E712
+    app_total = int(db.scalar(select(func.count()).select_from(AppSignature)) or 0)
+    app_enabled = int(db.scalar(select(func.count()).select_from(AppSignature).where(AppSignature.enabled == True)) or 0)  # noqa: E712
+    app_builtin = int(db.scalar(select(func.count()).select_from(AppSignature).where(AppSignature.is_builtin == True)) or 0)  # noqa: E712
     files_total = int(db.scalar(select(func.count()).select_from(RecoveredFile)) or 0)
     by_verdict: dict[str, int] = {}
     for verdict, count in db.execute(select(RecoveredFile.av_verdict, func.count()).group_by(RecoveredFile.av_verdict)).all():
@@ -207,6 +221,12 @@ def summary(db) -> dict:
             "builtin": sig_builtin,
             "custom": sig_total - sig_builtin,
         },
+        "app_signatures": {
+            "total": app_total,
+            "enabled": app_enabled,
+            "builtin": app_builtin,
+            "custom": app_total - app_builtin,
+        },
         "engines": list_engines(db),
         "files": {
             "total": files_total,
@@ -218,8 +238,67 @@ def summary(db) -> dict:
             "unscanned": unknown,
         },
         "last_scan_at": to_iso(last_scan) if last_scan is not None else None,
-        "signature_version": {"ids": get_version_setting(db, "ips"), "av": get_version_setting(db, "av")},
+        "signature_version": {
+            "ids": get_version_setting(db, "ips"),
+            "av": get_version_setting(db, "av"),
+            "app": get_version_setting(db, "app"),
+        },
     }
+
+
+# ---------------------------------------------------------------------------
+# Application identification (metadata-only, non-alerting)
+# ---------------------------------------------------------------------------
+def identify_apps(
+    db,
+    *,
+    flow=None,
+    dns_records: Optional[Iterable[Any]] = None,
+    tls_sessions: Optional[Iterable[Any]] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Match enabled AppSignature rules against flow metadata and store the result.
+
+    The result is written to flow.meta["app_identification"] (a new dict is
+    assigned so SQLAlchemy tracks the JSON change).  This is an identification
+    annotation, not an alert; callers own the transaction.  When the app engine
+    is disabled the existing metadata is left untouched.
+    """
+    if not _engine_config(db).get("app", True):
+        return {"engine": "app", "status": "disabled", "rules_count": 0, "matched_count": 0, "matches": []}
+    from app.domains.signatures.package_service import get_version_setting
+
+    rules = list(
+        db.scalars(
+            select(AppSignature).where(AppSignature.enabled == True).order_by(AppSignature.app_id.asc())  # noqa: E712
+        ).all()
+    )
+    ctx = app_engine.build_context(flow=flow, dns_records=dns_records, tls_sessions=tls_sessions)
+    matches = app_engine.scan_rules(rules, ctx)
+    result = {
+        "engine": "app",
+        "status": "matched" if matches else "no_match",
+        "signature_version": get_version_setting(db, "app"),
+        "identified_at": to_iso(now or utcnow()),
+        "rules_count": len(rules),
+        "matched_count": len(matches),
+        "primary": matches[0].to_dict() if matches else None,
+        "matches": [m.to_dict() for m in matches],
+        "observed": {"protocols": sorted(ctx.protocols), "dst_ports": sorted(ctx.dst_ports)},
+    }
+    if flow is None:
+        return result
+    if isinstance(flow, dict):
+        meta = flow.get("meta")
+        new_meta = dict(meta) if isinstance(meta, dict) else {}
+        new_meta["app_identification"] = result
+        flow["meta"] = new_meta
+    else:
+        meta = getattr(flow, "meta", None)
+        new_meta = dict(meta) if isinstance(meta, dict) else {}
+        new_meta["app_identification"] = result
+        setattr(flow, "meta", new_meta)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -377,15 +456,27 @@ def scan_record(db, record: Any, *, signatures: Optional[list] = None, now: Opti
         for t in list(getattr(sig, "tags", None) or []):
             if isinstance(t, str) and t and t not in tags:
                 tags.append(t)
+        alert_type = (str(getattr(sig, "alert_type", None) or "malware"))[:64]
+        # AV signatures do not carry ATT&CK columns; derive them once from
+        # the same deterministic rules the incident read path uses.
+        derived_tactic, derived_technique = infer_mitre(
+            alert_type=alert_type,
+            title=title,
+            description=desc,
+            tags=tags,
+            evidence=evidence,
+        )
         alert, created = upsert_alert(
             db,
             title=title[:255],
             description=desc[:4000],
             source="av",
             engine="av",
-            alert_type=(str(getattr(sig, "alert_type", None) or "malware"))[:64],
+            alert_type=alert_type,
             severity=sev,
             confidence=conf,
+            mitre_tactic=derived_tactic,
+            mitre_technique=derived_technique,
             av_signature_id=str(getattr(sig, "signature_id", ""))[:64],
             file_id=getattr(record, "id", None),
             flow_id=getattr(record, "flow_id", None),

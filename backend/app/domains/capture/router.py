@@ -1023,7 +1023,8 @@ def list_files(
         ext = extension.strip().lower().lstrip(".")
         stmt = stmt.where(func.lower(RecoveredFile.extension) == ext)
     if av_verdict:
-        stmt = stmt.where(RecoveredFile.av_verdict == av_verdict)
+        verdict_filter = "unknown" if av_verdict == "unscanned" else av_verdict
+        stmt = stmt.where(RecoveredFile.av_verdict == verdict_filter)
     if source_protocol:
         stmt = stmt.where(func.upper(RecoveredFile.source_protocol) == source_protocol.upper())
     if direction:

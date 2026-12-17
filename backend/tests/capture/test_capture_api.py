@@ -368,6 +368,8 @@ def test_dns_tls_files_queries_and_download(client, analyst_headers, viewer_head
     assert _files("direction=attachment") == 2
     assert _files("av_verdict=suspicious") == 2
     assert _files("av_verdict=malicious") == 0
+    # “未扫描”在控制台以 unscanned 跳转筛选，后端将其映射到实际存储值 unknown
+    assert _files("av_verdict=unscanned") == _files("av_verdict=unknown")
     assert _files("filename=quarterly-report") == 1
     assert _files("filename=report") == 2
     assert _files("sha256=" + by_name["report.zip"]["sha256"]) == 1

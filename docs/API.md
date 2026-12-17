@@ -280,7 +280,7 @@
 | GET | `/capture/tls/keys` | viewer+ | TLS 解密密钥元数据列表（分页，可按 `label` 精确过滤，默认 `sort=-id`）：`{items:[{id,label,client_random,source,created_by,created_at,last_used_at,updated_at}], total, page, page_size, pages}`，不含 secret。 |
 | DELETE | `/capture/tls/keys` | admin | 清空全部 TLS 解密密钥，返回 `{deleted}`；写审计 `capture.tls_key.clear`。 |
 | DELETE | `/capture/tls/keys/{key_id}` | admin | 删除单条密钥，成功 204；不存在 404（`TLS 密钥不存在`）；写审计 `capture.tls_key.delete`。 |
-| GET | `/capture/files` | viewer+ | 过滤 `start`/`end`（`first_seen`）、`mime_type`、`file_type`、`extension`、`av_verdict`、`source_protocol`、`direction`、`sha256`、`md5`、`filename`（子串）、`quarantined`、分页；默认 `sort=-first_seen`。列表不含内容，仅元数据全字段。 |
+| GET | `/capture/files` | viewer+ | 过滤 `start`/`end`（`first_seen`）、`mime_type`、`file_type`、`extension`、`av_verdict`（`unscanned` 视作 `unknown`，与文件扫描判定的未扫描计数一致）、`source_protocol`、`direction`、`sha256`、`md5`、`filename`（子串）、`quarantined`、分页；默认 `sort=-first_seen`。列表不含内容，仅元数据全字段。 |
 | GET | `/capture/files/{id}` | viewer+ | RecoveredFile 详情（元数据全字段）。 |
 | GET | `/capture/files/{id}/download` | analyst+ 或 admin | 还原文件原样下载：`application/octet-stream` + `Content-Disposition: attachment` + nosniff，**永不内联渲染**；写审计（含 sha256）；文件缺失 409 `FILE_UNAVAILABLE`；viewer 403。前端可提供"仅管理员/分析员可下载"提示。 |
 
@@ -289,18 +289,18 @@
 
 ---
 
-## 4. detection（IDS/AV 引擎、规则、特征、文件扫描）
+## 4. detection（IDS/AV/应用识别引擎、规则、特征、文件扫描）
 
-域：detection（t5）｜模型：ids_rules、av_signatures、alerts（写）、recovered_files（更新）｜前缀：`/detection`｜读 viewer+；写（规则 CRUD、扫描、导入）analyst+。
+域：detection（t5）｜模型：ids_rules、av_signatures、app_signatures、alerts（写）、recovered_files（更新）｜前缀：`/detection`｜读 viewer+；写（规则/应用特征 CRUD、扫描、导入）analyst+；应用特征 CRUD 与 IDS/AV 同权限。
 
 ### 4.1 引擎总览与摘要
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/detection/engines` | viewer+ | 200 `{items:[{name, display_name, category:"signature"|"behavior"|"intel"|"sandbox", enabled, status:"ready"|"degraded"|"disabled", description, rules_count?, last_run_at?, notes?}]}`。`name` 取值：`ids`、`av`、`behavior`、`anomaly`、`intel`、`sandbox`。`ids`/`av` 的 enabled 来自设置 `detection.engines`；`behavior`/`anomaly`/`intel`/`sandbox` 为各域探测器/Provider/沙箱的聚合状态（通过各域 service 函数读取，不直接改其表）。 |
+| GET | `/detection/engines` | viewer+ | 200 `{items:[{name, display_name, category:"signature"|"behavior"|"intel"|"sandbox", enabled, status:"ready"|"degraded"|"disabled", description, rules_count?, last_run_at?, notes?}]}`。`name` 取值：`ids`、`av`、`app`、`behavior`、`anomaly`、`intel`、`sandbox`。`ids`/`av`/`app` 的 enabled 来自设置 `detection.engines`（`app` 默认启用，关闭后不做应用识别且不改写 flow.meta）；`behavior`/`anomaly`/`intel`/`sandbox` 为各域探测器/Provider/沙箱的聚合状态（通过各域 service 函数读取，不直接改其表）。 |
 | GET | `/detection/engines/{name}` | viewer+ | 单个引擎项（字段同列表项）；未知引擎名 → 404 `NOT_FOUND`。 |
-| PATCH | `/detection/engines/{name}` | analyst+ | `{enabled: bool}`；仅允许 `ids`、`av`（写入设置 `detection.engines`）；其它引擎返回 422（应到 `/analytics/detectors` 或 `/intel/providers` 配置）。200 单条引擎项。 |
-| GET | `/detection/summary` | viewer+ | `{ids_rules:{total, enabled, builtin, custom}, av_signatures:{total, enabled, builtin, custom}, engines:[...], files:{total, scanned, malicious, suspicious, clean, unknown, unscanned}, last_scan_at, signature_version:{ids, av}}`。 |
+| PATCH | `/detection/engines/{name}` | analyst+ | `{enabled: bool}`；仅允许 `ids`、`av`、`app`（写入设置 `detection.engines`）；其它引擎返回 422（应到 `/analytics/detectors` 或 `/intel/providers` 配置）。200 单条引擎项。 |
+| GET | `/detection/summary` | viewer+ | `{ids_rules:{total, enabled, builtin, custom}, av_signatures:{total, enabled, builtin, custom}, app_signatures:{total, enabled, builtin, custom}, engines:[...], files:{total, scanned, malicious, suspicious, clean, unknown, unscanned}, last_scan_at, signature_version:{ids, av, app}}`。应用特征统计来自 `app_signatures`；`signature_version.app` 为当前生效应用特征包版本（设置 `signature.app_version`）。 |
 
 ### 4.2 IDS 规则
 
@@ -338,23 +338,51 @@
 
 文件扫描匹配语义：`hash_*` 比较文件哈希；`byte_pattern` 在 `offset` 指定位置（若给出）或全文件搜索字节序列（文件 >50MB 只扫描前 10MB + 尾部 2MB 并标注 `truncated_scan:true` 于证据）；`string` 子串匹配（按 `case_sensitive`）；`heuristic` 为内置启发式规则；`min_file_size/max_file_size/file_types` 先过滤。多命中取最高严重度；置信度与严重度写入 Alert，`evidence={file_id, filename, sha256, signature_id, match_type, offset, matched_hex/truncated}`。无命中 → verdict 保持/置 `clean`（若之前 unknown）且不生成告警。
 
+### 4.4 应用特征与流量应用识别
+
+**AppSignature 响应字段**：`{id, app_id, name, description, category, protocol, severity, enabled, confidence, match, tags, is_builtin, source, version, created_by, created_at, updated_at}`。`app_id` 为稳定标识（不是行主键，路由 `{id}` 用整数行主键）；`match` 是 JSON 识别条件；`severity` ∈ `info/low/medium/high/critical`；`confidence` 为 0–100（默认 80）；`category` 默认 `generic`；`protocol` 默认 `any`。内置特征 `is_builtin=true, source=builtin`，自定义特征 `is_builtin=false, source=custom`。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/detection/app-signatures` | viewer+ | 过滤 `enabled`、`protocol`、`category`、`severity`、`is_builtin`、`source`、`q`（app_id/name/description/category/protocol/match 文本）、排序与分页；默认 `sort=app_id`；`{items:[AppSignature...], total, page, page_size, pages}`。 |
+| POST | `/detection/app-signatures` | analyst+ | 创建自定义应用特征；`{name, description?, category?, protocol?, severity, enabled?, confidence?, tags?, match, app_id?}` → 201。`name/severity/match` 必填；未知字段或系统字段（`id, is_builtin, source, version, created_by, created_at, updated_at`）→ 422；`app_id` 不传时自动分配 `app-<递增数字>`（不复用），重复 → 409 `details.reason=app_id_exists`；写入 `version=1, is_builtin=false, source=custom, created_by=当前用户`；审计 `detection.app_signature.create`。 |
+| GET | `/detection/app-signatures/{id}` | viewer+ | 单条详情；不存在 404 `应用特征不存在`（`details.app_signature_pk`）。 |
+| PATCH | `/detection/app-signatures/{id}` | analyst+ | 自定义可改除系统字段外的支持字段；合并后重新规范化，内容变化 `version+1`，仅 `enabled/severity/confidence` 变化不升级；**内置仅允许 `enabled`、`severity`、`confidence`**，改动其它字段 → 409 `details.reason=builtin_immutable`；未知字段/非法值 → 422；审计 `detection.app_signature.update`。 |
+| DELETE | `/detection/app-signatures/{id}` | analyst+ | 自定义 → 204；内置 → 409 `details.reason=builtin_immutable`（可 PATCH `enabled=false`）；审计 `detection.app_signature.delete`。 |
+| POST | `/detection/app-signatures/import` | analyst+ | `{rules:[{AppSignature 可写字段...}], mode:"skip"|"upsert"（默认 skip）, dry_run?: bool}`，每批 ≤2000 条 → 200 `{total, created, updated, skipped, failed, errors:[{index, field?, message}], dry_run}`。逐条校验，不因单条失败中止整批；新 `app_id` 自动分配并创建自定义特征；已有自定义按 skip 跳过或 upsert 更新（内容变化 `version+1`）；命中已有内置 `app_id` → 该条失败，内置不允许通过导入覆盖；`dry_run=true` 不写库。非 dry-run 写审计 `detection.app_signature.import`。 |
+| GET | `/detection/app-signatures/export` | viewer+ | `format=json`（仅支持）→ `{items:[AppSignature...], total}`；过滤参数同列表；这是检测规则的 JSON 导出，离线特征包格式见 §5.3。 |
+
+**`match` 条件**（对象，至少一个非端口条件）：`{protocols?: string[], http_hosts?: string[], http_host_suffixes?: string[], http_user_agent_contains?: string[], http_server_contains?: string[], tls_sni?: string[], tls_sni_suffixes?: string[], tls_ja3?: string[], dns_domains?: string[], dns_suffixes?: string[], dst_ports?: int[]}`。未知键 → 422。同一键的数组为 OR，不同键之间为 AND；所有条件针对**已采集的流量元数据**（不是包载荷）。
+
+- `protocols` 可取值 `http/tls/dns/ssh/smtp/ftp/ftp-data/smb/modbus/mqtt/icmp`（不接受 `any`；≤8 项，小写去重）。`protocol` 是签名展示标签，可为 `any`；非 `any` 时与 `match.protocols` 保持一致或自动补入，`any` 且声明了 `protocols` 时标签取首项。`match.protocols` 为空表示不限定协议。
+- `http_hosts` / `tls_sni` / `dns_domains` 为精确匹配（小写、去尾点的规范化集合交集）；`http_host_suffixes` / `tls_sni_suffixes` / `dns_suffixes` 在域名标签边界匹配（等于后缀或为其子域，自动规范化 `.` 与前导点）。`http_user_agent_contains` / `http_server_contains` 为不区分大小写的子串（≤100 项、每项≤512 字符）；`tls_ja3` 为 32 位十六进制 MD5（≤100 项，与采集到的 JA3/JA3S 小写精确匹配）。主机/SNI/DNS 仅接受字母数字、`.`、`_`、`-`。
+- `dst_ports` 为仅作弱辅助的端口条件（1–65535、去重），权重为 0；**空 `match`、只有 `dst_ports`、或无法形成协议/主机/UA/Server/SNI/JA3/DNS 证据的条件不合法（422）**。未知协议/空 UA 串/非法后缀不会被猜测放宽。
+- `app_id` 为 `[A-Za-z0-9][A-Za-z0-9_.:-]*`、≤64 字符；包内必填且全包唯一。`normalize_app_signature` 与包校验共享同一套规则。
+
+**真实识别接入与范围**：`detection/app_engine.py` 只读取 flow 元数据（`flow.app_protocol`、`flow.http` 的 host/user_agent/server/exchanges、`flow.meta.http/tls/dns` 的 host/SNI/JA3/qnames 等及协议标记、`meta.tls.ja3/ja3s`、`meta.dns.qnames/domains`），并结合本 flow 的 `dns_records`（`query_name/qname/domain`）与 `tls_sessions`（`sni/ja3/ja3s`）构造 `AppContext`；`detection/service.py:identify_apps` 加载**启用**的 `AppSignature`，使用 `app_engine.scan_rules` 匹配并将结果写入 `flow.meta.app_identification`（只复制原 meta 后写入，不改其它字段）。该 JSON 包含 `{engine:"app", status:"matched"|"no_match"|"disabled", signature_version, identified_at, rules_count, matched_count, primary, matches:[{app_id,name,category,protocol,severity,confidence,tags,evidence,score}], observed:{protocols,dst_ports}}`；多个规则命中全部保存，`primary` 为按评分/置信度/app_id 排序的第一条，`evidence` 仅记录实际命中的键与值。
+
+- 触发时机：`orchestrator._handle_flow_event` 在 `flow.created` 事件中先运行 IDS，再独立事务调用 `identify_apps` 并提交；应用识别异常回滚不会撤销已提交的 IDS 结果。单独的 `dns.created`/`tls.created` 事件不重复触发识别。
+- **不是告警**：不创建/更新 `alerts`，不修改 `risk_score`、`alert_count`，不写审计；是 flow 上的应用识别注释。是否开启由设置 `detection.engines.app` 控制（默认 true）；关闭时返回 `status="disabled"` 且不改写已有 meta；禁用某条 AppSignature 等同于不参与匹配；全部未命中为 `no_match`。
+- **不追溯**：仅处理新进入的 `flow.created`；已有流量不会回填，启停/修改/升级特征后不会自动重算历史 flow。未提供单独 HTTP 重算接口；需要时由采集/检测调用同一 service。
+- **覆盖边界**：仅元数据证据匹配，不做载荷 DPI/深度包解析/行为识别/云服务可信认证；不读取 HTTP 方法路径、请求体、证书、数据库协议内部等未提供字段。HTTP UA/Server、TLS SNI、app_protocol 可被伪造或由端口/解析器启发式推断；JA3 是客户端配置线索、可变化/伪造，不能证明对端身份。仅依据采集器实际提供的字段，无法识别的加密负载不会强行归类。内置 93 条是 22 个 category 的应用/协议/服务指纹（含通用协议与云/CDN/客户端等），不是 93 个互异商业应用的完整目录。
+
 ---
 
 ## 5. signatures（特征库与升级）
 
-域：signatures（t5）｜模型：signature_packages、upgrade_sources、upgrade_history、ids_rules、av_signatures｜前缀：`/signatures`｜读 viewer+；写/激活/回滚/升级源 admin。
+域：signatures（t5）｜模型：signature_packages、upgrade_sources、upgrade_history、ids_rules、av_signatures、app_signatures｜前缀：`/signatures`｜读 viewer+；写/激活/回滚/升级源 admin。应用特征库与 IDS/AV 共用包、升级源、历史与自动升级调度。
 
 ### 5.1 状态与包管理
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/signatures/status` | viewer+ | `{ids:{version, package_id?, rule_count, activated_at}, av:{version, package_id?, rule_count, activated_at}, active_packages:[SignaturePackage...], sources:[{id, name, kind, enabled, auto_update, interval_minutes, last_status, last_checked_at, last_error, next_check, due, is_builtin, builtin_key, source_kind, target_kind, display_name, adapter}], builtin:{ips,av}, auto_enabled, interval_minutes, next_check, next_check_source_id, last_check, last_source_check, running_upgrade, source_count, enabled_source_count, auto_source_count, builtin_source_count, custom_source_count, auto_upgrade:{...}, source_templates:[...]}`（全部为加性字段，旧字段保持不变；内置升级源元数据见 §5.2 说明）。 |
-| GET | `/signatures/packages` | viewer+ | 过滤 `kind`（ips/av）、`status`、`source`，分页；默认 `sort=-created_at`。 |
+| GET | `/signatures/status` | viewer+ | `{ids:{version, package_id?, rule_count, activated_at}, av:{version, package_id?, rule_count, activated_at}, app:{version, package_id?, rule_count, activated_at}, active_packages:[SignaturePackage...], sources:[{id, name, kind, enabled, auto_update, interval_minutes, last_status, last_checked_at, last_error, next_check, due, is_builtin, builtin_key, source_kind, target_kind, display_name, adapter}], builtin:{ips,av,app}, auto_enabled, interval_minutes, next_check, next_check_source_id, last_check, last_source_check, running_upgrade, source_count, enabled_source_count, auto_source_count, builtin_source_count, custom_source_count, auto_upgrade:{...}, source_templates:[...]}`（全部为加性字段；内置升级源元数据见 §5.2 说明）。`builtin[app]` 含应用内置库版本/条数/可用状态。 |
+| GET | `/signatures/packages` | viewer+ | 过滤 `kind`（ips/av/app）、`status`、`source`，分页；默认 `sort=-created_at`。 |
 | GET | `/signatures/packages/{id}` | viewer+ | 详情（含 `manifest`）。 |
 | POST | `/signatures/packages/import` | admin | 离线导入：`multipart/form-data`：`file`（特征包，JSON 格式见 §5.3）+ 可选 `kind`（缺省按 manifest 推断）。校验格式与内部 sha256；通过 → 201 SignaturePackage（`source="offline_import", status="inactive"`，等待激活）；格式非法 422 `SIGNATURE_INVALID`；校验和字段不符 422 `CHECKSUM_MISMATCH`；同 `kind+version` 且 status=active → 409 `CONFLICT`。 |
 | GET | `/signatures/packages/{id}/export` | viewer+ | 下载包文件（附件，同导入格式）；文件缺失 409 `FILE_UNAVAILABLE`；写审计。 |
-| POST | `/signatures/packages/{id}/activate` | admin | 激活（仅 inactive）：校验文件 sha256 与 manifest → 将包内规则 upsert 到 `ids_rules/av_signatures`（内置/升级来源规则按 `sid`/`signature_id` 更新；自定义规则保留；包内移除的内置规则只禁用不删除），置该 kind 旧 active 包为 `inactive`，本包 `status="active", activated_at=now`；发布 `signature.updated`。200 `{package, ids_version, av_version}`。校验失败 422 `SIGNATURE_INVALID`（包置 corrupt，不改变当前 active）。已是 active → 409。 |
-| POST | `/signatures/packages/{id}/rollback` | admin | 回滚到该 kind 上一个 active/已被替换的内置包（按 `activated_at` 取最近一个非当前 active 的可用包）；原包置 `rolled_back`，目标包置 `active`，恢复其规则；发布 `signature.updated`。无可用目标 409 `CONFLICT`。200 `{package, ids_version, av_version, rolled_back_package_id}`。 |
+| POST | `/signatures/packages/{id}/activate` | admin | 激活（仅 inactive）：校验文件 sha256 与 manifest → 将包内规则 upsert 到 `ids_rules/av_signatures/app_signatures`（内置/升级来源规则按 `sid`/`signature_id`/`app_id` 更新；自定义规则保留；包内移除的内置规则只禁用不删除），置该 kind 旧 active 包为 `inactive`，本包 `status="active", activated_at=now`；发布 `signature.updated`。200 `{package, ids_version, av_version, app_version}`。校验失败 422 `SIGNATURE_INVALID`（包置 corrupt，不改变当前 active）。已是 active → 409。 |
+| POST | `/signatures/packages/{id}/rollback` | admin | 回滚到该 kind 上一个 active/已被替换的可用包（按 `activated_at` 取最近一个非当前 active 的可用包）；原包置 `rolled_back`，目标包置 `active`，恢复其规则（含 `app_signatures`）；发布 `signature.updated`。无可用目标 409 `CONFLICT`。200 `{package, ids_version, av_version, app_version, rolled_back_package_id}`。 |
 | DELETE | `/signatures/packages/{id}` | admin | 仅非 active 且未被回滚历史引用的包，删除记录与文件 → 204；active → 409。 |
 
 ### 5.2 升级源与升级执行
@@ -362,15 +390,15 @@
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/signatures/upgrade-sources` | viewer+ | 列表（`auth_token` 永不回显，仅返回 `has_auth_token:bool`）；分页。 |
-| POST | `/signatures/upgrade-sources` | admin | `{name, kind:"ips"|"av"|"all", url, mirror_url?, enabled? (默认 true), auto_update? (默认 true), interval_minutes? (60–10080，缺省取设置 `upgrade.interval_minutes`), auth_type? ("none"|"bearer"|"basic"|"header", 默认 none), auth_token?, proxy?, verify_tls? (默认 true, 建议强制 true)}` → 201。`url/mirror_url` 必须 https（若 `upgrade.allow_http=true` 或 NDR_DEMO_MODE 允许 http 并给出警告）；非法 URL 422。`url/mirror_url` 不得等于内置升级源 URL（见下），否则 409 `details.reason="builtin_url_reserved"`。出站安全（T32）：所有升级源 URL（保存时与每次下载/探测前）经统一出站守卫校验——元数据地址/链路本地/保留地址**永远拒绝**；私网与回环地址仅在 `upgrade.allow_http=true` 或演示模式下允许（用于内网镜像/演示），否则 422 `details.reason="ssrf_blocked"`；升级下载使用禁止重定向的 opener（3xx 视为失败）。 |
+| POST | `/signatures/upgrade-sources` | admin | `{name, kind:"ips"|"av"|"app"|"all", url, mirror_url?, enabled? (默认 true), auto_update? (默认 true), interval_minutes? (60–10080，缺省取设置 `upgrade.interval_minutes`), auth_type? ("none"|"bearer"|"basic"|"header", 默认 none), auth_token?, proxy?, verify_tls? (默认 true, 建议强制 true)}` → 201。`url/mirror_url` 必须 https（若 `upgrade.allow_http=true` 或 NDR_DEMO_MODE 允许 http 并给出警告）；非法 URL 422。`url/mirror_url` 不得等于内置升级源 URL（见下），否则 409 `details.reason="builtin_url_reserved"`。出站安全（T32）：所有升级源 URL（保存时与每次下载/探测前）经统一出站守卫校验——元数据地址/链路本地/保留地址**永远拒绝**；私网与回环地址仅在 `upgrade.allow_http=true` 或演示模式下允许（用于内网镜像/演示），否则 422 `details.reason="ssrf_blocked"`；升级下载使用禁止重定向的 opener（3xx 视为失败）。 |
 | GET/PATCH/DELETE | `/signatures/upgrade-sources/{id}` | admin | 同字段；`auth_token` 省略=不变、`""`=清除；`enabled=false` 即停用。DELETE：有 running 升级历史时 409，否则 204。**内置升级源保护（T68）**：内置源仅允许 PATCH `enabled/auto_update/interval_minutes`，若提交的 `name/kind/url/mirror_url/auth_type/auth_token/proxy/verify_tls` 有实际变化 → 409 `details.reason="builtin_source_immutable"`（`details.fields`），未变化字段忽略；DELETE 内置源 → 409 `details.reason="builtin_source_immutable"`（`details.builtin_key`）。自定义源改 URL 命中内置 URL 同样 409 `builtin_url_reserved`。 |
-| POST | `/signatures/upgrade-sources/builtin/restore` | admin | 幂等补建 2 个内置升级源（ET Open / URLhaus；已存在的按 URL 跳过，删除内置源后由本端点或服务重启恢复），写审计 `signatures.source.seed_builtin`；200 `{seeded, existing, skipped, reason, sources:[...]}`。 |
-| POST | `/signatures/upgrade-sources/{id}/test` | admin | 探测源可用性：200 `{ok, status:"ok"|"failed", http_status?, latency_ms, message, kind, checked_at}`，更新 `last_checked_at/last_status/last_error`；失败不返回 5xx。普通源：2xx 且响应为合法特征包或含 `packages` 的升级清单才 `ok=true`。内置适配器源（`adapter=et_open|urlhaus_domains`，T68）：实际下载并内存转换/校验，2xx 且转换后规则数 >0 才 `ok=true`，响应追加 `adapter, rules_count, version, sha256, summary, sample, is_builtin`。 |
-| POST | `/signatures/upgrade/run` | admin | `{kind?:"ips"|"av"|"all" (默认 all), source_id?}` → 202 `{history_id, status:"running", kind, source_id, started_at}`。按 kind/源执行 检查→下载→校验 sha256→激活（失败保留当前 active 并记录）。内置适配器源在内存中转换真实 feed 为确定性特征包（同 feed 生成同版本/同 SHA256），激活后 active 包 `source="upgrade"`；feed 未变时第二次升级为成功空操作（历史 `status=success`、`detail.applied=[]`、`detail.steps` 含 `step=skip, reason=already_current`）。同时最多一个运行中的升级任务（重复请求 409 `details.reason="upgrade_in_progress"`）；无可用源 422 `details.reason="no_upgrade_source"`。 |
-| GET | `/signatures/upgrade/summary` | viewer+ | 升级状态汇总 `{upgrade_summary:{ok, status:"ready"|"running"|"no_sources", can_upgrade, reason, message, auto_enabled, interval_minutes, next_check, next_check_source_id, last_check, last_source_check, running_upgrade, source_count, enabled_source_count, auto_source_count, sources, builtin:{ips, av}}}`（不发起外部请求）。 |
+| POST | `/signatures/upgrade-sources/builtin/restore` | admin | 幂等补建 3 个内置升级源（ET Open / URLhaus / abuse.ch SSLBL JA3 应用特征增强；已存在的按 URL 跳过，删除内置源后由本端点或服务重启恢复），写审计 `signatures.source.seed_builtin`；200 `{seeded, existing, skipped, reason, sources:[...]}`。 |
+| POST | `/signatures/upgrade-sources/{id}/test` | admin | 探测源可用性：200 `{ok, status:"ok"|"failed", http_status?, latency_ms, message, kind, checked_at}`，更新 `last_checked_at/last_status/last_error`；失败不返回 5xx。普通源：2xx 且响应为合法特征包或含 `packages` 的升级清单才 `ok=true`。内置适配器源（`adapter=et_open|urlhaus_domains|abusech_ja3`）：实际下载并内存转换/校验，2xx 且转换后规则数 >0 才 `ok=true`，响应追加 `adapter, rules_count, version, sha256, summary, sample, is_builtin`。 |
+| POST | `/signatures/upgrade/run` | admin | `{kind?:"ips"|"av"|"app"|"all" (默认 all), source_id?}` → 202 `{history_id, status:"running", kind, source_id, started_at}`。按 kind/源执行 检查→下载→校验 sha256→激活（失败保留当前 active 并记录）。内置适配器源在内存中转换真实 feed 为确定性特征包（同 feed 生成同版本/同 SHA256），激活后 active 包 `source="upgrade"`；`abusech_ja3` 的 app 包保留全部内置应用指纹并附加 JA3 黑名单指纹（合计 ≤2000 条）；feed 未变时第二次升级为成功空操作（历史 `status=success`、`detail.applied=[]`、`detail.steps` 含 `step=skip, reason=already_current`）。同时最多一个运行中的升级任务（重复请求 409 `details.reason="upgrade_in_progress"`）；无可用源 422 `details.reason="no_upgrade_source"`。 |
+| GET | `/signatures/upgrade/summary` | viewer+ | 升级状态汇总 `{upgrade_summary:{ok, status:"ready"|"running"|"no_sources", can_upgrade, reason, message, auto_enabled, interval_minutes, next_check, next_check_source_id, last_check, last_source_check, running_upgrade, source_count, enabled_source_count, auto_source_count, sources, builtin:{ips, av, app}}}`（不发起外部请求）。 |
 | POST | `/signatures/upgrade/check` | admin | 检查源：可选 `{source_id?}`（缺省检查全部升级源，含内置源），逐个探测更新源状态；内置适配器源会实际下载并转换校验（不激活）；200 `{ok, status:"ok"|"partial"|"failed"|"no_sources", reason, message, source_count, checked_at, sources:[{source_id, name, kind, enabled, ...probe, is_builtin, ...}]}`；无可用源/全部失败仍返回 200（`ok=false`），写审计 `signatures.upgrade.check`。 |
-| POST | `/signatures/builtin/{kind}/restore` | admin | 恢复内置特征库：`kind` ∈ `ips`（内置 IDS 规则）或 `av`（内置 AV 特征），其它值 422；重新启用内置规则/特征并写入设置当前版本，200 `{kind, package, ids_version, av_version, already_active, builtin}`；写审计 `signatures.builtin.restore`。 |
-| GET | `/signatures/upgrade-history` | viewer+ | 过滤 `kind`、`status`、`source_id`、`action`、`start`/`end`、分页；默认 `sort=-started_at`。 |
+| POST | `/signatures/builtin/{kind}/restore` | admin | 恢复内置特征库：`kind` ∈ `ips`（内置 IDS 规则）、`av`（内置 AV 特征）或 `app`（内置应用特征），其它值 422；重新启用内置规则/特征并写入设置当前版本，200 `{kind, package, ids_version, av_version, app_version, already_active, builtin}`；写审计 `signatures.builtin.restore`。 |
+| GET | `/signatures/upgrade-history` | viewer+ | 过滤 `kind`（含 `app`）、`status`、`source_id`、`action`、`start`/`end`、分页；默认 `sort=-started_at`。 |
 | GET | `/signatures/upgrade-history/{id}` | viewer+ | 详情（含 `detail` JSON）。 |
 
 ### 5.3 离线包格式（JSON，`Content-Type: application/json`）
@@ -393,10 +421,10 @@
 }
 ```
 
-- `kind="ips"` 时 `rules` 为 IdsRule 字段（`sid`、`name`、`severity`、`protocol`、`pattern_type`、`pattern` 必填）；`kind="av"` 时 `rules` 为 AvSignature 字段（`signature_id`、`name`、`severity`、`match_type`、`pattern` 必填）。
-- `checksum_sha256`（包文件内）= sha256( UTF-8( JSON.stringify(rules, 键按字典序、无多余空白) ) )；导入/激活时必须校验，服务端以同样规范化方式计算（`json.dumps(rules, sort_keys=True, separators=(",",":"), ensure_ascii=False)`）。同时 `SignaturePackage.checksum_sha256` 记录包文件的 sha256 用于升级下载校验。
-- 激活语义：内置包与升级包 `source="builtin"|"upgrade"`；activate 时对包内规则按 `sid/signature_id` upsert，新规则 `is_builtin=true`。旧的 active 包中但新包不存在的规则 → `enabled=false`（不删除，保留自定义覆盖）。自定义规则（`is_builtin=false`）永不被包覆盖。
-- 内置特征库（`source="builtin"`）随代码发布，首次启动或当前无 active 包时自动导入激活，版本如 `1.0.0-builtin`；升级后的版本写入设置 `signature.ids_version`/`signature.av_version`。
+- `kind="ips"` 时 `rules` 为 IdsRule 字段（`sid`、`name`、`severity`、`protocol`、`pattern_type`、`pattern` 必填）；`kind="av"` 时 `rules` 为 AvSignature 字段（`signature_id`、`name`、`severity`、`match_type`、`pattern` 必填）；`kind="app"` 时 `rules` 为 AppSignature 字段（`app_id`、`name`、`severity`、`match` 必填，`protocol` 缺省 `any`、`category` 缺省 `generic`、`enabled` 缺省 true、`confidence` 缺省 80；`match` 规则同 §4.4，包内 `app_id` 不得重复）。`protocol` 是展示标签，真实协议限制写 `match.protocols`；`app_id` 只能匹配 `[A-Za-z0-9][A-Za-z0-9_.:-]*`。包内每条经 `normalize_app_signature(require_app_id=True)` 校验。
+- `checksum_sha256`（包文件内）= sha256( UTF-8( JSON.stringify(rules, 键按字典序、无多余空白) ) )；导入/激活时必须校验，服务端以同样规范化方式计算（`json.dumps(rules, sort_keys=True, separators=(",",":"), ensure_ascii=False)`）。同时 `SignaturePackage.checksum_sha256` 记录包文件的 sha256 用于升级下载校验。三类 kind 使用同一规则数组 checksum 算法，`kind` 必须为 `ips/av/app` 之一且与包内容一致。
+- 激活语义：内置包与升级包 `source="builtin"|"upgrade"`；activate 时对包内规则按 `sid/signature_id/app_id` 分别 upsert 到 `ids_rules`/`av_signatures`/`app_signatures`，新规则 `is_builtin=true`。旧的 active 包中但新包不存在的规则 → `enabled=false`（不删除，保留自定义覆盖）。自定义规则（`is_builtin=false`）永不被包覆盖；应用包激活不影响 ids/av（反之亦然）。回滚按同 kind 恢复对应规则表及版本设置。
+- 内置特征库（`source="builtin"`）随代码发布，首次启动或当前无 active 包时自动导入激活，版本如 `1.0.0-builtin`；应用内置库为 `1.0.0-builtin`、93 条规则（`app_builtin.json`，`app-0001`…`app-0093`）。升级后的版本写入设置 `signature.ids_version`/`signature.av_version`/`signature.app_version`。`app` 的官方内置升级源为 abuse.ch SSLBL JA3 黑名单（`https://sslbl.abuse.ch/blacklist/ja3_fingerprints.csv`，`adapter=abusech_ja3`，混合包=内置 93 条+JA3 指纹），属于补充恶意 TLS 指纹源、上游内容最后更新 2021-08-03，不等同完整最新应用目录；实际下载/转换成功才升级，否则保留旧版并记录失败。
 
 ---
 
@@ -804,6 +832,23 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 > 实现注意：`incidents.affected_asset_ids`、`mitre_tactics`、`kill_chain_phases` 为 JSON 数组；查询 `asset_id` 在 affected_asset_ids 内用 JSON 包含（SQLite 用 LIKE 或 json_each，按实现选择）。事件列表默认 `include` 无 timeline/comments。告警列表 `include=evidence` 仅对细节页。**事件状态机**：`open→investigating→contained→resolved→closed`（允许 open→contained→resolved，investigating→resolved，contained→closed 等向前跳跃；closed 仅从 resolved/contained；resolved 可 reopen 到 investigating（`resolved_at` 清空）？允许 reopened: resolved→investigating 是唯一后退；其它非法 422）。
 
+#### 12.2.1 MITRE ATT&CK 确定性补全（加性，无新字段/无表结构变化）
+
+旧告警常仅落库告警类型、阶段或规则网络线索，`mitre_tactic`/`mitre_technique` 为 NULL，事件汇总随之得到空 `mitre_tactics`。自 2026-12-17 起，`incidents.mitre` 提供无依赖的确定性解析并在写入、汇总、读取时补全；不新增 API 字段、不改数据库列、不需要迁移。
+
+- **优先显式值**：已有 `mitre_tactic`/`mitre_technique`/`mitre_tactics` 保留原文（例如旧数据的 `reconnaissance`）；仅补空项。已有技术而无战术时可由技术反推战术；已有战术与技术不匹配时不拼接推导出的技术。合并按规范化战术去重（`TA####`、英文/中文/下划线别名等价），输出顺序为事件已有值在前、关联告警新增值在后。无法识别的输入返回空而不是猜测。
+- **告警**：`GET /alerts`、`GET /alerts/{id}`、`POST /alerts` 返回的 `mitre_tactic`/`mitre_technique`（`alert_to_dict`），以及事件摘要内告警的 `mitre_tactic`（`alert_summary`），是补全后的有效值；`POST /alerts` 创建时会把补全结果落库为空列；升级、事件重算时只为空列回填，不覆盖原值。过滤参数（如 `/alerts?mitre_tactic=`）仍按数据库原列筛选，不扩宽历史匹配语义。AV 命中的新告警同样写入确定性映射，IDS 生成告警时补全其 `alert_kwargs`。
+- **事件**：`POST /incidents`、`POST /alerts/{id}/escalate`、关联/解除告警、重建攻击链触发的重算会合并 `incident.mitre_tactics` 与各关联告警的解析战术（按告警 id 升序），为空时再按事件 `attack_type`/标题/摘要/标签/`attack_stage`/阶段推断。重算只加不删：告警被解除、失联（orphan）或无法映射时不清空既有战术历史。`GET /incidents/{id}` 只读地把关联告警并入响应（不写库），所以修复前已存在且字段为空的历史事件也能直接展示；`PATCH /incidents/{id}`、`POST /incidents`、`POST /incidents/{id}/alerts` 的响应同样带补全后的 `mitre_tactics`。`GET /incidents` 列表项不新增字段。
+- **攻击链**：重建链时，告警/流/DNS/TLS 节点采用所属告警的解析战术与技术，资产节点取关联告警的有效映射，事件 `mitre_tactics` 合并；`GET /incidents/{id}/attack-chain` 读取历史节点时，若该节点两个字段仍都为空，则以其 `phase` 调用同一确定性映射补全（只读）。日志节点仅在已匹配告警时填入告警映射。
+
+**确定性映射（按顺序匹配；代表性规则）**
+
+1. 精确 `alert_type`（次为 `category`/证据分类）表：`sql_injection`/`sqli` → TA0001 Initial Access / T1190；`xss` → TA0002 Execution / T1059.007；`command_execution`/`command_injection`/`rce` → TA0002 / T1059；`powershell` → TA0002 / T1059.001；`webshell` → TA0003 / T1505.003；`path_traversal`/`exploit`/`web_attack` → TA0001 / T1190；`port_scan`/`scan` → TA0007 / T1046；`host_sweep` → TA0007 / T1018；`recon`/`reconnaissance` → TA0043 / T1595；`brute_force`/`failed_login`/`password_spray` → TA0006 / T1110；`c2`/`beacon`/`command_and_control`/`trojan_activity` → TA0011 / T1071；`dns_tunnel` → TA0011 / T1071.004；`dga` → TA0011 / T1568.002；`icmp_tunnel` → TA0011 / T1572；`tor` → TA0011 / T1090.003；`data_exfiltration` → TA0010 / T1041；`lateral_movement` → TA0008 / T1021；`ransomware` → TA0040 / T1486；`coin_mining` → TA0040 / T1496；`wiper` → TA0040 / T1485；`ddos` → TA0040 / T1498；`phishing` → TA0001 / T1566；`credential_dump`/`credential_theft`/`mimikatz` → TA0006 / T1003；仅有战术的 `credential_access`、`persistence`、`privilege_escalation`、`defense_evasion`、`impact`、`execution`、`discovery`、`collection` 等在表中不臆造技术。
+2. 关键词（大小写不敏感，扫描 `alert_type`/阶段/标题/描述/规则名/分类/标签及证据里的 `rule_name`/`signature_name`/`malware_family`/`category`/MITRE 名称；下划线按空格归一）：勒索/ransom → TA0040 / T1486；挖矿/coin miner/xmrig → TA0040 / T1496；webshell → TA0003 / T1505.003；mimikatz/lsass → TA0006 / T1003；DNS 隧道 → TA0011 / T1071.004；DGA → TA0011 / T1568.002；一般隧道 → TA0011 / T1572；C2/Cobalt Strike/Meterpreter/beacon/木马家族 → TA0011 / T1071；反弹 shell → TA0011（无技术）；数据外泄 → TA0010 / T1041；横向/psexec → TA0008 / T1021；SQL 注入 → TA0001 / T1190；XSS → TA0002 / T1059.007；PowerShell → TA0002 / T1059.001；命令注入/代码执行 → TA0002 / T1059；目录穿越 → TA0001 / T1190；钓鱼 → TA0001 / T1566；暴力破解/登录失败 → TA0006 / T1110；端口/漏洞扫描 → TA0007 / T1046；主机发现 → TA0007 / T1018；侦察 → TA0043 / T1595；后门/持久化 → TA0003；提权 → TA0004；混淆/加壳 → TA0005 / T1027；宏/脚本投放 → TA0002 / T1059。
+3. 最后用 `kill_chain_phase` 兜底：`recon` → TA0043；`initial_access` → TA0001；`execution` → TA0002；`persistence` → TA0003；`privilege_escalation` → TA0004；`defense_evasion` → TA0005；`credential_access` → TA0006；`discovery` → TA0007；`lateral_movement` → TA0008；`collection` → TA0009；`command_and_control` → TA0011；`exfiltration` → TA0010；`impact` → TA0040；`unknown` 与无匹配 → 空。
+
+输出约定：推断值使用规范 `TA####` 战术码，前端 `tacticLabel` 按既有 `TA0043/...` 标签表渲染中文名，老值（英文 snake 名、中文名）兼容保留。测试见 `src/backend/tests/incidents/test_mitre_mapping.py`、`test_incident_mitre.py` 与 `src/frontend/src/pages/events/EventDetailPage.mitre.test.tsx`、`src/frontend/src/pages/screen/AttackChainPage.mitre.test.tsx`。
+
 ### 12.3 关联规则
 
 **CorrelationRule 字段**：`{id, name, description, enabled, priority, conditions, group_by, window_seconds, min_alerts, severity, attack_type, mitre_stages, is_builtin, created_by, created_at, updated_at}`。
@@ -1060,15 +1105,15 @@ POST /api/v1/ai/providers
 
 ### 16.4 AI 报告
 
-**AiReport 字段**：`{id, report_uid, title, report_type, format, status, ref_type, ref_id, period_start, period_end, content_markdown, content_json, file_path, provider, model, is_fallback, error, generated_by, created_at, updated_at}`。
+**AiReport 字段**：`{id, report_uid, title, report_type, format, available_formats, status, ref_type, ref_id, period_start, period_end, content_markdown, content_json, file_path, provider, model, is_fallback, error, generated_by, created_at, updated_at}`。`available_formats` 仅在 `status="ready"` 且 `content_markdown` 非空时为 `["md","json","docx","pdf"]`，否则为 `[]`（列表与详情一致）；`content_markdown`/`content_json` 仅详情返回。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/ai/reports` | analyst+ | `{report_type:"daily"|"weekly"|"incident"|"custom", title?, format? ("markdown" 默认 | "json"), ref_type? ("incident"), ref_id?, period_start?, period_end?, prompt? (≤2000)}` → 201 `{...report, status:"ready"|"failed"}`。同步生成（上限 60s；远程超时走 fallback）。数据聚合：daily=最近 24h；weekly=最近 7 天；incident=指定事件全量（ref_id 必填，缺失 422）；custom=给定周期或 24h。内容：概览 KPI、告警/事件统计与 top、关键事件分析、攻击链摘要、IOC/情报命中、响应动作、建议；`format="markdown"` → `content_markdown`；`format="json"` → `content_json={summary, kpi, top_alerts, top_incidents, attack_chains, ioc_hits, response_actions, recommendations, generated_by:"ai"|"fallback", limitations?}`，同时生成 markdown 版。失败（数据查询异常）→ `status="failed", error`，仍 201。落盘 `<data_dir>/reports/<report_uid>.md|.json`（`file_path`）。`ai_usage request_type="report"`；发布 `ai.report`；写审计。 |
+| POST | `/ai/reports` | analyst+ | `{report_type:"daily"/"weekly"/"incident"/"custom", title?, format? ("markdown" 默认，"json"，"docx"，"pdf"), ref_type? ("incident"), ref_id?, period_start?, period_end?, prompt? (≤2000)}` → 201 `{...report, status:"ready"/"failed"}`。同步生成（上限 60s；远程超时走 fallback）。数据聚合：daily=最近 24h；weekly=最近 7 天；incident=指定事件全量（ref_id 必填，缺失 422）；custom=给定周期或 24h。内容：概览 KPI、告警/事件统计与 top、关键事件分析、攻击链摘要、IOC/情报命中、响应动作、建议；`format="markdown"` → `content_markdown`；`format="json"` → `content_json={summary, kpi, top_alerts, top_incidents, attack_chains, ioc_hits, response_actions, recommendations, generated_by:"ai"/"fallback", limitations?}`，同时生成 markdown 版。失败（数据查询异常）→ `status="failed", error`，仍 201。成功时总是落盘 `<data_dir>/reports/<report_uid>.md/.json/.docx/.pdf` 四件，`file_path` 指向所选 `format` 对应文件；`format` 非法（含未知值）→ 422；`format` 经 `strip().lower()` 归一化（大小写与首尾空白不敏感）。DOCX（纯标准库 zipfile + WordprocessingML）与 PDF（纯标准库 Type0/STSong-Light/UniGB-UCS2-H + ToUnicode CMap，A4 自动分页、跨页表头重复、长行换行，不依赖系统字体）包含 Markdown 全部章节，并将「研判建议」作为醒目独立章节逐条列出。若落盘 `OSError` 则追加到 `limitations`、`file_path=null`，报告仍 `ready`（正文可下载，docx/pdf 缺失时按需重建）。`ai_usage request_type="report"`；发布 `ai.report`；写审计。 |
 | GET | `/ai/reports` | viewer+ | 过滤 `report_type`、`status`、`ref_type`、`ref_id`、`start`/`end`（created_at）、分页；默认 `sort=-created_at`；列表省略 `content_markdown/content_json`。 |
 | GET | `/ai/reports/{id}` | viewer+ | 详情（含内容）。 |
-| GET | `/ai/reports/{id}/download` | viewer+ | `format=md`（默认）|`json` → 附件下载 `<report_uid>.md|json`；无内容/失败 409 `details.reason="report_not_ready"`；写审计。 |
-| DELETE | `/ai/reports/{id}` | analyst+/admin | 204（同时删文件）。 |
+| GET | `/ai/reports/{id}/download` | viewer+ | `format=md`（默认，别名 `markdown`）/ `json` / `docx` / `pdf` → `Content-Disposition: attachment; filename="<report_uid>.<ext>"`，媒体类型分别为 `text/markdown; charset=utf-8`、`application/json; charset=utf-8`、`application/vnd.openxmlformats-officedocument.wordprocessingml.document`、`application/pdf`。未完成（`status != ready`）409 `details.reason="report_not_ready"`；md/json 无内容、或 docx/pdf 无 `content_markdown` → 409 `reason="report_not_ready"`；docx/pdf 落盘文件缺失或为空时按需从 `content_markdown` 重建并尽力写回 `<data_dir>/reports/<report_uid>.<ext>`，导出异常 500 `EXPORT_FAILED`；非法 format 422；写审计（`format` 归一为 `md`/`json`/`docx`/`pdf`）。 |
+| DELETE | `/ai/reports/{id}` | analyst+/admin | 204（同时删除 `.md`、`.json`、`.docx`、`.pdf` 落盘文件）。 |
 
 ### 16.5 用量
 
@@ -1365,7 +1410,7 @@ POST /api/v1/ai/providers
 
 ---
 
-## 20. 字段与模型映射（58 张表 → API）
+## 20. 字段与模型映射（61 张表 → API）
 
 所有表位于 `Base.metadata`（`backend/app/models/`），SQLite 与 PostgreSQL 通用，字符串枚举常量来自 `app/models/enums.py`。以下为每个资源 API 的**规范字段名**；API 字段与列名一致，除特别注明。
 
@@ -1429,6 +1474,9 @@ POST /api/v1/ai/providers
 | 56 | network_interfaces | /network/interfaces（§18） | |
 | 57 | static_routes | /network/routes（§18） | |
 | 58 | ws_tickets | /auth/ws-ticket（§2、§19） | WebSocket 一次性握手票据；仅存 `ticket_hash`，明文票据只在签发响应中返回一次，不暴露任何查询端点 |
+| 59 | tls_session_keys | /capture/tls/keys（§3） | TLS 解密密钥元数据；secret 不回显/不返回；导入/删除需 admin 并写审计 |
+| 60 | ioc_sources | /intel/ioc-sources（§7） | IOC 订阅源；端点与脱敏语义见 §7 |
+| 61 | app_signatures | /detection/app-signatures（§4.4） | 应用指纹；`match` 为元数据条件 JSON；内置仅可改 enabled/severity/confidence；应用识别写 flow.meta 不改告警 |
 
 **脱敏/不回显字段汇总**（任何列表/详情/导出/WS 均不得泄漏）：`users.password_hash`、`refresh_tokens.token_hash`、`api_tokens.token_hash`（明文仅创建返回）、`probe_nodes.secret_hash`、`probe_enrollment_tokens.token_hash`（明文仅创建返回）、`confirmation_tokens.token_hash`（明文仅签发返回）、`intel_providers.api_key`、`upgrade_sources.auth_token`、`firewall_devices.password/api_key`、`notification_channels.config` 敏感键（返回 `"***"`）、`ai_providers.api_key`、`recovered_files.storage_path`、`pcap_files.storage_path`、`signature_packages.file_path`、`ai_reports.file_path`、`intel_cache.raw`（不直接暴露）。审计日志对敏感值打码。
 
@@ -1455,8 +1503,8 @@ POST /api/v1/ai/providers
 | /audit-logs | — | — | A（导出同） |
 | capture：interfaces, stats, tasks list/get, pcaps list/get/download, flows, dns, tls, tls keys list（导入/删除仅 admin）, files list/get/download（下载仅 analyst+） | ✓（文件下载 —） | ✓ | ✓ |
 | capture：tasks 创建/修改/启动/暂停/停止/删除、replay、pcap 上传/删除 | — | 创建/启动/暂停/停止/删除 task ✓；pcap 上传 ✓；pcap 删除 A | ✓ |
-| detection：engines list、summary、rules/signatures list/get | ✓ | ✓ | ✓ |
-| detection：ids-rules / av-signatures 创建/修改/删除/导入、rescan、files/{id}/scan | — | 规则/签名 CRUD+导入 ✓；scan/rescan ✓ | ✓ |
+| detection：engines list、summary、rules/signatures/app-signatures list/get | ✓ | ✓ | ✓ |
+| detection：ids-rules / av-signatures / app-signatures 创建/修改/删除/导入、rescan、files/{id}/scan | — | 规则/签名/应用特征 CRUD+导入 ✓；scan/rescan ✓（应用特征内置仅可 PATCH enabled/severity/confidence） | ✓ |
 | detection：PATCH /detection/engines/{name} | — | — | A |
 | signatures：status, packages list/get, upgrade-sources list（api_key 不回显）, upgrade-history list | ✓ | ✓ | ✓ |
 | signatures：packages import/activate/rollback/delete、upgrade-sources CRUD/test、upgrade/run | — | — | A |

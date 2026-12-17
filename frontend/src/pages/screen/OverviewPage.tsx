@@ -576,6 +576,7 @@ export default function OverviewPage() {
           sub={`未处置 ${formatNumber(kpi?.alerts_open ?? 0)} · 严重 ${formatNumber(kpi?.alerts_critical ?? 0)}`}
           icon={<AlertTriangle size={13} aria-hidden />}
           color={CHART_CINNABAR}
+          onClick={() => navigate('/alerts')}
         />
         <ScreenKpi
           data-testid="kpi-incidents"
@@ -584,6 +585,7 @@ export default function OverviewPage() {
           sub={`新增 ${formatNumber(kpi?.incidents_new ?? 0)} · 高危告警 ${formatNumber(kpi?.alerts_high ?? 0)}`}
           icon={<Siren size={13} aria-hidden />}
           color={CHART_GOLD}
+          onClick={() => navigate('/events')}
         />
         <ScreenKpi
           data-testid="kpi-assets"
@@ -593,6 +595,7 @@ export default function OverviewPage() {
           sub={`失陷恶意文件 ${formatNumber(kpi?.files_malicious ?? 0)} · IOC 命中 ${formatNumber(kpi?.iocs_hits ?? 0)}`}
           icon={<ShieldAlert size={13} aria-hidden />}
           color="var(--tj-sev-high)"
+          onClick={() => navigate('/assets')}
         />
         <ScreenKpi
           data-testid="kpi-probes"
@@ -602,6 +605,7 @@ export default function OverviewPage() {
           sub={`启用 IOC ${formatNumber(kpi?.iocs_active ?? 0)} 条`}
           icon={<Radio size={13} aria-hidden />}
           color={CHART_OK}
+          onClick={() => navigate('/distributed?tab=nodes')}
         />
       </div>
 
@@ -788,7 +792,7 @@ export default function OverviewPage() {
                 actions={
                   <button
                     type="button"
-                    onClick={() => navigate('/traffic')}
+                    onClick={() => navigate('/search?scope=flows')}
                     className="inline-flex items-center gap-1 text-caption text-ink-3 transition-colors hover:text-cyan-400 focus-visible:outline-none"
                   >
                     全流量 <ArrowRight size={12} aria-hidden />

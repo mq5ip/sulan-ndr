@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
+from app.domains.incidents.mitre import complete_mitre
+
 MAX_EVIDENCE_VALUE = 500
 GENERIC_TEXT_LIMIT = 4096
 
@@ -787,6 +789,18 @@ def alert_kwargs(rule: Any, match: RuleMatch, ctx: ScanContext, *, now: Optional
     for t in ("ids", category):
         if t and t not in tags:
             tags.append(t)
+    mitre_tactic, mitre_technique = complete_mitre(
+        getattr(rule, "mitre_tactic", None),
+        getattr(rule, "mitre_technique", None),
+        alert_type=alert_type,
+        kill_chain_phase=getattr(rule, "kill_chain_phase", None),
+        title=name,
+        description=desc,
+        tags=tags,
+        evidence=evidence,
+        rule_name=name,
+        category=category,
+    )
     return {
         "title": ("[IDS] " + name)[:255],
         "description": (desc + "（命中字段 " + match.field + "）")[:4000],
@@ -797,8 +811,8 @@ def alert_kwargs(rule: Any, match: RuleMatch, ctx: ScanContext, *, now: Optional
         "confidence": confidence,
         "rule_id": _as_int(getattr(rule, "id", None)),
         "rule_sid": sid[:64],
-        "mitre_tactic": getattr(rule, "mitre_tactic", None),
-        "mitre_technique": getattr(rule, "mitre_technique", None),
+        "mitre_tactic": mitre_tactic,
+        "mitre_technique": mitre_technique,
         "kill_chain_phase": getattr(rule, "kill_chain_phase", None),
         "src_ip": ctx.src_ip,
         "src_port": _as_int(ctx.src_port),

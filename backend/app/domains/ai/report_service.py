@@ -1,4 +1,4 @@
-"""AI report generation: data aggregation, narrative (remote with local fallback), markdown/json, files."""
+"""AI report generation: data aggregation, narrative (remote with local fallback), markdown/json/docx/pdf files."""
 from __future__ import annotations
 
 import json
@@ -33,10 +33,19 @@ from app.models.traffic import Flow
 from . import context, providers
 from .insight_service import _parse_json_object
 from .provider_service import LOCAL_MODEL, new_uid, record_usage
+from .report_exporters import DOCX_MEDIA_TYPE, PDF_MEDIA_TYPE, build_docx, build_pdf
 
 _NL = chr(10)
 REPORT_TYPES = ("daily", "weekly", "incident", "custom")
-REPORT_FORMATS = ("markdown", "json")
+REPORT_FORMATS = ("markdown", "json", "docx", "pdf")
+# Download format (canonical) -> (media type, file suffix).
+_DOWNLOAD_FORMATS: dict[str, tuple[str, str]] = {
+    "md": ("text/markdown; charset=utf-8", ".md"),
+    "json": ("application/json; charset=utf-8", ".json"),
+    "docx": (DOCX_MEDIA_TYPE, ".docx"),
+    "pdf": (PDF_MEDIA_TYPE, ".pdf"),
+}
+_REPORT_FILE_SUFFIXES = (".md", ".json", ".docx", ".pdf")
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 REPORT_NARRATIVE_LIMIT = 3000
@@ -93,6 +102,7 @@ def serialize_report(rep: AiReport, *, include_content: bool = True) -> dict[str
         "title": rep.title,
         "report_type": rep.report_type,
         "format": rep.format,
+        "available_formats": ["md", "json", "docx", "pdf"] if rep.status == "ready" and rep.content_markdown else [],
         "status": rep.status,
         "ref_type": rep.ref_type,
         "ref_id": rep.ref_id,
@@ -641,7 +651,7 @@ def create_report(db: Session, data: dict[str, Any], *, user: Any, request: Any 
     if fmt is None or fmt == "":
         fmt = "markdown"
     if not isinstance(fmt, str) or fmt.strip().lower() not in REPORT_FORMATS:
-        _bad("format", "format 必须为 markdown 或 json")
+        _bad("format", "format 必须为 markdown、json、docx 或 pdf 之一")
     fmt = fmt.strip().lower()
     prompt = data.get("prompt")
     if prompt is not None:
@@ -807,9 +817,16 @@ def create_report(db: Session, data: dict[str, Any], *, user: Any, request: Any 
             reports_dir.mkdir(parents=True, exist_ok=True)
             md_path = reports_dir / (rep.report_uid + ".md")
             json_path = reports_dir / (rep.report_uid + ".json")
+            docx_path = reports_dir / (rep.report_uid + ".docx")
+            pdf_path = reports_dir / (rep.report_uid + ".pdf")
+            docx_bytes = build_docx(content_markdown, title=title)
+            pdf_bytes = build_pdf(content_markdown, title=title, report_uid=rep.report_uid)
             md_path.write_text(content_markdown, encoding="utf-8")
             json_path.write_text(json.dumps(content_json, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-            rep.file_path = str(md_path if fmt == "markdown" else json_path)
+            docx_path.write_bytes(docx_bytes)
+            pdf_path.write_bytes(pdf_bytes)
+            primary_files = {"markdown": md_path, "json": json_path, "docx": docx_path, "pdf": pdf_path}
+            rep.file_path = str(primary_files[fmt])
         except OSError as exc:
             logger_msg = "报告文件落盘失败：" + str(exc)[:200]
             content_json.setdefault("limitations", []).append(logger_msg)
@@ -918,31 +935,72 @@ def list_reports(
     return list(rows), total
 
 
-def download_content(db: Session, rep: AiReport, fmt: str, *, user: Any, request: Any = None) -> tuple[str, str, str]:
-    """Returns (content, media_type, filename)."""
+def _export_path(rep: AiReport, fmt_n: str) -> Path:
+    return Path(settings.data_dir) / "reports" / (rep.report_uid + _DOWNLOAD_FORMATS[fmt_n][1])
+
+
+def _render_export(rep: AiReport, fmt_n: str) -> bytes:
+    content_markdown = rep.content_markdown or ""
+    if fmt_n == "docx":
+        return build_docx(content_markdown, title=rep.title)
+    return build_pdf(content_markdown, title=rep.title, report_uid=rep.report_uid)
+
+
+def _read_saved_export(rep: AiReport, fmt_n: str) -> bytes | None:
+    try:
+        data = _export_path(rep, fmt_n).read_bytes()
+    except OSError:
+        return None
+    return data or None
+
+
+def _persist_export(rep: AiReport, fmt_n: str, data: bytes) -> None:
+    """Best-effort write-back of an on-demand export; failure never blocks the download."""
+    try:
+        path = _export_path(rep, fmt_n)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    except OSError:
+        pass
+
+
+def download_content(db: Session, rep: AiReport, fmt: str, *, user: Any, request: Any = None) -> tuple[str | bytes, str, str]:
+    """Returns (content, media_type, filename).
+
+    markdown/json are served from saved content; docx/pdf are read from
+    data/reports and regenerated from content_markdown on demand when the saved
+    export file is missing or empty (e.g. lost after deployment).
+    """
     fmt_n = (fmt or "md").strip().lower()
-    if fmt_n in ("markdown", "md"):
+    if fmt_n == "markdown":
         fmt_n = "md"
-    elif fmt_n == "json":
-        fmt_n = "json"
-    else:
-        raise ValidationAppError("format 必须为 md 或 json", details=[{"field": "format", "message": "format 必须为 md 或 json"}])
+    if fmt_n not in _DOWNLOAD_FORMATS:
+        msg = "format 必须为 md、json、docx 或 pdf"
+        raise ValidationAppError(msg, details=[{"field": "format", "message": msg}])
     if rep.status != "ready":
         raise AppError(409, "CONFLICT", "报告尚未生成完成", details={"reason": "report_not_ready", "status": rep.status})
+    media_type, suffix = _DOWNLOAD_FORMATS[fmt_n]
+    filename = rep.report_uid + suffix
+    content: str | bytes | None
     if fmt_n == "md":
         content = rep.content_markdown
         if not content:
             raise AppError(409, "CONFLICT", "报告内容不存在", details={"reason": "report_not_ready", "format": "md"})
-        media_type = "text/markdown; charset=utf-8"
-        filename = rep.report_uid + ".md"
-    else:
-        content = rep.content_json
-        if content is None:
+    elif fmt_n == "json":
+        raw_json = rep.content_json
+        if raw_json is None:
             raise AppError(409, "CONFLICT", "报告内容不存在", details={"reason": "report_not_ready", "format": "json"})
-        if not isinstance(content, str):
-            content = json.dumps(content, ensure_ascii=False, indent=2, default=str)
-        media_type = "application/json; charset=utf-8"
-        filename = rep.report_uid + ".json"
+        content = raw_json if isinstance(raw_json, str) else json.dumps(raw_json, ensure_ascii=False, indent=2, default=str)
+    else:
+        if not rep.content_markdown:
+            raise AppError(409, "CONFLICT", "报告内容不存在", details={"reason": "report_not_ready", "format": fmt_n})
+        content = _read_saved_export(rep, fmt_n)
+        if content is None:
+            try:
+                content = _render_export(rep, fmt_n)
+            except Exception as exc:  # noqa: BLE001 - map exporter failures to a stable API error
+                raise AppError(500, "EXPORT_FAILED", "报告导出文件生成失败，请稍后重试", details={"format": fmt_n}) from exc
+            _persist_export(rep, fmt_n, content)
     write_audit(
         db,
         request=request,
@@ -960,7 +1018,7 @@ def delete_report(db: Session, rep: AiReport, *, user: Any, request: Any = None)
     report_uid = rep.report_uid
     rid = rep.id
     reports_dir = Path(settings.data_dir) / "reports"
-    for suffix in (".md", ".json"):
+    for suffix in _REPORT_FILE_SUFFIXES:
         p = reports_dir / (report_uid + suffix)
         try:
             if p.exists():

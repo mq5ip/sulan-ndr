@@ -86,9 +86,11 @@ def test_builtin_signature_packages_active(client, viewer_headers):
     assert body["av"]["version"].endswith("-builtin")
     assert body["ids"]["rule_count"] >= 60
     assert body["av"]["rule_count"] >= 30
-    assert len(body["active_packages"]) == 2
+    assert body["app"]["version"].endswith("-builtin")
+    assert body["app"]["rule_count"] >= 93
+    assert len(body["active_packages"]) == 3
     kinds = {p["kind"] for p in body["active_packages"]}
-    assert kinds == {"ips", "av"}
+    assert kinds == {"ips", "av", "app"}
     for p in body["active_packages"]:
         assert p["status"] == "active"
         assert p["source"] == "builtin"

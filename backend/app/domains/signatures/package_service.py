@@ -13,6 +13,7 @@ from sqlalchemy import select
 from app.core import ConflictError, publish_after_commit, settings, to_iso, utcnow
 from app.core.errors import AppError, NotFoundError, ValidationAppError
 from app.models.signature import (
+    AppSignature,
     AvSignature,
     IdsRule,
     SignaturePackage,
@@ -21,6 +22,7 @@ from app.models.signature import (
 )
 from app.models.system import SystemSetting
 from .validation import (
+    APP_SIGNATURE_FIELDS,
     AV_SIGNATURE_FIELDS,
     IDS_RULE_FIELDS,
     KINDS,
@@ -33,6 +35,12 @@ PACKAGE_DIR = Path(__file__).resolve().parent / "data"
 
 _IDS_CONTENT_FIELDS = IDS_RULE_FIELDS
 _AV_CONTENT_FIELDS = AV_SIGNATURE_FIELDS
+_APP_CONTENT_FIELDS = APP_SIGNATURE_FIELDS
+_VERSION_SETTING_KEYS = {
+    "ips": "signature.ids_version",
+    "av": "signature.av_version",
+    "app": "signature.app_version",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -141,7 +149,7 @@ def active_package(db, kind: str) -> SignaturePackage | None:
 
 
 def get_version_setting(db, kind: str) -> str:
-    key = "signature.ids_version" if kind == "ips" else "signature.av_version"
+    key = _VERSION_SETTING_KEYS.get(kind, "signature.av_version")
     row = db.scalar(select(SystemSetting).where(SystemSetting.key == key))
     if row is None:
         return "0.0.0"
@@ -149,7 +157,7 @@ def get_version_setting(db, kind: str) -> str:
 
 
 def set_version_setting(db, kind: str, version: str) -> None:
-    key = "signature.ids_version" if kind == "ips" else "signature.av_version"
+    key = _VERSION_SETTING_KEYS.get(kind, "signature.av_version")
     row = db.scalar(select(SystemSetting).where(SystemSetting.key == key))
     if row is None:
         row = SystemSetting(
@@ -209,7 +217,7 @@ def _pkg_source(pkg: SignaturePackage) -> str:
 
 
 def apply_package_rules(db, pkg: SignaturePackage, rules: list[dict]) -> dict:
-    """Upsert package rules into ids_rules / av_signatures.
+    """Upsert package rules into ids_rules / av_signatures / app_signatures.
 
     Builtin (package-managed) rules are created/updated; package rules absent
     from the new package are disabled (not deleted). Custom rules are never
@@ -247,7 +255,7 @@ def apply_package_rules(db, pkg: SignaturePackage, rules: list[dict]) -> dict:
             if obj.is_builtin and sid not in seen and obj.enabled:
                 obj.enabled = False
                 counts["disabled"] += 1
-    else:
+    elif pkg.kind == "av":
         existing_av = {r.signature_id: r for r in db.scalars(select(AvSignature)).all()}
         seen_av: set[str] = set()
         for rd in rules:
@@ -275,6 +283,36 @@ def apply_package_rules(db, pkg: SignaturePackage, rules: list[dict]) -> dict:
                 obj.version = max(int(obj.version or 1), 1)
         for sid, obj in existing_av.items():
             if obj.is_builtin and sid not in seen_av and obj.enabled:
+                obj.enabled = False
+                counts["disabled"] += 1
+    else:
+        existing_app = {r.app_id: r for r in db.scalars(select(AppSignature)).all()}
+        seen_app: set[str] = set()
+        for rd in rules:
+            aid = rd["app_id"]
+            seen_app.add(aid)
+            obj = existing_app.get(aid)
+            if obj is not None and not obj.is_builtin:
+                continue
+            created = obj is None
+            if created:
+                obj = AppSignature(app_id=aid, is_builtin=True, source=source, version=1)
+                db.add(obj)
+                existing_app[aid] = obj
+                counts["created"] += 1
+            else:
+                counts["updated"] += 1
+            for field in _APP_CONTENT_FIELDS:
+                if field in rd:
+                    setattr(obj, field, rd[field])
+            obj.is_builtin = True
+            obj.source = source
+            if created:
+                obj.version = 1
+            else:
+                obj.version = max(int(obj.version or 1), 1)
+        for aid, obj in existing_app.items():
+            if obj.is_builtin and aid not in seen_app and obj.enabled:
                 obj.enabled = False
                 counts["disabled"] += 1
     db.flush()
@@ -622,8 +660,8 @@ def restore_builtin_package(db, kind: str, *, actor_label: str | None = None) ->
     """
     if kind not in KINDS:
         raise ValidationAppError(
-            "kind 必须是 ips 或 av 之一",
-            details=[{"field": "kind", "message": "kind 必须是 ips 或 av 之一"}],
+            "kind 必须是 ips、av 或 app 之一",
+            details=[{"field": "kind", "message": "kind 必须是 ips、av 或 app 之一"}],
         )
     active = active_package(db, kind)
     meta = load_builtin_metadata(kind)
@@ -662,7 +700,7 @@ def restore_builtin_package(db, kind: str, *, actor_label: str | None = None) ->
 
 
 def ensure_builtin_packages(db) -> None:
-    """Install and activate the builtin IPS/AV libraries when no active package."""
+    """Install and activate the builtin IPS/AV/App libraries when no active package."""
     for kind in KINDS:
         try:
             if active_package(db, kind) is not None:

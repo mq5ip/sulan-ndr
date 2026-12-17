@@ -9,7 +9,7 @@ from app.models import Base  # noqa: F401 - imports register every mapper
 
 def test_model_table_count_unchanged() -> None:
     """Adding perf indexes must not add or remove tables."""
-    assert len(Base.metadata.tables) == 60
+    assert len(Base.metadata.tables) == 61
 
 
 def test_perf_indexes_are_declared_and_migration_recreates_missing() -> None:

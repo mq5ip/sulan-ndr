@@ -347,14 +347,16 @@ def test_engines_and_summary(client, users, analyst_headers, viewer_headers, adm
     assert r.status_code == 200
     engines = r.json()["items"]
     names = [e["name"] for e in engines]
-    assert set(names) == {"ids", "av", "behavior", "anomaly", "intel", "sandbox"}
+    assert set(names) == {"ids", "av", "app", "behavior", "anomaly", "intel", "sandbox"}
     ids = next(e for e in engines if e["name"] == "ids")
     av = next(e for e in engines if e["name"] == "av")
+    app = next(e for e in engines if e["name"] == "app")
     assert ids["enabled"] is True and ids["status"] == "ready" and ids["rules_count"] >= 60
     assert av["enabled"] is True and av["status"] == "ready" and av["rules_count"] >= 30
+    assert app["enabled"] is True and app["status"] == "ready" and app["rules_count"] >= 93
     assert all(e["status"] in ("ready", "degraded", "disabled") for e in engines)
 
-    # only ids/av can be toggled
+    # only ids/av/app signature engines can be toggled
     r = client.patch("/api/v1/detection/engines/behavior", json={"enabled": False}, headers=analyst_headers)
     assert r.status_code == 422, r.text
     r = client.patch("/api/v1/detection/engines/unknown", json={"enabled": False}, headers=analyst_headers)
@@ -378,10 +380,12 @@ def test_engines_and_summary(client, users, analyst_headers, viewer_headers, adm
     sb = s.json()
     assert sb["ids_rules"]["total"] >= 60 and sb["ids_rules"]["builtin"] >= 60
     assert sb["av_signatures"]["total"] >= 30 and sb["av_signatures"]["builtin"] >= 30
-    assert isinstance(sb["engines"], list) and len(sb["engines"]) == 6
+    assert sb["app_signatures"]["total"] == 93 and sb["app_signatures"]["builtin"] == 93
+    assert isinstance(sb["engines"], list) and len(sb["engines"]) == 7
     files = sb["files"]
     for k in ("total", "scanned", "malicious", "suspicious", "clean", "unknown", "unscanned"):
         assert k in files and isinstance(files[k], int)
     assert sb["signature_version"]["ids"].endswith("-builtin")
     assert sb["signature_version"]["av"].endswith("-builtin")
+    assert sb["signature_version"]["app"] == "1.0.0-builtin"
     assert "last_scan_at" in sb
