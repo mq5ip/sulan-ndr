@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, CreatedAtMixin, TimestampMixin, utcnow
@@ -90,6 +90,10 @@ class Flow(TimestampMixin, Base):
         Index("ix_flows_bytes_total", "bytes_total"),
         Index("ix_flows_risk_score", "risk_score"),
         Index("ix_flows_capture_task_id", "capture_task_id"),
+        # t21: distributed /stats counts only probe-ingested rows in a rolling
+        # 24h created_at range. Partial covering index keeps that count off the
+        # 7M-row table scan; local-capture rows (probe_id NULL) are not indexed.
+        Index("ix_flows_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
         # Covering indexes for the 24h/7d/30d Geo & Topology dashboards: SQLite
         # can answer the GROUP BY from the index without touching the huge
         # flows table for every row.
@@ -98,6 +102,16 @@ class Flow(TimestampMixin, Base):
             "ix_flows_topology_cover",
             "start_time", "src_ip", "dst_ip", "protocol", "app_protocol",
             "direction", "bytes_total", "packets_total", "alert_count",
+        ),
+        # t21: one covering index for every traffic-24h dimension (protocol,
+        # app, direction, hourly timeline, ports, conversations, assets).
+        # The 7M synthetic DB builds it in ~32s and grows ~625MB; query time
+        # for the eight aggregate statements drops from ~140s to ~58s.
+        Index(
+            "ix_flows_traffic_cover",
+            "start_time", "protocol", "app_protocol", "direction", "dst_port",
+            "bytes_total", "packets_total", "src_ip", "dst_ip",
+            "src_asset_id", "dst_asset_id",
         ),
     )
 
@@ -146,6 +160,7 @@ class DnsRecord(CreatedAtMixin, Base):
         Index("ix_dns_records_src_ip", "src_ip"),
         Index("ix_dns_records_asset_id", "asset_id"),
         Index("ix_dns_records_flow_id", "flow_id"),
+        Index("ix_dns_records_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -182,6 +197,7 @@ class TlsSession(CreatedAtMixin, Base):
         Index("ix_tls_sessions_flow_id", "flow_id"),
         Index("ix_tls_sessions_asset_id", "asset_id"),
         Index("ix_tls_sessions_handshake_time_id", "handshake_time", "id"),
+        Index("ix_tls_sessions_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -255,6 +271,8 @@ class RecoveredFile(CreatedAtMixin, Base):
         Index("ix_recovered_files_created_at", "created_at"),
         Index("ix_recovered_files_first_seen", "first_seen"),
         Index("ix_recovered_files_first_seen_id", "first_seen", "id"),
+        # t21: probe-ingested recovered-file counts in distributed /stats.
+        Index("ix_recovered_files_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

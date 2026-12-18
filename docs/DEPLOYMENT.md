@@ -178,15 +178,19 @@ systemd 单元模板要点：`User=ndr`、`Group=ndr`、Systemd 服务名 `sulan
 | `NDR_DASHBOARD_SNAPSHOT_MIN_WINDOW` | `86400` | 启用快照的最小命名窗口秒数（默认仅 24h/7d 等 ≥24h 窗口；1h/6h/realtime 与自定义起止时间走同步路径）。 |
 | `NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS` | `100000` | 表规模门槛，以 `max(flows.id)` 近似；小库走同步构建，保持读己之写。 |
 | `NDR_DASHBOARD_SNAPSHOT_ERROR_COOLDOWN` | `30` | 后台构建失败后的冷却秒数，期间不再为该键启动重建，避免失败热循环。 |
+| `NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH` | `30` | t21 成功重建后的最小刷新间隔（秒，≥0；非法值回默认）。即使快照 TTL 比构建耗时更短，也不会连续重启同一个键；全局重建闸门同时只跑一个重聚合（其它键排队、保持 computing）。 |
 | `NDR_CAPTURE_WRITE_QUEUE_CHUNKS` | `512` | t18 实时采集写队列容量（块，夹取 1–8192）。收包线程只在内存排队；队列满时丢弃最旧未写块并记 warning（会丢包计数），不阻塞收包。 |
 | `NDR_CAPTURE_WRITE_DRAIN_SECONDS` | `30` | t18 实时任务结束/失败时等待后台写入线程排空的上限秒数（夹取 0–600）。超时不会放弃写入：后台 daemon 线程继续提交，直到完成或进程退出。 |
 | `NDR_WS_TICKET_MAX_ENTRIES` | `10000` | t19 WebSocket 一次性票据的进程内条目上限（夹取 1–200000，非法值回默认）。满时先清过期项，再淘汰最久未消费的票据；仅记 warning 与计数。不要在运行中随意改小，否则会提前淘汰尚未过期的票据。 |
+| `NDR_API_TOKEN_USAGE_INTERVAL` | `60` | t21 同一 API 令牌两次使用元数据落库的最小间隔（秒，夹取 1–3600，NaN/非法值回默认）。只节流 `last_used_at`/`last_used_ip` 的异步更新，不改变鉴权校验或响应；不会立即清理旧值。 |
 
 Redis L2 的启用是**可选增强**：除设置 `NDR_CACHE_BACKEND=redis` 外，还需部署机已有 Redis 服务，并在离线 wheelhouse 中补入 `redis` Python 包（默认依赖清单未新增）。未安装包、服务不可达、命令报错或返回值损坏时均 fail-open：接口不会因此失败，只是退回与默认部署相同的本地缓存路径。启用与降级验证步骤、TSDB/Kafka 的评估结论见 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
 
 t18 的采集锁隔离参数 `NDR_CAPTURE_*` 仅调整进程内采集写队列的容量与收尾等待，不引入新服务、表或依赖。队列是有界内存缓冲而非持久化 MQ：数据库长时间不可用或队列过小时会丢弃最旧块，需结合日志与采集计数判断；排障见 [OPERATIONS.md](OPERATIONS.md) §8.4，机制与压测边界见 [PERFORMANCE.md](PERFORMANCE.md) §10。
 
 t19 起 WebSocket 一次性票据保存在**单进程内存**（不是数据库或 Redis），签发不再等待 SQLite 写锁；默认只支持一个 uvicorn worker，多 worker 不共享票据，重启会使未过期票据失效（客户端重取即可）。票据审计在锁争用时最多等待约 50ms 后跳过，不阻断签发；正常无锁时仍写审计。部署默认保持不变，排障与 `/health` 的 `ticket_store` 计数见 [OPERATIONS.md](OPERATIONS.md) §8.5，机制与边界见 [PERFORMANCE.md](PERFORMANCE.md) §11。
+
+t21 的优化不增加配置依赖：API 令牌鉴权不再在请求路径提交用量，改由一个合并更新的后台 daemon 线程按 `NDR_API_TOKEN_USAGE_INTERVAL` 节流；进程退出时尚未落库的用量可能丢失（下次使用后重新调度，不阻断鉴权）。实时采集任务响应/健康中的 `packets_captured`、`bytes_captured` 可暂时高于已提交值，包含已分析但尚未提交（或正在等锁）的块，丢弃的块不计入，数据库持久值仍是已提交计数；t24 起分析与 TLS 密钥短读前移到写锁等待之前，等锁期间 overlay 仍可前进。`NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH` 与重建闸门只影响大库长窗口快照的后台刷新频率与串行度，关闭快照（`NDR_DASHBOARD_SNAPSHOT=0`）仍可回退同步路径。依据与边界见 [PERFORMANCE.md](PERFORMANCE.md) §13、[OPERATIONS.md](OPERATIONS.md) §8.6。
 
 ## 7. 升级与回滚
 

@@ -43,6 +43,16 @@ router = APIRouter(prefix="/capture", tags=["capture"])
 
 _VIEWER = require_role("viewer")
 
+
+def _task_response(task: CaptureTask) -> dict[str, Any]:
+    """Serialize a capture task with t21 in-flight analyzed counters."""
+    payload = sc.task_to_dict(task)
+    payload.update(service.live_counter_overlay(
+        task.id, int(payload.get("packets_captured") or 0), int(payload.get("bytes_captured") or 0),
+    ))
+    return payload
+
+
 FLOW_SORTS: dict[str, tuple[Any, Any]] = {
     "-start_time": (Flow.start_time.desc(), Flow.id.desc()),
     "start_time": (Flow.start_time.asc(), Flow.id.asc()),
@@ -154,7 +164,7 @@ def list_tasks(
         stmt = stmt.order_by(CaptureTask.created_at.desc(), CaptureTask.id.desc())
     else:
         stmt = stmt.order_by(CaptureTask.created_at.asc(), CaptureTask.id.asc())
-    return paginate(db, stmt, params, schema=sc.task_to_dict)
+    return paginate(db, stmt, params, schema=_task_response)
 
 
 @router.post("/tasks", status_code=201, summary="创建抓包任务")
@@ -175,7 +185,7 @@ def create_task(
     )
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.get("/tasks/{task_id}", summary="抓包任务详情")
@@ -185,7 +195,7 @@ def get_task(
     _user: User = Depends(_VIEWER),
 ) -> dict[str, Any]:
     task = service.get_task(db, task_id)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.post("/tasks/{task_id}/start", summary="启动抓包任务")
@@ -200,7 +210,7 @@ def start_task(
     _audit(db, request, user, "capture.task.start", "capture_task", task.id, {"status": task.status})
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.post("/tasks/{task_id}/pause", summary="暂停抓包任务")
@@ -215,7 +225,7 @@ def pause_task(
     _audit(db, request, user, "capture.task.pause", "capture_task", task.id, {"status": task.status})
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.post("/tasks/{task_id}/resume", summary="恢复抓包任务")
@@ -230,7 +240,7 @@ def resume_task(
     _audit(db, request, user, "capture.task.resume", "capture_task", task.id, {"status": task.status})
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.post("/tasks/{task_id}/stop", summary="停止抓包任务")
@@ -245,7 +255,7 @@ def stop_task(
     _audit(db, request, user, "capture.task.stop", "capture_task", task.id, {"status": task.status})
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.delete("/tasks/{task_id}", status_code=204, summary="删除抓包任务")
@@ -283,7 +293,7 @@ def patch_task(
     )
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.post("/replay", status_code=201, summary="快速回放 PCAP")
@@ -331,7 +341,7 @@ def quick_replay(
     )
     db.commit()
     db.refresh(task)
-    return sc.task_to_dict(task)
+    return _task_response(task)
 
 
 @router.get("/stats", summary="采集统计")

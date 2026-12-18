@@ -290,6 +290,14 @@ sudo firewall-cmd --list-ports
 - 首个 WS 握手长时间无 101 的根因：FastAPI 0.162 惰性构建路由上下文，旧代码把 `/api/v1/ws` 注册在全部 REST 路由之后，首个 WS 匹配会触发所有路由的依赖/Pydantic 模型构建。t19 已把 WS 路由移到健康与业务路由之前，无 ticket 原始升级应先快速收到 101 再按 4401 关闭；不是降低鉴权或放宽超时。该修复只针对首个 WS 路径，未宣称其它 REST 首请求或整体服务冷启动延迟已改善。
 - 仍应在升级后用并发 24H 查询下实测 ws-ticket 201 延迟、无 ticket 原始握手的 101→4401 时序以及浏览器重连；本轮只有本机真实 uvicorn 探针与定向测试，没有真机复验。机制与证据见 [PERFORMANCE.md](PERFORMANCE.md) §11，参数见 [DEPLOYMENT.md](DEPLOYMENT.md) §6。
 
+### 8.6 令牌用量、采集进度与后台聚合（t21）
+
+- API 令牌鉴权（`Authorization: Bearer tj_…` / `X-API-Key`）在请求路径只校验并登记用量，不再提交 `last_used_at`/`last_used_ip`。后台线程 `ndr-api-token-usage` 每隔 `NDR_API_TOKEN_USAGE_INTERVAL`（默认 60s，1–3600）最多为同一令牌落库一次，只写最后状态。看到 API 令牌页的 last-used 时间滞后是预期最终一致；排障日志关键词 `failed to persist api token usage` 表示这次尽力更新失败，将在该令牌下一次使用且超过间隔后重试，鉴权本身仍成功。进程退出会丢尚未写入的辅助用量，不要把它当审计记录。
+- 实时采集响应/健康里的 `packets_captured`、`bytes_captured` 现在包含「后台写线程已分析但尚未提交」的进度（减去失败丢弃的块），所以可在数据库已提交值之前前进；这是为了避免分析/write-lock 等待期间前端看起来冻结。持久值仍以 SQLite 为准，`flows_parsed` 不加 overlay。t24 起写线程先在独立的短只读会话中确认任务并读取 TLS 密钥，关闭会话后做纯内存分包分析，立即回调 overlay；随后才用 SQLite `BEGIN IMMEDIATE` 等写者槽位并持久化同一份预计算结果。其它写者长期持锁时，WAL 只读会话仍可完成前置读取/分析，等锁与失败重试不会重复分析或重复计数。`BEGIN IMMEDIATE` 仍用于避免先读后写的事务升级立即失败（`SQLITE_BUSY_SNAPSHOT`）反复空转；这是单机 SQLite 的取舍，其它方言保持原路径，不宣称支持多写者。
+- 大库 traffic/geo/topology 长窗口后台重建现在共用一把全局闸门，同一时刻只有一个重构建；其余键排队并保持 `computing` 占位（单飞 event 仍存在，调用方等待/降级行为不变）。同一键成功后 `NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH`（默认 30s）内不重启重构建，防止 TTL 短于构建耗时造成刷新风暴。排障时可查内部状态（`long_snapshots.status()`）的 `active_build`、`min_refresh_seconds`、`building` 与 `last_error`；这些不是对外 HTTP 字段。代价是其它长窗口的首次生成可能等到前一个构建完成。
+- traffic 同步聚合在 `ix_flows_traffic_cover` 上执行，首次启动/升级到带该索引的版本时由模式兼容迁移补建；大表建索引会花时间（合成 7M 库约 32s）、增加磁盘占用，应放在维护窗口观察启动日志。若旧库尚未补上索引或索引不可用，服务端自动回退旧 ORM 聚合，只慢不报错。`/distributed/stats` 的批次统计优先走 `ix_ingest_batches_received_at`，缺索引时回退可移植分组查询。
+- 验证边界：本轮是合成 7M 库、单机 Windows/SQLite 的基准与定向测试；未在真机 v1.0.12 复测，未重跑完整全量 backend pytest。指标与未覆盖边界（如极端并列排序、完整 24h facets、并发多 worker）见 [PERFORMANCE.md](PERFORMANCE.md) §13、评估见 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
+
 ## 9. 检测、特征库与升级源
 
 - 内置 IDS/AV 规则库首次启动引导；规则/特征在控制台「检测引擎与规则」维护，内置规则仅可调启用/严重级别/置信度。

@@ -11,13 +11,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core import (
     AppError,
     ConflictError,
     NotFoundError,
+    SessionLocal,
     ValidationAppError,
     ensure_utc,
     get_setting,
@@ -170,6 +171,12 @@ class _LiveTelemetry:
 
 _live_stats: dict[int, _LiveTelemetry] = {}
 _live_stats_lock = threading.Lock()
+# t21: active live writers expose analyzed-but-not-yet-committed counters to
+# readers.  SQLite may keep a writer waiting on another connection, but
+# packet/byte progress remains observable instead of freezing at the last
+# committed chunk.
+_live_writers: dict[int, "_LiveChunkWriter"] = {}
+_live_writers_lock = threading.Lock()
 
 
 def _live_register(task_id: int, interface: str | None) -> None:
@@ -202,6 +209,24 @@ def _live_snapshot(task_id: int, *, window: float = LIVE_RECENT_WINDOW_SECONDS) 
 def _runner_alive(task_id: int) -> bool:
     handle = _get_runner(task_id)
     return bool(handle is not None and handle.thread is not None and handle.thread.is_alive())
+
+
+def live_counter_overlay(task_id: int, packets_captured: int, bytes_captured: int) -> dict[str, Any]:
+    """Overlay in-flight analyzed counters for a running live capture (t21).
+
+    The database value stays the durable, committed count.  The overlay is
+    monotonic for the live writer lifetime: analyzed totals include committed
+    chunks and exclude chunks that were dropped, so max(db, overlay) never
+    moves backwards when the writer later commits.
+    """
+    with _live_writers_lock:
+        writer = _live_writers.get(int(task_id))
+    if writer is None:
+        return {"packets_captured": int(packets_captured or 0), "bytes_captured": int(bytes_captured or 0)}
+    return {
+        "packets_captured": max(int(packets_captured or 0), writer.effective_packets()),
+        "bytes_captured": max(int(bytes_captured or 0), writer.effective_bytes()),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +691,38 @@ def _persist_flow(
     return flow.id
 
 
+def _load_tls_decryption_keys(db: Session, packets: Sequence[RawPacket]) -> dict[str, dict[str, str]]:
+    """Read imported NSS keys; failures degrade to plaintext capture (t24)."""
+    if not packets:
+        return {}
+    try:
+        return tls_keys.get_tls_key_map(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("failed to load TLS key store; continuing without decryption", exc_info=True)
+        return {}
+
+
+def _analyze_packets_with_tls(packets: Sequence[RawPacket], tls_key_map: dict[str, dict[str, str]]):
+    """Pure CPU analysis, without a database session or transaction (t24)."""
+    resolver = (lambda cr: tls_key_map.get(str(cr).lower())) if tls_key_map else None
+    return analyzer.analyze_raw_packets(packets, tls_key_resolver=resolver)
+
+
+def _pre_analyze_live_chunk(task_id: int, chunk: Sequence[RawPacket]):
+    """Analyze one live chunk before the writer reserves SQLite's write slot.
+
+    The short read transaction loads keys and is closed before CPU analysis;
+    WAL readers do not wait for a held BEGIN IMMEDIATE writer.  Returning None
+    when the task row is already gone preserves the writer's dropped_chunks
+    accounting without inventing analysis progress for a deleted task.
+    """
+    with SessionLocal() as db:
+        if db.get(CaptureTask, task_id) is None:
+            return None
+        tls_key_map = _load_tls_decryption_keys(db, chunk)
+    return _analyze_packets_with_tls(chunk, tls_key_map)
+
+
 def _process_task(
     db: Session,
     task: CaptureTask,
@@ -675,8 +732,16 @@ def _process_task(
     rebase: bool = True,
     pcap_source: str | None = None,
     pcap_kind: str | None = None,
+    on_analyzed: Any = None,
+    analysis: Any = None,
 ) -> dict[str, Any]:
-    """Analyze one batch of packets for a task and persist results."""
+    """Analyze (unless precomputed) one batch and persist it atomically.
+
+    t24 live writers pass analysis computed before acquiring the write lock,
+    so the batch is never analyzed twice across SQLite lock retries.
+    on_analyzed still serves callers that let this function analyze; a caller
+    supplying a precomputed result reports its own progress once.
+    """
     cfg = task.config if isinstance(task.config, dict) else {}
     preserve = bool(cfg.get("preserve_timestamps"))
     if packets is None:
@@ -686,17 +751,13 @@ def _process_task(
             raw = _rebase_packets(raw, end=utcnow() - timedelta(seconds=1))
         packets = raw
     packets = list(packets)
-    # Imported NSS key-log secrets (decrypted, in memory only) - failures here
-    # must never break capture; flows simply stay encrypted/not decrypted.
-    tls_key_map: dict[str, dict[str, str]] = {}
-    if packets:
-        try:
-            tls_key_map = tls_keys.get_tls_key_map(db)
-        except Exception:  # noqa: BLE001
-            logger.warning("failed to load TLS key store; continuing without decryption", exc_info=True)
-            tls_key_map = {}
-    resolver = (lambda cr: tls_key_map.get(str(cr).lower())) if tls_key_map else None
-    analysis = analyzer.analyze_raw_packets(packets, tls_key_resolver=resolver)
+    if analysis is None:
+        # Imported NSS key-log secrets (decrypted, in memory only) - failures
+        # here must never break capture; flows stay encrypted/not decrypted.
+        tls_key_map = _load_tls_decryption_keys(db, packets)
+        analysis = _analyze_packets_with_tls(packets, tls_key_map)
+        if on_analyzed is not None:
+            on_analyzed({"packets": int(analysis.packets_total or 0), "bytes": int(analysis.bytes_total or 0)})
 
     # --- PCAP artifact handling ---
     pcap_file_id: int | None = None
@@ -1138,6 +1199,23 @@ def _retry_on_lock(fn, *, attempts: int = 6, base_delay: float = 0.2, label: str
         raise last_exc
 
 
+def _begin_immediate_write(db: Session) -> None:
+    """Reserve SQLite's writer slot before the writer thread mutates rows (t21/t24).
+
+    A deferred transaction that starts with SELECT and upgrades to UPDATE
+    immediately fails with SQLITE_BUSY_SNAPSHOT if any other connection
+    committed while analysis was running.  That upgrade failure bypasses the
+    usual busy wait and repeatedly starved live-capture flushes.  BEGIN
+    IMMEDIATE waits through the configured busy_timeout.  The live writer
+    already completed its pure analysis before calling this helper (t24);
+    after reserving the slot it only reloads the task and persists the
+    precomputed result in one transaction.  Other database dialects are
+    unchanged."""
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        db.execute(text("BEGIN IMMEDIATE"))
+
+
 class _LiveChunkWriter:
     """Persist live-capture chunks off the packet-reading thread (t18).
 
@@ -1161,13 +1239,29 @@ class _LiveChunkWriter:
         self.dropped_chunks = 0
         self.shed_chunks = 0
         self.lock_retries = 0
+        # Populated after pre-lock decoding/analysis (before this writer can
+        # commit). Health/task responses use these for the t21/t24 overlay.
+        self.analyzed_packets = 0
+        self.analyzed_bytes = 0
+        self.committed_packets = 0
+        self.committed_bytes = 0
+        self.dropped_packets = 0
+        self.dropped_bytes = 0
 
     def start(self) -> None:
+        with _live_writers_lock:
+            _live_writers[self.task_id] = self
         self._thread.start()
 
     @property
     def closed(self) -> bool:
         return self._closed
+
+    def effective_packets(self) -> int:
+        return max(0, self.analyzed_packets - self.dropped_packets)
+
+    def effective_bytes(self) -> int:
+        return max(0, self.analyzed_bytes - self.dropped_bytes)
 
     def submit(self, chunk: list[RawPacket]) -> None:
         """Hand a chunk to the writer without ever blocking the reader."""
@@ -1215,36 +1309,93 @@ class _LiveChunkWriter:
         return True
 
     def _run(self) -> None:
-        while True:
-            try:
-                chunk = self._queue.get(timeout=0.25)
-            except queue.Empty:
-                if self._closed:
-                    return
-                continue
-            try:
-                self._write_chunk(chunk)
-            finally:
-                self._queue.task_done()
+        try:
+            while True:
+                try:
+                    chunk = self._queue.get(timeout=0.25)
+                except queue.Empty:
+                    if self._closed:
+                        return
+                    continue
+                try:
+                    self._write_chunk(chunk)
+                finally:
+                    self._queue.task_done()
+        finally:
+            with _live_writers_lock:
+                if _live_writers.get(self.task_id) is self:
+                    _live_writers.pop(self.task_id, None)
 
     def _write_chunk(self, chunk: list[RawPacket]) -> None:
+        # t24: pure analysis (TLS key lookup + packet parsing) runs before the
+        # writer reserves SQLite's single writer slot.  Under a long external
+        # BEGIN IMMEDIATE the read-only TLS lookup still succeeds in WAL, and
+        # progress becomes visible immediately rather than only after unlock.
+        try:
+            analysis = _pre_analyze_live_chunk(self.task_id, chunk)
+        except Exception:  # noqa: BLE001 - mirrors persistence drop semantics
+            self.dropped_chunks += 1
+            logger.exception(
+                "live capture chunk analysis failed (task=%s); dropping %s packets",
+                self.task_id, len(chunk),
+            )
+            return
+        if analysis is None:
+            self.dropped_chunks += 1
+            return
+
         attempt = 0
+        chunk_packets = 0
+        chunk_bytes = 0
+
+        def on_analyzed(metrics: dict[str, int]) -> None:
+            nonlocal chunk_packets, chunk_bytes
+            chunk_packets = int(metrics.get("packets", 0))
+            chunk_bytes = int(metrics.get("bytes", 0))
+            self.analyzed_packets += chunk_packets
+            self.analyzed_bytes += chunk_bytes
+
+        # Called exactly once before any lock wait.  Persistence retries reuse
+        # the same precomputed AnalysisResult and never call this again.
+        on_analyzed({
+            "packets": int(analysis.packets_total or 0),
+            "bytes": int(analysis.bytes_total or 0),
+        })
         while True:
             try:
                 with session_scope() as db:
+                    # SQLite WAL: a deferred session that reads first and writes
+                    # later gets SQLITE_BUSY_SNAPSHOT immediately when another
+                    # writer committed meanwhile. Auth/background writers made
+                    # that retry loop starve for minutes. Reserve the single
+                    # writer slot up front (busy_timeout still applies) so every
+                    # retry is an ordinary wait and then commits atomically.
+                    _begin_immediate_write(db)
                     task = db.get(CaptureTask, self.task_id)
                     if task is None:
+                        # The row existed for the read-only pre-analysis but was
+                        # deleted before we acquired the writer slot.  Do not
+                        # expose analyzed progress for a task that no longer
+                        # exists; this matches the old missing-row accounting
+                        # (dropped_chunks only, no dropped_packets).
+                        self.analyzed_packets = max(0, self.analyzed_packets - chunk_packets)
+                        self.analyzed_bytes = max(0, self.analyzed_bytes - chunk_bytes)
                         self.dropped_chunks += 1
                         return
                     _process_task(
                         db, task, packets=chunk, finalize=False, rebase=False,
                         pcap_source="live", pcap_kind="live",
+                        analysis=analysis,
                     )
                 self.committed_chunks += 1
+                self.committed_packets += chunk_packets
+                self.committed_bytes += chunk_bytes
                 return
             except Exception as exc:  # noqa: BLE001
                 if not is_locked_error(exc):
                     self.dropped_chunks += 1
+                    self.dropped_packets += chunk_packets
+                    self.dropped_bytes += chunk_bytes
                     logger.exception("live capture flush failed (task=%s); dropping %s packets", self.task_id, len(chunk))
                     return
                 # Transient SQLite lock: never drop the chunk; back off and retry
@@ -1764,6 +1915,7 @@ def slice_alert_pcap(
 # statistics / maintenance
 # ---------------------------------------------------------------------------
 def _health_task_row(task: CaptureTask) -> dict[str, Any]:
+    counters = live_counter_overlay(task.id, int(task.packets_captured or 0), int(task.bytes_captured or 0))
     return {
         "id": task.id,
         "name": task.name,
@@ -1774,8 +1926,8 @@ def _health_task_row(task: CaptureTask) -> dict[str, Any]:
         "restart_policy": task.restart_policy or "none",
         "started_at": _iso(task.started_at),
         "stopped_at": _iso(task.stopped_at),
-        "packets_captured": int(task.packets_captured or 0),
-        "bytes_captured": int(task.bytes_captured or 0),
+        "packets_captured": counters["packets_captured"],
+        "bytes_captured": counters["bytes_captured"],
     }
 
 

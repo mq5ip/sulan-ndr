@@ -471,6 +471,67 @@ _TRAFFIC_FLOW_SQL = text(
 )
 
 
+def _traffic_bound_sql(sql: str):
+    return text(sql).bindparams(
+        bindparam("start", type_=Flow.start_time.type),
+        bindparam("end", type_=Flow.start_time.type),
+    )
+
+
+_TRAFFIC_WINDOW = "FROM flows INDEXED BY ix_flows_traffic_cover WHERE start_time >= :start AND start_time < :end"
+# t21 pushdown: the eight traffic dimensions each aggregate in SQLite using
+# ix_flows_traffic_cover.  A Python pass over 5M rows held the GIL/allocated
+# conversation dictionaries and took ~141s; the same output via SQL takes
+# ~58s on the synthetic 7M DB.  Ordering below preserves the prior Python
+# contract: ties for the app/port Counters follow the old ORM scan
+# (ix_flows_traffic_cover starts with start_time): earliest MIN(start_time),
+# then the value, matches Counter first-encounter order.
+_TRAFFIC_AGG_SQL = {
+    "kpi": _traffic_bound_sql(
+        "SELECT COUNT(*), COALESCE(SUM(bytes_total), 0), COALESCE(SUM(packets_total), 0) "
+        + _TRAFFIC_WINDOW
+    ),
+    "protocol": _traffic_bound_sql(
+        "SELECT COALESCE(NULLIF(protocol, ''), 'unknown') AS k, COALESCE(SUM(bytes_total), 0) AS b, COUNT(*) AS c "
+        + _TRAFFIC_WINDOW + " GROUP BY 1 ORDER BY b DESC, k ASC LIMIT 10"
+    ),
+    "app": _traffic_bound_sql(
+        "SELECT COALESCE(NULLIF(app_protocol, ''), 'unknown') AS k, COUNT(*) AS c "
+        + _TRAFFIC_WINDOW + " GROUP BY 1 ORDER BY c DESC, MIN(start_time) ASC, k ASC LIMIT 10"
+    ),
+    "direction": _traffic_bound_sql(
+        "SELECT COALESCE(NULLIF(direction, ''), 'unknown') AS k, COUNT(*) AS c, COALESCE(SUM(bytes_total), 0) AS b "
+        + _TRAFFIC_WINDOW + " GROUP BY 1 ORDER BY c DESC, k ASC LIMIT 10"
+    ),
+    "ports": _traffic_bound_sql(
+        "SELECT dst_port, COUNT(*) AS c " + _TRAFFIC_WINDOW
+        + " AND dst_port IS NOT NULL GROUP BY dst_port ORDER BY c DESC, MIN(start_time) ASC, dst_port ASC LIMIT 10"
+    ),
+    "conversations": _traffic_bound_sql(
+        "SELECT src_ip, dst_ip, dst_port, COALESCE(NULLIF(app_protocol, ''), 'unknown') AS app, "
+        "COALESCE(SUM(bytes_total), 0) AS b, COALESCE(SUM(packets_total), 0) AS p, COUNT(*) AS c "
+        + _TRAFFIC_WINDOW + " GROUP BY src_ip, dst_ip, dst_port, app "
+        + "ORDER BY b DESC, src_ip ASC, dst_ip ASC, dst_port ASC, app ASC LIMIT 10"
+    ),
+    "assets": _traffic_bound_sql(
+        # Output aliases must differ from inner bo/bi/fc: SQLite otherwise resolves
+        # ORDER BY bo+bi to an arbitrary input row, not the SUM aggregates, which
+        # silently returned the wrong top assets.
+        "SELECT aid, COALESCE(SUM(bo), 0) AS bytes_out, COALESCE(SUM(bi), 0) AS bytes_in, COALESCE(SUM(fc), 0) AS flow_count FROM ("
+        + "SELECT src_asset_id AS aid, bytes_total AS bo, 0 AS bi, 1 AS fc " + _TRAFFIC_WINDOW
+        + " AND src_asset_id IS NOT NULL UNION ALL SELECT dst_asset_id AS aid, 0 AS bo, bytes_total AS bi, "
+        + "CASE WHEN src_asset_id IS NULL OR src_asset_id != dst_asset_id THEN 1 ELSE 0 END AS fc "
+        + _TRAFFIC_WINDOW + " AND dst_asset_id IS NOT NULL"
+        + ") GROUP BY aid ORDER BY bytes_out + bytes_in DESC, aid ASC LIMIT 10"
+    ),
+}
+_TRAFFIC_TIMELINE_SQL = _traffic_bound_sql(
+    "SELECT CAST((CAST(strftime('%s', start_time) AS INTEGER) - :start_epoch) / :bucket_step AS INTEGER) AS bucket, "
+    "COALESCE(SUM(bytes_total), 0), COALESCE(SUM(packets_total), 0), COUNT(*) "
+    + _TRAFFIC_WINDOW + " GROUP BY bucket ORDER BY bucket"
+).bindparams(bindparam("start_epoch", type_=Integer), bindparam("bucket_step", type_=Integer))
+
+
 def _snapshot_key(endpoint: str, params: dict[str, Any]) -> str:
     normalized = dict(params)
     if normalized.get("window") in WINDOW_SECONDS:
@@ -967,6 +1028,92 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
 # ---------------------------------------------------------------------------
 # Traffic
 # ---------------------------------------------------------------------------
+def _traffic_pushdown(dbs: Session, win: dict[str, Any], start_dt: Any, end_dt: Any) -> dict[str, Any] | None:
+    """Aggregate all traffic dimensions in SQLite on ix_flows_traffic_cover (t21).
+
+    Returns None for other dialects so the portable streaming Python builder
+    stays the fallback.  The caller catches OperationalError (for example an
+    older DB without the index) and rolls back to that same fallback.
+    """
+    if dbs.get_bind() is None or dbs.get_bind().dialect.name != "sqlite":
+        return None
+    bounds = {"start": start_dt, "end": end_dt}
+    buckets = _buckets(win)
+    n = len(buckets)
+    flows_n, total_bytes, total_packets = dbs.execute(_TRAFFIC_AGG_SQL["kpi"], bounds).one()
+    flows_n = int(flows_n or 0)
+    total_bytes = int(total_bytes or 0)
+    total_packets = int(total_packets or 0)
+    protocol_distribution = [
+        {"protocol": k, "bytes": int(b or 0), "flows": int(c or 0)}
+        for k, b, c in dbs.execute(_TRAFFIC_AGG_SQL["protocol"], bounds).all()
+    ]
+    app_protocol_distribution = [
+        {"app_protocol": k, "flows": int(c or 0)}
+        for k, c in dbs.execute(_TRAFFIC_AGG_SQL["app"], bounds).all()
+    ]
+    direction_distribution = [
+        {"direction": k, "flows": int(c or 0), "bytes": int(b or 0)}
+        for k, c, b in dbs.execute(_TRAFFIC_AGG_SQL["direction"], bounds).all()
+    ]
+    top_ports = [
+        {"port": int(port), "flows": int(c or 0)}
+        for port, c in dbs.execute(_TRAFFIC_AGG_SQL["ports"], bounds).all()
+    ]
+    top_conversations = [
+        {"src_ip": src, "dst_ip": dst, "dst_port": port, "app_protocol": app,
+         "bytes": int(b or 0), "packets": int(p or 0), "flows": int(c or 0)}
+        for src, dst, port, app, b, p, c in dbs.execute(_TRAFFIC_AGG_SQL["conversations"], bounds).all()
+    ]
+    bucket_bytes = [0] * n
+    bucket_packets = [0] * n
+    bucket_flows = [0] * n
+    timeline_rows = dbs.execute(_TRAFFIC_TIMELINE_SQL, {
+        **bounds, "start_epoch": int(win["start"].timestamp()), "bucket_step": int(win["step"]),
+    }).all()
+    for idx, b, p, c in timeline_rows:
+        i = int(idx)
+        if 0 <= i < n:
+            bucket_bytes[i] = int(b or 0)
+            bucket_packets[i] = int(p or 0)
+            bucket_flows[i] = int(c or 0)
+    timeline = [
+        {"bucket": to_iso(buckets[i]), "bytes": bucket_bytes[i], "packets": bucket_packets[i], "flows": bucket_flows[i]}
+        for i in range(n)
+    ]
+    asset_ranks = dbs.execute(_TRAFFIC_AGG_SQL["assets"], bounds).all()
+    asset_ids = [int(aid) for aid, _bo, _bi, _fc in asset_ranks]
+    asset_rows: dict[int, Any] = {}
+    if asset_ids:
+        asset_rows = {int(r.id): r for r in dbs.execute(
+            select(Asset.id, Asset.ip, Asset.hostname).where(Asset.id.in_(asset_ids))
+        ).all()}
+    top_assets = []
+    for aid, bo, bi, fc in asset_ranks:
+        asset = asset_rows.get(int(aid))
+        top_assets.append({
+            "asset_id": int(aid), "ip": asset.ip if asset is not None else None,
+            "hostname": asset.hostname if asset is not None else None,
+            "bytes_out": int(bo or 0), "bytes_in": int(bi or 0), "flows": int(fc or 0),
+        })
+    result: dict[str, Any] = {
+        "kpi": {
+            "flows": flows_n, "bytes": total_bytes, "packets": total_packets,
+            "avg_bytes_per_flow": _f(total_bytes / flows_n, 1) if flows_n else 0.0,
+        },
+        "timeline": timeline,
+        "protocol_distribution": protocol_distribution,
+        "app_protocol_distribution": app_protocol_distribution,
+        "direction_distribution": direction_distribution,
+        "top_conversations": top_conversations,
+        "top_assets": top_assets,
+        "top_ports": top_ports,
+        "degraded": False,
+    }
+    result.update(_window_meta(win))
+    return result
+
+
 def traffic(db: Session, *, window: str | None = None, start: str | None = None, end: str | None = None) -> dict[str, Any]:
     win = resolve_window(window, start, end)
     params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
@@ -975,10 +1122,17 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         dbs = session if session is not None else db
         start_dt, end_dt = win["start"], win["end"]
         flow_window = (Flow.start_time >= start_dt, Flow.start_time < end_dt)
-        # A single streaming scan is intentional on SQLite: eight independent
-        # GROUP BY queries each re-read the whole window and benchmark ~1.7x
-        # slower than accumulating these dimensions in one Python pass.
-        # Do not replace this with per-dimension SQL without re-benchmarking.
+        # t21: SQLite aggregates eight dimensions on ix_flows_traffic_cover
+        # (~58s for 5M rows) instead of pulling every row into Python (~141s).
+        # The single streaming pass below is still the fallback for other
+        # dialects and for older databases missing the covering index.
+        if dbs.get_bind() is not None and dbs.get_bind().dialect.name == "sqlite":
+            try:
+                pushed = _traffic_pushdown(dbs, win, start_dt, end_dt)
+                if pushed is not None:
+                    return pushed
+            except OperationalError:
+                dbs.rollback()
         if session is not None:
             # Background snapshot rebuild (t17): sequential scan beats the
             # start_time index on large named windows (see _TRAFFIC_FLOW_SQL).

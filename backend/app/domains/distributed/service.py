@@ -19,7 +19,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -1645,21 +1646,50 @@ def distributed_stats(db: Session) -> dict[str, Any]:
             node_counts["demo"] += 1
         backlog_total += int(n.backlog_count or 0)
         dropped_total += int(n.dropped_count or 0)
-    batch_rows = db.scalars(select(IngestBatch).where(IngestBatch.received_at >= since)).all()
-    batches = {"total": len(batch_rows), "applied": 0, "duplicate": 0, "failed": 0, "partial": 0}
+    # t21: aggregate batches in SQL (indexed received_at). Loading every
+    # batch row into the request's ORM identity map made /stats grow with
+    # probe upload volume even after the per-table COUNTs were indexed.
+    batch_query = select(
+        IngestBatch.status,
+        func.count(),
+        func.coalesce(func.sum(IngestBatch.byte_size), 0),
+        func.max(IngestBatch.received_at),
+    ).where(IngestBatch.received_at >= since).group_by(IngestBatch.status)
+    # SQLite otherwise favors ix_ingest_batches_status to satisfy GROUP BY
+    # without a sort, scanning the whole history instead of the 24h slice.
+    # Force the time index (falling back to the portable grouped query if an
+    # older DB has not received the additive index migration yet).
+    if db.get_bind().dialect.name == "sqlite":
+        try:
+            batch_rows = db.execute(
+                text(
+                    "SELECT status, COUNT(*), COALESCE(SUM(byte_size), 0), MAX(received_at) "
+                    "FROM ingest_batches INDEXED BY ix_ingest_batches_received_at "
+                    "WHERE received_at >= :since GROUP BY status"
+                ),
+                {"since": since},
+            ).all()
+        except OperationalError:
+            db.rollback()
+            batch_rows = db.execute(batch_query).all()
+    else:
+        batch_rows = db.execute(batch_query).all()
+    batches = {"total": 0, "applied": 0, "duplicate": 0, "failed": 0, "partial": 0}
     bytes_24h = 0
     last_batch_at: datetime | None = None
-    for b in batch_rows:
-        if b.status in batches:
-            batches[b.status] += 1
-        bytes_24h += int(b.byte_size or 0)
-        recv = ensure_utc(b.received_at)
+    for batch_status, row_count, row_bytes, row_max in batch_rows:
+        count = int(row_count or 0)
+        batches["total"] += count
+        if batch_status in batches:
+            batches[batch_status] += count
+        bytes_24h += int(row_bytes or 0)
+        if isinstance(row_max, str):
+            row_max = datetime.fromisoformat(row_max)
+        recv = ensure_utc(row_max)
         if recv is not None and (last_batch_at is None or recv > last_batch_at):
             last_batch_at = recv
     if last_batch_at is None:
         last_batch_at = ensure_utc(db.scalar(select(func.max(IngestBatch.received_at))))
-    if last_batch_at is None:
-        last_batch_at = None
 
     def _count(model, time_col, extra=None) -> int:
         stmt = select(func.count()).select_from(model).where(time_col >= since)

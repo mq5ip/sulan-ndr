@@ -1,7 +1,7 @@
 """API token lifecycle, scope enforcement and role capping."""
 from __future__ import annotations
 
-from tests.conftest import headers_for, login, TEST_PASSWORD
+from tests.conftest import headers_for, login, TEST_PASSWORD, wait_until
 
 
 def _create_token(client, headers, **body):
@@ -55,9 +55,12 @@ def test_create_list_and_use_token(client, users, admin_headers):
     assert r.status_code == 403
     assert r.json()["error"]["details"]["reason"] == "insufficient_scope"
 
-    # last_used_at got updated
-    listed = client.get("/api/v1/api-tokens", headers=admin_headers).json()["items"][0]
-    assert listed["last_used_at"] is not None
+    # t21: last_used_at is persisted asynchronously (never on the request path).
+    def _usage_persisted() -> bool:
+        items = client.get("/api/v1/api-tokens", headers=admin_headers).json()["items"]
+        return bool(items) and items[0]["last_used_at"] is not None
+
+    assert wait_until(_usage_persisted, timeout=5.0)
 
 
 def test_scope_restricts_write(client, users, admin_headers):

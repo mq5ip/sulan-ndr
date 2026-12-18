@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, TimestampMixin, utcnow
@@ -50,6 +50,11 @@ class LogEntry(Base):
         Index("ix_log_entries_src_asset_id", "src_asset_id"),
         Index("ix_log_entries_dst_asset_id", "dst_asset_id"),
         Index("ix_log_entries_event_time_id", "event_time", "id"),
+        Index(
+            "ix_log_entries_probe_created_at",
+            "created_at",
+            sqlite_where=text("source_name LIKE 'probe:%'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -118,6 +118,7 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_alerts_last_seen_id",
         "ix_alerts_updated_at",
         "ix_alerts_status_severity",
+        "ix_alerts_probe_created_at",
     ),
     "incidents": (
         "ix_incidents_updated_at",
@@ -125,13 +126,20 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_incidents_last_seen_id",
     ),
     "attack_chains": ("ix_attack_chains_generated_at", "ix_attack_chains_updated_at"),
-    "recovered_files": ("ix_recovered_files_first_seen", "ix_recovered_files_first_seen_id"),
+    "recovered_files": (
+        "ix_recovered_files_first_seen", "ix_recovered_files_first_seen_id",
+        "ix_recovered_files_probe_created_at",
+    ),
     "iocs": ("ix_iocs_updated_at", "ix_iocs_last_seen_id"),
     "assets": ("ix_assets_updated_at",),
-    "flows": ("ix_flows_start_time_id", "ix_flows_geo_cover", "ix_flows_topology_cover"),
-    "dns_records": ("ix_dns_records_query_time_id",),
-    "tls_sessions": ("ix_tls_sessions_handshake_time_id",),
-    "log_entries": ("ix_log_entries_event_time_id",),
+            "flows": (
+                "ix_flows_start_time_id", "ix_flows_geo_cover", "ix_flows_topology_cover",
+                "ix_flows_traffic_cover", "ix_flows_probe_created_at",
+            ),
+    "dns_records": ("ix_dns_records_query_time_id", "ix_dns_records_probe_created_at"),
+    "tls_sessions": ("ix_tls_sessions_handshake_time_id", "ix_tls_sessions_probe_created_at"),
+    "log_entries": ("ix_log_entries_event_time_id", "ix_log_entries_probe_created_at"),
+    "ingest_batches": ("ix_ingest_batches_received_at",),
 }
 
 

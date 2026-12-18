@@ -17,6 +17,7 @@ from .db import get_db
 from .errors import AppError, ForbiddenError, UnauthorizedError
 from .security import decode_token, hash_token
 from .time import ensure_utc, utcnow
+from . import token_usage
 
 logger = logging.getLogger("ndr.auth")
 
@@ -239,14 +240,13 @@ def authenticate_api_token(
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
         raise UnauthorizedError("账号不存在或已停用", details={"reason": "user_inactive"})
-    # Best-effort usage metadata; a failure here must not break authentication.
+    # t21: usage metadata is written off the request path (throttled + coalesced
+    # by a daemon worker with its own session).  Successful auth must never
+    # block on an auxiliary UPDATE, and a metadata failure must not affect it.
     try:
-        row.last_used_at = now
-        row.last_used_ip = ip
-        db.commit()
-    except Exception:  # pragma: no cover
-        db.rollback()
-        logger.warning("failed to update api token last_used_at", exc_info=True)
+        token_usage.schedule_api_token_usage(int(row.id), str(row.token_prefix), now, ip)
+    except Exception:  # pragma: no cover - schedule already catches; defence in depth
+        logger.warning("failed to schedule api token last_used_at update", exc_info=True)
     return user, row
 
 

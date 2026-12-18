@@ -28,6 +28,25 @@ def _create(client, headers, **payload):
     return client.post(BASE + "/sources", json=payload, headers=headers)
 
 
+def _free_udp_tcp_port() -> int:
+    """Return one numeric port bindable on loopback for both UDP and TCP."""
+    for _ in range(128):
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            udp.bind(("127.0.0.1", 0))
+            port = udp.getsockname()[1]
+            try:
+                tcp.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+        finally:
+            tcp.close()
+            udp.close()
+    raise RuntimeError("no loopback port bindable for both UDP and TCP")
+
+
 def test_source_permissions(client, admin_headers, analyst_headers, viewer_headers):
     payload = {"name": "perm-src", "source_type": "http", "enabled": False}
     assert _create(client, viewer_headers, **payload).status_code == 403
@@ -222,14 +241,14 @@ def test_port_conflict_returns_409(client, admin_headers, viewer_headers):
 
 def test_udp_and_tcp_can_share_same_port(client, admin_headers):
     """Syslog UDP and TCP listeners are independent transports on one numeric port."""
-    port = _free_port()
+    port = _free_udp_tcp_port()
     udp = _create(client, admin_headers, name="share-udp", source_type="syslog_udp",
                   bind_host="127.0.0.1", port=port, enabled=True)
     assert udp.status_code == 201, udp.text
     tcp = _create(client, admin_headers, name="share-tcp", source_type="syslog_tcp",
                   bind_host="127.0.0.1", port=port, enabled=True)
     assert tcp.status_code == 201, tcp.text
-    assert tcp.json()["status"] == "running"
+    assert tcp.json()["status"] == "running", tcp.text
     assert udp.json()["port"] == tcp.json()["port"] == port
     # Same transport on the same port/address must still be rejected.
     dup = _create(client, admin_headers, name="share-dup", source_type="syslog_tcp",

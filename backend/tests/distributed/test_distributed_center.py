@@ -406,3 +406,40 @@ def test_stats_endpoint_shape_and_counts(client, admin_headers, viewer_headers, 
     db_session.expire_all()
     assert db_session.get(ProbeCommand, cid).status in ("expired", "failed", "cancelled", "timeout")
     assert client.get(f"{PROBE}/commands", headers=_ph(a)).json()["items"] == []
+
+
+def test_stats_grouped_batches_preserve_statuses_bytes_and_24h_cutoff(client, admin_headers, db_session):
+    """t21 SQL GROUP BY must match the old per-row counters, including unknown statuses."""
+    tok = _token(client, admin_headers)
+    node = _enroll(client, tok, "probe-stats-grouped")
+    now = utcnow()
+    latest = now - timedelta(minutes=2)
+    rows = [
+        ("grouped-applied", "applied", 100, now - timedelta(minutes=5)),
+        ("grouped-duplicate", "duplicate", 20, now - timedelta(minutes=4)),
+        ("grouped-received", "received", 3, latest),
+        ("grouped-partial", "partial", 7, now - timedelta(minutes=3)),
+        ("grouped-failed-old", "applied", 9999, now - timedelta(hours=30)),
+    ]
+    for batch_id, status, size, when in rows:
+        db_session.add(IngestBatch(
+            batch_id=batch_id, node_id=node["node_id"], data_type="flows", record_count=1,
+            byte_size=size, status=status, received_at=when,
+        ))
+    db_session.commit()
+
+    stats = service.distributed_stats(db_session)
+    assert stats["batches_24h"] == {
+        "total": 4, "applied": 1, "duplicate": 1, "failed": 0, "partial": 1,
+    }
+    assert stats["bytes_24h"] == 130
+    assert stats["last_batch_at"] == to_iso(latest)
+    assert stats["nodes"]["total"] == 1
+
+    # Empty 24h window still reports the historical latest batch (old fallback contract).
+    for row in db_session.query(IngestBatch).all():
+        row.received_at = now - timedelta(hours=30)
+    db_session.commit()
+    empty = service.distributed_stats(db_session)
+    assert empty["batches_24h"] == {"total": 0, "applied": 0, "duplicate": 0, "failed": 0, "partial": 0}
+    assert empty["bytes_24h"] == 0 and empty["last_batch_at"]

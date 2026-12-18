@@ -41,6 +41,7 @@ os.environ["NDR_INITIAL_ADMIN_PASSWORD"] = "TestOnly@2026"
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.core.db import SessionLocal, reset_db  # noqa: E402
+from app.core import token_usage  # noqa: E402
 from app.core.security import create_access_token, hash_password  # noqa: E402
 from app.domains.auth.service import reset_login_rate_limiter  # noqa: E402
 from app.main import app as fastapi_app  # noqa: E402
@@ -97,6 +98,9 @@ def app():
 @pytest.fixture()
 def clean_db():
     """Drop and recreate every table, re-seeding defaults + the bootstrap admin."""
+    # Drain the best-effort token-usage worker before dropping its table; keep
+    # throttle state isolated between tests that reuse SQLite ids.
+    token_usage.reset_for_tests()
     reset_db()
     yield
 

@@ -286,3 +286,51 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 - **授权后的原子修复与复验（2026-12-18 08:33）**：上述 2 个失败是真实的 metadata 丢键竞态，不是 flaky。经 Captain 在 t6 内显式授权收口，`app/domains/detection/service.py` 的 `identify_apps` 对持久化 ORM Flow 改用 SQLite `json_set(coalesce(metadata, json('{}')), '$.app_identification', json(...))` 单键更新，分布式 `app/domains/distributed/service.py` 的 `_merge_flow` 逐 incoming key 用 SQLite `json_set` 原子合并；两者不回写基于旧快照的整份 metadata。非 SQLite 方言与非持久化 Flow 仍走原 Python 合并回退路径，原子性只在 SQLite 持久化路径验证。旧的两例分布式 ingest 测试改为 `_wait_flow_app_identification`（最多 10s）等待异步应用识别完成，再断言 `probe_flag`/`extra` 与 `app_identification` 同时存在；新增 stale Session 双向回归：`tests/distributed/test_distributed_api.py::test_flow_metadata_merge_preserves_concurrently_committed_app_identification`（旧 probe 会话提交重复合并不得覆盖并发提交的 app 注解）与 `tests/detection/test_app_signatures.py::test_identify_apps_atomic_merge_preserves_concurrently_added_metadata`（旧识别会话提交注解不得覆盖并发提交的 `extra=1`）。
 - 修复后定向命令（cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short …`）：`tests/distributed` → **45 passed, 2 warnings in 275.13s**，退出码 0（`distributed-final-t6.log`）；`tests/detection tests/domains/test_background_write_isolation.py tests/domains/test_capture_write_decoupling.py tests/domains/test_analytics_lock_retry.py` → **86 passed, 2 warnings in 100.33s**，退出码 0（`detection-final-t6.log`）。四个原子回归节点聚焦首跑 3 passed / 1 failed（新反向用例误用 `Query.scalar_one()`），改 `.scalar()` 后新增反向节点单跑 **1 passed in 25.23s**；`atomic-meta-focused.log`、`atomic-meta-reverse.log`。2 个 warning 仍是既有 Starlette/httpx 弃用与 logs/parser 转义提示。
 - **全量口径边界**：修复后只做了上述 45+86 的定向复验，未再跑一遍 45 分钟全量 backend pytest；修复前全量的 2 个失败及其记录保留在上文，全量整体不宣称全绿。基准、锁隔离、ws-ticket 与本次 metadata 合并均未在真机复验；t6 对真机的原始证据仍来自 Captain 的只读采样。
+
+## 13. t21 同步 traffic 覆盖聚合、刷新闸门与热路径写入治理（2026-12-18）
+
+### 13.1 数据、环境与口径
+
+- 仍使用 §9/§12 的合成库 `output/bench/t6-storage/ndr.db`：7,000,000 flows / 100,000 alerts / 2,000 assets（seed 20261218，anchor `2026-12-17T18:00:00Z`），24h 窗口 `[2026-12-16T18:00:00Z, 2026-12-17T18:00:00Z)` 约 679 万行。本机 Windows、Python 3.14.3、SQLite 3.50.4，单进程、串行、`NDR_DASHBOARD_CACHE_TTL=0`、`NDR_DASHBOARD_SNAPSHOT=0`（测同步 traffic 路径）、单样本。属于合成基准，不是生产 SLA，也未做真机复测。
+- t21 在 scratch 库新增覆盖索引 `ix_flows_traffic_cover(start_time, protocol, app_protocol, direction, dst_port, bytes_total, packets_total, src_ip, dst_ip, src_asset_id, dst_asset_id)`：建索引 32.22s，文件从 4447.2 MB 增至 5072.2 MB（+约 625 MB），行数不变。索引定义已进入模型和启动时的幂等索引迁移；大库升级要预留维护时间与磁盘。
+
+### 13.2 traffic 同步聚合适配与等价性
+
+- 旧的 Python 累计路径先读约 679 万条原始 Flow 行（12 列）再在内存中构造分布、时间线、会话/资产/端口排行；扫描计划会走 `ix_flows_start_time` 并逐行回表。t21 改为覆盖索引上的 SQL 聚合（KPI、协议/应用/方向、时间桶、端口、会话、资产共 8 个聚合 + 资产查询；响应形状不变）。Geo/Topology 原有的覆盖 SQL 与 t17 快照保持不变。
+- 等价性发现并修正了两处真实语义偏差：① 资产聚合内外层曾复用 `bytes_out/bytes_in` 名称，导致排行按流数而非总字节排；现在按出站+入站字节总数降序、并列资产 ID 升序，并补了「内层流数最多但总字节不是前十」的回归。② 端口原先同流数时按插入 `id` 破并列，而旧 Python `Counter.most_common` 沿 `start_time` 扫描首次出现的顺序；现在 `ORDER BY flows DESC, MIN(start_time) ASC, dst_port ASC`，并补了「低 id 端口但更晚开始时间」的回归。
+- 合成库的最终语义字段全部等价：`t21-diff-new.json` 与 `t21-diff-old.json` 的逐字段 diff 只有 `generated_at`（运行时刻不同），见 `t21-diff3.log`；`top_conversations` 在该数据上一致，但极端并列次序未单独做回归，非 SQLite 方言/缺索引时回退旧 ORM 正确性由代码分支与定向查询回归覆盖，未做各后端真机测试。
+
+### 13.3 traffic 7M 同步路径实测（单样本，ms）
+
+| 运行 | 路径 | median_ms | SQL/次 | 结果摘要 | 依据 |
+|---|---|---:|---:|---|---|
+| t21 基线（索引已建，旧 ORM 累计） | Python 逐行扫描 | 123350.90 | 2 | `0eb83b1d729070d1` | `output/bench/t6-storage/t21-before-traffic.json` |
+| t21 最终（同一库） | 覆盖索引 SQL | 54132.78 | 9 | `0eb83b1d729070d1`（相同） | `after-traffic-t21.json` |
+| 相邻等价性运行（同进程先新后旧） | SQL → ORM | 56337.4 → 69173.7 | —（自有计时脚本） | 原始 JSON 仅 `generated_at` 不同 | `t21-diff3.log`、`t21-diff-new.json`、`t21-diff-old.json` |
+
+- 对 t21 开头同一库的旧路径基线，最终优化墙钟下降约 56.1%（123.35s → 54.13s，约 2.28× 吞吐）；但在紧接着的同进程「先新后旧」对照里（很可能有缓存变暖），新 56.34s、旧 69.17s，优势约 18.6%。单样本受页缓存/运行顺序影响，两个口径都保留，不把 56% 当作稳定保证。基准摘要值 `result_digest` 是归一化结果；diff 脚本对原始 JSON（含 `generated_at`）取 hash，故原始 hash 不同而字段仅时间不同。
+- 本轮没有重新测 geo/topology 的同步 24h 或在默认开启快照时的冷构建；§9 的 t17 快照数据是改造前口径，t21 只新增覆盖索引/刷新治理，未声明其墙钟已复测。完整 24h facets、关键字 `q` LIKE、7M alerts_stats 的未解边界仍同 §12，不因本节改变。
+
+### 13.4 同时落地的其他低风险改动与边界
+
+- **后台重聚合刷新闸门**：`long_snapshots._BUILD_GATE` 让同一进程所有快照键共享串行重建（排队键保留单飞 event，调用方仍先拿旧快照或 `computing` 占位）；成功构建后 `NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH`（默认 30s）内不再重建同键，避免 TTL 短于构建耗时引发刷新风暴。单飞等待者仍按既有 `NDR_DASHBOARD_SNAPSHOT_WAIT`/inflight 上限，不把排队等待当作并行加速。定向单测覆盖跨键串行与最小刷新跳过；未在 7M 上重新压测多键并发，也未真机复验。
+- **API 令牌用量离开鉴权热路径**：`authenticate_api_token` 只做校验并在内存登记；daemon `ndr-api-token-usage` 将同令牌的待写状态合并，按 `NDR_API_TOKEN_USAGE_INTERVAL`（默认 60s，1–3600）节流后由独立会话写 `last_used_at`/`last_used_ip`。请求不因该辅助 UPDATE 等 SQLite 写锁，令牌响应/鉴权语义不变；代价是用量是最终一致，进程退出可能丢失尚未写出的最后时间，写失败只在下次使用且过间隔后再尝试；不把该字段当审计证据。
+- **采集进度不为写锁冻结（t21 首次实现，t24 修正分析时序）**：实时写线程在 SQLite 上用 `BEGIN IMMEDIATE` 等写者槽位，避免读后升级事务在其它写者提交后立即 `SQLITE_BUSY_SNAPSHOT` 反复空转；任务/健康响应的 `packets_captured`/`bytes_captured` 以内存中「已分析减已失败丢弃」的有效值与 DB 已提交值取最大（overlay）。t21 在等锁后才分析，外部长期持锁时 overlay 仍冻结；t24 把短读（任务存在性、TLS 密钥）与纯内存分析前移到等锁之前并立即计一次 overlay，写者槽位只用于持久化预计算结果，重试不重复分析/计数，见 §13.6。它展示真实分析进度，不是无丢失承诺：队列满仍会按 t18 策略丢弃最旧块，失败块会从 overlay 扣除，进程退出/重启以持久值为准；`flows_parsed` 不加 overlay，其他数据库方言不走该 SQLite 取舍。真机高并发写锁复验仍待发布后完成。
+- **探针统计批处理化与部分索引**：`/distributed/stats` 的 `batches_24h`/`bytes_24h`/`last_batch_at` 改为按状态 SQL 分组（SQLite 优先 `ix_ingest_batches_received_at`，出错/旧库回退分组 ORM）；新增 `ix_flows_probe_created_at`、`ix_dns_records_probe_created_at`、`ix_tls_sessions_probe_created_at`、`ix_alerts_probe_created_at`、`ix_recovered_files_probe_created_at` 与 `ix_log_entries_probe_created_at`（仅探针行，条件见模型）服务 24h 记录计数。语义回归覆盖状态计数、字节和与最近批次时间；未做 7M 上 `/distributed/stats` 前后墙钟或索引体积测量，不声称具体加速倍数。
+
+### 13.5 本轮验证与剩余边界
+
+- t21 定向回归（cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short`，14 个文件：`tests/core/test_dashboard_query_pushdown.py`、`test_dashboard_long_snapshots.py`、`test_dashboard_cache_perf.py`、`test_perf_indexes.py`、`test_perf_improvements.py`、`test_token_usage_async.py`、`test_api_tokens.py`、`test_cache_store_redis.py`、`tests/soc/test_dashboards.py`、`tests/domains/test_capture_progress_t21.py`、`test_capture_write_decoupling.py`、`test_analytics_lock_retry.py`、`test_background_write_isolation.py`、`tests/capture/test_capture_health_recovery.py`）：**108 passed, 2 warnings in 72.05s**，退出码 0；日志 `output/bench/t6-storage/t21-targeted.log`。
+- 探针分布式定向：`tests/distributed/test_distributed_center.py` → **7 passed, 2 warnings in 15.56s**，退出码 0；日志 `output/bench/t6-storage/t21-distributed.log`。两个 warning 是既有的 Starlette/httpx 弃用与 `app/domains/logs/parser.py:905` SyntaxWarning，不是失败。
+- **首轮 t21 全量发现并收口 2 类问题**（`full-t21.log/err`，退出码 1，1038.0s，5 failed）：① 4 个采集用例（`tests/capture/test_capture_api.py` 与 `tests/domains/test_capture.py` 各 2 个）报 `GET /api/v1/capture/tasks` 响应校验 `input: None`。根因是 t21 给列表响应套 overlay 时把 `return paginate(...)` 误缩进到 `else`，默认 `-created_at`（降序）分支无返回；已恢复缩进并新增 `test_task_list_default_descending_returns_items_with_overlay` 验证默认列表返回条目、按创建时间/ID 降序且带计数字段。② `tests/logs/test_sources.py::test_udp_and_tcp_can_share_same_port` 的 TCP 监听报 `WinError 10013`（Windows 保留端口，非 TCP 10048 冲突）。旧测试 `_free_port` 只探测 UDP，选到了 TCP 不能绑定的临时端口；只改测试辅助为该用例同时探测 UDP/TCP `127.0.0.1` 可绑定端口，并在断言失败时保留响应正文，不改日志监听产品代码。首轮日志里的临时 Bearer 已脱敏。
+- **修复后复验**：4 个失败采集节点 + `tests/domains/test_capture_progress_t21.py`（3 个用例，含新增列表回归）→ **7 passed, 2 warnings in 17.66s**，退出码 0，`output/bench/t6-storage/t21-fail-focused.log`；日志端口共享测试连续 3 次 → 各 **1 passed**（9.53s / 9.37s / 9.51s）。最终再跑完整后端 `pytest -q -p no:cacheprovider --no-header`（日志 `full-t21-rerun.log`）：**1354 个进度点全部通过、无 F/E，退出码 0，1176.4s**；3 个 warning 为既有 Starlette/httpx、parser 转义字符串与离线升级夹具 zip 重名，不是失败。这是修复后的最终全量口径；仍需真机复验与独立验收，不把本机全量绿当发布通过。
+- 未完成/未验证：上述是本机定向与合成基准；真机 v1.0.12 上需复测 API 令牌轮询/并发 24H 下的响应延迟、采集进度、24h traffic 与刷新闸门。未追加新的 TSDB/Redis/Kafka 部署或真实服务验证；默认仍 SQLite + 内存缓存，不新增默认依赖或表。
+
+### 13.6 t24 写锁等待前完成纯内存分析（t22 QA 缺陷修正）
+
+- **缺陷与根因**：t22 QA 在真实系统上发现，外部连接用 `BEGIN IMMEDIATE` 持续持锁约 36s 时，真实 `_LiveChunkWriter` 的 `analyzed_packets`/任务与健康响应 overlay 不前进，解锁后才跳变（未丢包）。原因是 t21 的 `_write_chunk` 先进入 `BEGIN IMMEDIATE` 等写者槽位，再调用 `_process_task` 读取 TLS 密钥并分析；写锁等待发生在分析及 overlay 回调之前，因此 t21 的进度承诺在长期写锁下并不成立。
+- **t24 时序**：写线程先调用 `_pre_analyze_live_chunk`：独立的短 `SessionLocal` 只读会话确认任务仍存在并读取 TLS key map，关闭会话后由 `_analyze_packets_with_tls` 做纯内存分析（无数据库会话/事务）；随后分析总量立即回调 overlay **一次**，再进入带 `BEGIN IMMEDIATE` 的持久化循环，将同一份预计算 `analysis` 传给 `_process_task(..., analysis=analysis)`，不再调用分析器或 `on_analyzed`。锁错误重试复用同一对象，不重复计数；分析失败只增加 `dropped_chunks`，不增加已分析/有效值；预分析发现任务已删除返回 `None` 并只记丢弃块；预分析后、取得写锁前任务才被删除时在事务内扣除该块已加的分析计数并记丢弃，维持旧语义。演示/回放调用方不传 `analysis`，仍在原 `_process_task` 路径分析。
+- **真实回归（无 fake writer/analyzer）**：`tests/domains/test_capture_progress_t21.py::test_real_writer_analysis_advances_under_external_sqlite_write_lock` 用真实 UDP 帧、真实分析器、真实 `_LiveChunkWriter`/WAL；先经同一写线程提交 10 包基线，再由独立 sqlite3 连接 `BEGIN IMMEDIATE`，提交 2/3/1 包三块。断言：外部锁仍持有、`lock_retries==0`、`committed_chunks==1`/已提交包数仍为基线 10 时，`analyzed_packets==12`（字节同理），`live_counter_overlay`、`_task_response` 与 `_health_task_row` 都显示 12；而数据库持久值仍为 10。释放锁后全部 4 块提交，已分析/已提交均为 16 包且字节相等、`dropped_chunks==0`/`shed_chunks==0`、持久 `packets_captured==16` 且字节等于真实帧总字节、`flows_parsed==16`；退出后内存写线程注销。该用例证明持锁期间可观察进度，不替代真机 36s 复测。
+- **其余回归**：同文件的 fake 用例更新为断言写线程让 `_process_task` 跳过分析并接收预计算结果；一次锁失败后两次持久化调用收到**同一个** `analysis` 对象、分析器仅调用 1 次、`lock_retries==1` 且不重复计数；持久化非锁异常仍将已分析计入再记为丢弃，使有效 overlay 归零。该文件 **4 passed, 2 warnings in 13.03s**，退出码 0。
+- **定向复验**：cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short`，范围 `tests/capture`（全目录）+`tests/domains/test_capture_progress_t21.py`/`test_capture_write_decoupling.py`/`test_background_write_isolation.py`/`test_analytics_lock_retry.py`/`test_capture.py`+`tests/soc/test_incidents.py`/`test_correlation.py`+`tests/core/test_events_alerts.py`/`test_health.py`/`test_bytecode_hygiene.py`：**365 passed, 2 warnings in 167.67s**，退出码 0；日志 `output/bench/t6-storage/t24-targeted.log`（2 warnings 为既有 Starlette/httpx 弃用与 logs/parser.py 转义提示）。本节点未重跑完整后端全量；t24 未在真机/36s 外部锁场景复跑，也未复测其它数据库方言。
+- **剩余边界**：overlay 仍是每块分析完成后一次性前进，不是逐包实时计数；分析本身在后台写线程同步执行，若单块 CPU 分析很长，该块完成前不会显示部分进度。写线程在等锁前已分析的数据仍占内存队列；长期持锁下队列满时沿用 t18 丢弃最旧块策略，overlay 扣除丢弃块，仍不是无丢失承诺。SQLite WAL 的只读短会话不等写者、保证的是单机单写者；其它方言未走该取舍。`flows_parsed` 仍不加 overlay，持久值才是重启后的唯一依据。

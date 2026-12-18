@@ -35,6 +35,14 @@ _MEM: dict[str, dict[str, Any]] = {}
 _BUILDING: dict[str, threading.Event] = {}
 _LAST_ERROR: dict[str, str] = {}
 _LAST_ATTEMPT: dict[str, float] = {}
+# t21: serialise every heavy snapshot rebuild (across keys), not only per-key.
+# Concurrent traffic/geo/topology builds on the same 7M-flow SQLite database
+# multiply I/O, RAM and write-lock pressure; queued keys stay in _BUILDING.
+_BUILD_GATE = threading.Lock()
+_ACTIVE_BUILD: str | None = None
+# Successful builds are not restarted more often than this, even when TTL is
+# shorter than the build itself (stale-while-revalidate refresh storm guard).
+_SUCCESS_FINISHED: dict[str, float] = {}
 _MEM_MAX = 64
 
 
@@ -88,6 +96,11 @@ def snapshot_min_flows() -> int:
 
 def error_cooldown() -> float:
     return _env_float("NDR_DASHBOARD_SNAPSHOT_ERROR_COOLDOWN", 30.0, 0.0)
+
+
+def min_refresh_interval() -> float:
+    """Minimum seconds between successful builds of the same snapshot key."""
+    return _env_float("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", 30.0, 0.0)
 
 
 def snapshot_dir() -> Path:
@@ -166,6 +179,9 @@ def request_refresh(key: str, rebuild: Callable[[Any], Any], *, endpoint: str = 
         err = _LAST_ERROR.get(key)
         if err is not None and (time.time() - _LAST_ATTEMPT.get(key, 0.0)) < error_cooldown():
             return None
+        finished = _SUCCESS_FINISHED.get(key)
+        if finished is not None and (time.time() - finished) < min_refresh_interval():
+            return None
         event = threading.Event()
         _BUILDING[key] = event
     thread = threading.Thread(
@@ -187,40 +203,48 @@ def request_refresh(key: str, rebuild: Callable[[Any], Any], *, endpoint: str = 
 
 
 def _run_build(key: str, rebuild: Callable[[Any], Any], event: threading.Event, endpoint: str) -> None:
-    started = time.perf_counter()
+    global _ACTIVE_BUILD
     session = None
-    try:
-        from app.core.db import SessionLocal
+    # The gate covers the DB session and rebuild only; queued keys already
+    # hold their single-flight Event so callers still wait/fail-open normally.
+    with _BUILD_GATE:
+        started = time.perf_counter()
+        with _LOCK:
+            _ACTIVE_BUILD = key
+        try:
+            from app.core.db import SessionLocal
 
-        session = SessionLocal()
-        payload = rebuild(session)
-        if not isinstance(payload, dict):
-            raise TypeError("snapshot builder must return a dict payload")
-        duration_ms = (time.perf_counter() - started) * 1000.0
-        store(key, payload, duration_ms)
-        with _LOCK:
-            _LAST_ERROR.pop(key, None)
-        logger.info("dashboard snapshot rebuilt key=%s duration_ms=%.1f", key, duration_ms)
-    except Exception as exc:  # noqa: BLE001 - background worker must never crash the app
-        with _LOCK:
-            _LAST_ERROR[key] = (type(exc).__name__ + ": " + str(exc))[:500]
-        try:
-            if session is not None:
-                session.rollback()
-        except Exception:
-            pass
-        logger.warning("dashboard snapshot rebuild failed for %s: %s", key, exc)
-    finally:
-        try:
-            if session is not None:
-                session.close()
-        except Exception:
-            pass
-        with _LOCK:
-            _LAST_ATTEMPT[key] = time.time()
-            if _BUILDING.get(key) is event:
-                _BUILDING.pop(key, None)
-        event.set()
+            session = SessionLocal()
+            payload = rebuild(session)
+            if not isinstance(payload, dict):
+                raise TypeError("snapshot builder must return a dict payload")
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            store(key, payload, duration_ms)
+            with _LOCK:
+                _LAST_ERROR.pop(key, None)
+                _SUCCESS_FINISHED[key] = time.time()
+            logger.info("dashboard snapshot rebuilt key=%s duration_ms=%.1f", key, duration_ms)
+        except Exception as exc:  # noqa: BLE001 - background worker must never crash the app
+            with _LOCK:
+                _LAST_ERROR[key] = (type(exc).__name__ + ": " + str(exc))[:500]
+            try:
+                if session is not None:
+                    session.rollback()
+            except Exception:
+                pass
+            logger.warning("dashboard snapshot rebuild failed for %s: %s", key, exc)
+        finally:
+            try:
+                if session is not None:
+                    session.close()
+            except Exception:
+                pass
+            with _LOCK:
+                _LAST_ATTEMPT[key] = time.time()
+                _ACTIVE_BUILD = None
+                if _BUILDING.get(key) is event:
+                    _BUILDING.pop(key, None)
+    event.set()
 
 
 def clear(prefix: str | None = None) -> None:
@@ -263,6 +287,8 @@ def status() -> dict[str, Any]:
             "min_window_seconds": snapshot_min_window(),
             "min_flows": snapshot_min_flows(),
             "building": building,
+            "active_build": _ACTIVE_BUILD,
+            "min_refresh_seconds": min_refresh_interval(),
             "last_error": dict(_LAST_ERROR),
             "last_attempt_at": dict(_LAST_ATTEMPT),
             "cached_keys": list(_MEM),
@@ -276,3 +302,4 @@ def reset_for_tests() -> None:
         _BUILDING.clear()
         _LAST_ERROR.clear()
         _LAST_ATTEMPT.clear()
+        _SUCCESS_FINISHED.clear()

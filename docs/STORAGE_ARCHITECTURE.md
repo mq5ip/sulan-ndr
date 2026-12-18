@@ -130,6 +130,7 @@
 - 单测（均为 `python -B -m pytest`）：`tests/core/test_cache_store_redis.py`（11 条，FakeRedis 假模块）覆盖默认 `memory` 不 import `redis`、键前缀、TTL 毫秒、超时参数、损坏值/超限跳过、缺包与命令错误的 fail-open 与熔断恢复、`clear_prefix` 仅删自身前缀、异常文本口令脱敏；`tests/core/test_dashboard_cache_perf.py` 覆盖 L1 命中、singleflight、等待上限夹取与回退；`tests/search/test_search_facets_pushdown.py` 覆盖 facets 单语句与旧实现逐项等价、分页 total。
 - 合成基准：`src/scripts/bench_storage.py` 生成与真机同量级（7,000,000 flows）的 SQLite 库，在同一库上以 `--legacy`（旧 SQL 实现）与当前实现对比，t6 搜索/分面实测与超时边界见 PERFORMANCE.md §12，t17 长窗口快照结果见 §9。该基准是本机 Windows + 合成数据、单进程串行、关闭 TTL 的测量，不是生产 SLA，也不是真机复测。
 - t19 验证（本机，未真机）：`tests/core/test_ws_ticket_resilience.py` 覆盖内存票据 TTL/单次消费/并发/容量与 SQLite 独立写锁下签发；最终 WS 定向四个文件合跑 **27 passed, 2 warnings in 74.56s**（`tests/core/test_ws.py`、`tests/core/test_ws_ticket_resilience.py`、`tests/security/test_ws_and_auth.py`、`tests/security/test_ws_server_upgrade.py`）；真实 uvicorn warning 级原始握手首次 101 为 0.01s。证据与剩余边界见 PERFORMANCE.md §11。
+- t21 验证（本机、合成 7M 库，未真机）：traffic 同步聚合改走单条覆盖索引多语句 SQL，原始基线 123350.9ms → 54132.78ms（同 digest；相邻先新后旧对照约 -18.6%，单样本口径见 PERFORMANCE.md §13）。API 令牌用量改为后台节流写入、快照重聚合全局串行并限最小刷新间隔、采集进度 overlay + `BEGIN IMMEDIATE`、探针统计批处理化与部分索引均有定向回归：t21 定向 108 passed（72.05s）+ 分布式中心 7 passed（15.56s）。修复首轮全量发现的采集默认降序列表缩进回归与日志测试双协议端口探测后，最终完整 backend pytest 1354 个进度点全部通过、退出码 0（1176.4s）。证据见 PERFORMANCE.md §13。
 
 未验证：
 
@@ -139,3 +140,4 @@
 - 24H traffic/geo/topology 在 700 万行上的冷构建仍慢；缓存不改善首次构建，t17 快照只是把冷构建移出请求线程。
 - t18 已在本机单测与合成 7M 库持锁压测中验证写队列隔离（`tests/domains/test_capture_write_decoupling.py`、`tests/domains/test_background_write_isolation.py`；`output/bench/t6-storage/stress18.py`：33s 写锁下 800 块全部后台提交、submit p99 0.1234ms），但**未真机复验**，也不覆盖其他后台写者或多进程；队列为内存有界缓冲，满时丢最旧块。详见 PERFORMANCE.md §10。
 - t19 已把短连 ws-ticket 从 SQLite 热路径移到**单进程有界内存**（TTL 30s、原子单次消费、审计锁争用时有界跳过、重启失效），并修正首个 WS 握手的路由惰性构建延迟；这是本地瞬时状态治理，**不写入 Redis/TSDB**，也不作为持久队列或跨节点票据方案。WS 定向 27 例、真实 uvicorn warning 级探针与写锁用例见 PERFORMANCE.md §11；仍未真机复验，多 worker 不共享票据。
+- t21 仍未改变存储后端选择（默认 SQLite WAL + memory L1；Redis L2 仅可选、TSDB/Kafka 未实现）。覆盖索引使 7M 库增加约 625MB（启动迁移在维护窗口补建）；同步 traffic 只有合成单样本，未声称真机 SLA。API 令牌 last-used 为最终一致且进程退出可能丢最后一批；采集 overlay 不是持久化确认；大库其它快照键会排在全局重建闸门后；极端并列排序与探针统计规模墙钟未验证。最终全量 backend pytest 及首轮失败修复记录见 PERFORMANCE.md §13.5；真机复验与独立验收仍待完成。

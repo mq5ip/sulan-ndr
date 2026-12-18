@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, TimestampMixin, utcnow
@@ -26,6 +26,9 @@ class Alert(TimestampMixin, Base):
         Index("ix_alerts_status_created", "status", "created_at"),
         Index("ix_alerts_type", "alert_type"),
         Index("ix_alerts_probe_id", "probe_id"),
+        # t21: distributed /stats counts probe-ingested alerts in a rolling
+        # 24h created_at window; only those rows belong in this partial index.
+        Index("ix_alerts_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
         # perf indexes (t3): window filters, keyset pagination, cache stamp
         Index("ix_alerts_first_seen", "first_seen"),
         Index("ix_alerts_first_seen_id", "first_seen", "id"),

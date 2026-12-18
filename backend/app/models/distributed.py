@@ -107,6 +107,7 @@ class IngestBatch(CreatedAtMixin, Base):
         Index("ix_ingest_batches_data_type", "data_type"),
         Index("ix_ingest_batches_status", "status"),
         Index("ix_ingest_batches_node_type", "node_id", "data_type"),
+        Index("ix_ingest_batches_received_at", "received_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

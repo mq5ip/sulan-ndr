@@ -197,11 +197,42 @@ def test_traffic_single_scan_preserves_totals_rankings_and_self_pairs(db_session
         {"asset_id": a.id, "ip": "10.0.0.1", "hostname": "alpha", "bytes_out": 160, "bytes_in": 10, "flows": 3},
         {"asset_id": b.id, "ip": "10.0.0.2", "hostname": "beta", "bytes_out": 0, "bytes_in": 150, "flows": 2},
     ]
+    # t21: eight bounded covering-index aggregates (kpi, protocol, app,
+    # direction, ports, conversations, assets, timeline) replace the single
+    # Python streaming pass; one small IN lookup resolves top asset ids.
     flow_reads = [s for s in statements if "FROM flows" in s]
-    assert len(flow_reads) == 1, flow_reads
-    assert not [s for s in statements if "GROUP BY" in s.upper() and "flows." in s]
-    # One streaming flow scan plus one small IN lookup for the top assets.
-    assert len(statements) == 2, statements
+    assert len(flow_reads) == 8, flow_reads
+    assert all("ix_flows_traffic_cover" in s for s in flow_reads)
+    assert len([s for s in statements if "GROUP BY" in s.upper()]) == 7  # kpi has none
+    assert len(statements) == 9, statements
+
+
+def test_traffic_covering_index_missing_falls_back_and_empty_window_is_zero(db_session, monkeypatch) -> None:
+    monkeypatch.setattr(dashboards, "cache_ttl", lambda: 0.0)
+    db_session.execute(delete(Flow))
+    db_session.commit()
+    empty = dashboards.traffic(db_session, start=START, end=END)
+    assert empty["kpi"] == {"flows": 0, "bytes": 0, "packets": 0, "avg_bytes_per_flow": 0.0}
+    assert empty["timeline"] and all(row["flows"] == 0 for row in empty["timeline"])
+    assert empty["protocol_distribution"] == empty["top_conversations"] == []
+    assert empty["top_assets"] == empty["top_ports"] == []
+    _flow(db_session, protocol="", app_protocol="", direction="", dst_port=None, bytes_total=0, packets_total=0)
+    _flow(db_session, protocol="UDP", app_protocol="DNS", direction="internal", dst_port=53, bytes_total=7, packets_total=1, start_time=T0 + timedelta(seconds=20))
+    db_session.commit()
+    pushed = dashboards.traffic(db_session, start=START, end=END)
+    assert pushed["kpi"]["flows"] == 2 and pushed["kpi"]["bytes"] == 7
+    assert {"protocol": "unknown", "bytes": 0, "flows": 1} in pushed["protocol_distribution"]
+    assert {"port": 53, "flows": 1} in pushed["top_ports"]
+    bad = dict(dashboards._TRAFFIC_AGG_SQL)
+    bad["kpi"] = dashboards._traffic_bound_sql(
+        dashboards._TRAFFIC_AGG_SQL["kpi"].text.replace("ix_flows_traffic_cover", "ix_missing_t21_cover")
+    )
+    monkeypatch.setattr(dashboards, "_TRAFFIC_AGG_SQL", bad)
+    fallback = dashboards.traffic(db_session, start=START, end=END)
+    for field in ("kpi", "protocol_distribution", "app_protocol_distribution", "direction_distribution", "top_conversations", "top_assets", "top_ports"):
+        assert fallback[field] == pushed[field], field
+    for measure in ("bytes", "packets", "flows"):
+        assert sum(row[measure] for row in fallback["timeline"]) == sum(row[measure] for row in pushed["timeline"])
 
 
 def test_topology_grouped_flows_keep_weights_alerts_and_edge_limit_semantics(db_session, monkeypatch) -> None:
@@ -300,3 +331,47 @@ def test_geo_batch_on_empty_table_has_one_freshness_check_and_skips_invalid(db_s
     # full index load (never one freshness query per public IP).
     assert len(fingerprint_queries) == 1
     assert len(geo_queries) == 2
+
+
+def test_traffic_top_assets_rank_by_summed_bytes_not_inner_column_names(db_session, monkeypatch) -> None:
+    """Aliasing SUM(bo)/SUM(bi) back to bo/bi made ORDER BY resolve a raw row."""
+    monkeypatch.setattr(dashboards, "cache_ttl", lambda: 0.0)
+    db_session.execute(delete(Flow))
+    db_session.execute(delete(Asset))
+    db_session.commit()
+    assets = [
+        Asset(ip=f"10.0.0.{i + 1}", hostname=f"rank-{i}", is_internal=True, status="discovered")
+        for i in range(12)
+    ]
+    db_session.add_all(assets)
+    db_session.flush()
+    # Every asset sends and receives; totals exceed insertion order and expose
+    # both directions of the union. Asset i has total 100*((i+1)+(i-1 mod 12 +1)).
+    for i, asset in enumerate(assets):
+        peer = assets[(i + 1) % len(assets)]
+        _flow(
+            db_session, src_ip=asset.ip, dst_ip=peer.ip, dst_port=80,
+            bytes_total=100 * (i + 1), packets_total=1, start_time=T0 + timedelta(seconds=i),
+            src_asset_id=asset.id, dst_asset_id=peer.id,
+        )
+    db_session.commit()
+    result = dashboards.traffic(db_session, start=START, end=END)
+    totals = [(i, 100 * ((i + 1) + ((i - 1) % 12 + 1))) for i in range(12)]
+    expected = sorted(totals, key=lambda item: (-item[1], assets[item[0]].id))[:10]
+    assert [(row["asset_id"], row["bytes_out"] + row["bytes_in"]) for row in result["top_assets"]] == [
+        (assets[i].id, total) for i, total in expected
+    ]
+    first = result["top_assets"][0]
+    assert (first["bytes_out"], first["bytes_in"], first["flows"]) == (1200, 1100, 2)
+
+
+def test_traffic_top_ports_tie_prefers_earliest_start_not_insertion_id(db_session, monkeypatch) -> None:
+    monkeypatch.setattr(dashboards, "cache_ttl", lambda: 0.0)
+    db_session.execute(delete(Flow))
+    db_session.commit()
+    # Higher id arrives earlier in the scan; legacy Counter keeps first seen.
+    _flow(db_session, dst_port=4444, app_protocol="TLS", start_time=T0 + timedelta(seconds=30))
+    _flow(db_session, dst_port=3333, app_protocol="DNS", start_time=T0 + timedelta(seconds=10))
+    db_session.commit()
+    result = dashboards.traffic(db_session, start=START, end=END)
+    assert result["top_ports"] == [{"port": 3333, "flows": 1}, {"port": 4444, "flows": 1}]

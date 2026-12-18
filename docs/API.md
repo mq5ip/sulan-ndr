@@ -109,7 +109,7 @@
 ### 1.5 认证、会话与 RBAC
 
 - **方式 A（用户会话）**：`Authorization: Bearer <access_token>`（JWT，HS256，密钥来自 `NDR_SECRET_KEY`/缓存；payload：`sub`=user_id、`username`、`role`、`jti`、`iat`、`exp`、`tv`（用户 `token_version`）、`type=access`）。`access` 有效期 **15 分钟**；`refresh` 有效期 **7 天**，每次刷新**轮换**（旧 refresh 记 `revoked_at` 与 `replaced_by_jti`）；已轮换/已吊销的 refresh 再次使用 → 401 并吊销该用户全部 refresh（检测重放）。认证时校验 `tv == user.token_version`，不符 → 401 `details.reason="token_revoked"`（登出/改密/被重置/降级/停用后所有 access token 立即失效）。
-- **方式 B（API 令牌）**：`Authorization: Bearer tj_<prefix>_<secret>` 或 `X-API-Key: tj_<prefix>_<secret>`。服务端按 `token_prefix` 查 `api_tokens`，比较 `token_hash`（sha256），校验 `is_active`、`expires_at`、`revoked_at`，更新 `last_used_at`。明文令牌只在创建时返回一次。
+ - **方式 B（API 令牌）**：`Authorization: Bearer tj_<prefix>_<secret>` 或 `X-API-Key: tj_<prefix>_<secret>`。服务端按 `token_prefix` 查 `api_tokens`，比较 `token_hash`（sha256），校验 `is_active`、`expires_at`、`revoked_at`；t21 起用量仅在内存登记后由后台线程节流写入 `last_used_at`/`last_used_ip`（最终一致，不阻塞鉴权，也不保证每个请求都更新时间）。明文令牌只在创建时返回一次。
 - 认证失败 → 401 `UNAUTHENTICATED`：登录失败统一 `details.reason="invalid_credentials"`（不泄露账号是否存在或是否锁定，写审计）；`/auth/refresh` 失败见 §2；access token 被 `token_version` 吊销 → `details.reason="token_revoked"`；凭证缺失/格式非法 → `details.reason="invalid_token"`。
 - **首次登录强制改密**：`must_change_password=true` 的用户仅允许访问 `GET /auth/me`、`POST /auth/change-password`、`POST /auth/refresh`、`POST /auth/logout`；其余端点（含 `POST /api/v1/auth/ws-ticket` 与任何 API Token 认证请求）403 `FORBIDDEN`（`details.reason="password_change_required"`），WebSocket 连接 4401 `password_change_required`。
 - **角色（`models/enums.py Role`）**：
@@ -251,6 +251,8 @@
 | GET | `/capture/stats` | viewer+ | `{flows_total, flows_24h, dns_24h, tls_24h, files_total, pcap_files_total, pcap_bytes_total, active_tasks, last_flow_at, last_packet_at?}`。 |
 
 **CaptureTask 响应字段**：模型全部字段（`id, name, interface, mode, status, restart_policy, bpf_filter, pcap_path, replay_speed, packet_limit, duration_seconds, packets_captured, bytes_captured, flows_parsed, alerts_generated, is_simulated, started_at, stopped_at, last_error, config, created_by, created_at, updated_at`）。`restart_policy` 取值 `none`（默认，不自动恢复）或 `on_boot`（服务启动时由采集启动恢复流程恢复实时采集）。**不存在持久化的 `auto_start` 列**。
+
+t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capture/tasks/{id}`、采集动作响应及 `GET /health` 的活动任务中，`packets_captured`/`bytes_captured` 取「数据库已提交值」与「本进程写线程已分析但未必已提交的有效值（已分析减去失败丢弃）」的较大者。因此它们可以暂时领先持久值，等写线程提交后收敛且不回退；真正失败的块不计入。t24 起，TLS 密钥的短读与纯内存解码/分析在写线程等待 SQLite 写者槽位（`BEGIN IMMEDIATE`）之前完成，并在等锁前立即计入 overlay；等锁与重试只持久化同一份预计算结果，不重复分析或重复计数。`flows_parsed` 及低层持久字段不在 overlay 范围。只有存在内存写线程（该进程正在运行该 live 任务）时才有 overlay；重启/跨进程以数据库值为准。
 
 ### 3.2 PCAP 库
 
@@ -900,6 +902,8 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 **性能与缓存补充（t6）**：`NDR_CACHE_BACKEND=redis` 可启用可选的共享快照 L2（Redis），与进程内 L1 组合；默认 `memory` 不引入新依赖。L2 只缓存非 realtime、TTL>0 的快照，值为 JSON，键带 `NDR_REDIS_KEY_PREFIX`（默认 `ndr:dash:`）；Redis 不可用、`redis` 包未安装、超时（默认 0.2s）或命令报错时 fail-open：进入 `NDR_REDIS_RETRY_SECONDS`（默认 30s）熔断，回退本地 L1 或重建，接口响应与错误语义不变。同一快照的并发重建等待上限由 `NDR_DASHBOARD_INFLIGHT_WAIT`（秒，默认 120，夹取 1–600）控制。响应键、分页与 facets 语义不变：`/search/facets` 每个字段的 top-10 及并列排序（count 降序，值文本升序）与旧实现逐项一致，flows 的 6 个分面字段由 6 条 GROUP BY 合并为 1 条语句；单 scope 检索的 `total` 改为不相关标量子查询计算，仍为过滤后全部匹配数，与分页无关。排序/分页语义不变；`q` 关键字仍对 flows 文本列做 LIKE 全表匹配，没有索引加速。详见 [PERFORMANCE.md](PERFORMANCE.md) §9、§12 与 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
 
 **大库长窗口快照（t17）**：`/dashboards/traffic`、`/dashboards/geo`、`/dashboards/topology` 在命名窗口 ≥24h 且 `max(flows.id) ≥ NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS`（默认 100000）时改为“先返回本地快照、后台单飞重建”：快照在 `<data_dir>/dashboard_snapshots/` 下按 key 存 JSON。TTL（默认 300s）内的快照直接返回；过期快照仍先返回并带 `snapshot_stale: true`，由一个后台线程重建。首次没有任何快照时，请求最多等待 `NDR_DASHBOARD_SNAPSHOT_WAIT`（默认 8s，夹取 0–60），超时返回既有 `degraded: true` 形状的空占位并附加 `computing: true`（traffic：`kpi` 全 0、`timeline` 全 0 桶、各列表为空；geo：`points/arcs/countries` 为空、`geo_source: "none"`、`has_traffic: false`；topology：`nodes/edges` 为空，`meta` 保留），后台继续构建，后续请求即可命中。快照响应附加 `snapshot_age_ms`。`window/start/end/generated_at/realtime/refresh_after_ms` 等既有字段不变；小库、1h/6h、realtime 与显式 `start`/`end` 仍同步计算。设置 `NDR_DASHBOARD_SNAPSHOT=0` 可整体关闭快照路径回到同步构建。详见 [PERFORMANCE.md](PERFORMANCE.md) §9。
+
+**t21 覆盖索引、后台刷新与统计补充**：`/dashboards/traffic` 同步路径（小库、自定义窗口或关闭快照时）改为在 `ix_flows_traffic_cover` 上由 SQL 完成 KPI、协议/应用/方向分布、时间线、端口、会话与资产聚合，不再把长窗口原始行读入 Python 累加；响应字段与形状不变。`top_ports` 同流数时仍按最早出现时间（扫描 `start_time` 顺序）再按端口升序，`top_assets` 按出站+入站字节总数降序、并列按资产 ID 升序（与旧的 Python `Counter.most_common`/稳定排序语义对齐）。`top_conversations` 的排序在合成库上 digest 等价，但极端并列次序未单独回归。若数据库尚未补建覆盖索引，服务端自动回退旧 ORM 聚合，不改变结果语义。大库长窗口快照的后台重聚合同一进程串行（同一时刻一个重构建，其它键仍是 `computing` 占位而非并行堆叠），同一快照成功构建后默认至少间隔 `NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH=30s` 才允许再次刷新；响应字段、TTL stale-while-revalidate 语义不变。`GET /distributed/stats` 的 `batches_24h`/`bytes_24h`/`last_batch_at` 改由 SQL 聚合按状态求计数/字节/最大时间，返回结构（`nodes,batches_24h,records_24h,bytes_24h,backlog_total,dropped_total,last_batch_at`）与旧实现一致；旧库未补索引时回退到可移植的分组查询。新增分索引仅加速探针来源的 24h 记录统计。详见 [PERFORMANCE.md](PERFORMANCE.md) §13。
 
 ---
 

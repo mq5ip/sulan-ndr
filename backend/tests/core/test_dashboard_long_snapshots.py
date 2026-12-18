@@ -205,6 +205,7 @@ def test_request_refresh_single_flight_and_error_cooldown(monkeypatch, tmp_path)
 
 def test_cached_long_placeholder_then_hit_then_stale_refresh(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_TTL", "300")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
     monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_WAIT", "0.05")
     monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
     long_snapshots.reset_for_tests()
@@ -303,7 +304,10 @@ def test_traffic_24h_serves_snapshot_after_first_build(db_session, monkeypatch, 
         assert first["kpi"]["flows"] == 3
         assert "computing" not in first and "snapshot_age_ms" in first
         assert long_snapshots.load(key) is not None
-        assert any("NOT INDEXED" in s for s in statements)  # snapshot rebuild full scan
+        # t21: snapshot rebuild aggregates on the traffic covering index in SQL
+        # instead of streaming every row into Python.
+        indexed_reads = [s for s in statements if "INDEXED BY ix_flows_traffic_cover" in s]
+        assert len(indexed_reads) == 8
         second = dashboards.traffic(db_session, window="24h")
         assert second["kpi"]["flows"] == 3 and "snapshot_age_ms" in second
         # The synchronous (indexed ORM) builder must return the same data.
@@ -345,4 +349,77 @@ def test_snapshot_disabled_uses_synchronous_path(db_session, monkeypatch, tmp_pa
         assert not (tmp_path / "snaps").exists()
     finally:
         dashboards.clear_cache()
+        long_snapshots.reset_for_tests()
+
+
+def test_request_refresh_serializes_heavy_builds_across_keys(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
+    long_snapshots.reset_for_tests()
+    release = threading.Event()
+    first_started = threading.Event()
+    second_started = threading.Event()
+    order: list[str] = []
+    try:
+        def first(session):  # noqa: ANN001
+            order.append("first-start")
+            first_started.set()
+            assert release.wait(5)
+            order.append("first-end")
+            return {"which": "first"}
+
+        def second(session):  # noqa: ANN001
+            order.append("second-start")
+            second_started.set()
+            return {"which": "second"}
+
+        e1 = long_snapshots.request_refresh("key-a", first, endpoint="traffic")
+        assert e1 is not None and first_started.wait(5)
+        e2 = long_snapshots.request_refresh("key-b", second, endpoint="geo")
+        assert e2 is not None
+        # Different keys are both tracked as in-flight, but only one uses the DB.
+        assert _wait(lambda: set(long_snapshots.status()["building"]) == {"key-a", "key-b"})
+        assert not second_started.wait(0.25)
+        assert long_snapshots.status()["active_build"] == "key-a"
+        assert long_snapshots.request_refresh("key-b", second) is e2
+        release.set()
+        assert e1.wait(5) and e2.wait(5)
+        assert second_started.is_set()
+        assert order == ["first-start", "first-end", "second-start"]
+        assert long_snapshots.load("key-a")["payload"] == {"which": "first"}
+        assert long_snapshots.load("key-b")["payload"] == {"which": "second"}
+        assert long_snapshots.status()["active_build"] is None
+    finally:
+        release.set()
+        assert _wait(lambda: not long_snapshots.status()["building"])
+        long_snapshots.reset_for_tests()
+
+
+def test_request_refresh_min_interval_stops_storm_then_allows(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "60")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_ERROR_COOLDOWN", "0")
+    long_snapshots.reset_for_tests()
+    calls: list[int] = []
+    try:
+        def rebuild(session):  # noqa: ANN001
+            calls.append(1)
+            return {"n": len(calls)}
+
+        first = long_snapshots.request_refresh("throttle-key", rebuild)
+        assert first is not None and first.wait(5)
+        assert calls == [1] and long_snapshots.status()["min_refresh_seconds"] == 60.0
+        # A second stale-triggered refresh must not launch another heavy build.
+        assert long_snapshots.request_refresh("throttle-key", rebuild) is None
+        time.sleep(0.05)
+        assert calls == [1] and not long_snapshots.status()["building"]
+        # Once the cooldown has elapsed the same key refreshes normally.
+        with long_snapshots._LOCK:
+            long_snapshots._SUCCESS_FINISHED["throttle-key"] -= 61.0
+        second = long_snapshots.request_refresh("throttle-key", rebuild)
+        assert second is not None and second.wait(5)
+        assert calls == [1, 1]
+        assert long_snapshots.load("throttle-key")["payload"] == {"n": 2}
+    finally:
+        assert _wait(lambda: not long_snapshots.status()["building"])
         long_snapshots.reset_for_tests()
