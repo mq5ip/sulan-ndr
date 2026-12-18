@@ -570,7 +570,7 @@ def test_key_store_encrypts_secret_and_cache_tracks_db_changes(db_session):
 
 def test_metadata_contains_tls_session_keys_table():
     assert "tls_session_keys" in Base.metadata.tables
-    assert len(Base.metadata.tables) == 61
+    assert len(Base.metadata.tables) == 62
     cols = set(Base.metadata.tables["tls_session_keys"].columns.keys())
     assert {
         "id", "label", "client_random", "secret_encrypted", "source",

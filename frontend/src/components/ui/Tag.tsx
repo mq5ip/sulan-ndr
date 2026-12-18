@@ -17,7 +17,7 @@ const TONES: Record<TagTone, string> = {
   neutral: 'border-line-1 bg-bg-3 text-ink-2',
   cyan: 'border-[color-mix(in_srgb,var(--tj-cyan-500)_30%,transparent)] bg-cyan-soft text-cyan-400',
   gold: 'border-[color-mix(in_srgb,var(--tj-gold-500)_30%,transparent)] bg-gold-soft text-gold-500',
-  cinnabar: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-cinnabar-soft text-cinnabar-500',
+  cinnabar: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-cinnabar-soft text-cinnabar-400',
   ok: 'border-[color-mix(in_srgb,var(--tj-ok)_30%,transparent)] bg-[color-mix(in_srgb,var(--tj-ok)_14%,transparent)] text-ok',
   warn: 'border-[color-mix(in_srgb,var(--tj-gold-500)_35%,transparent)] bg-gold-soft text-warn',
   blue: 'border-[color-mix(in_srgb,var(--tj-sev-low)_30%,transparent)] bg-[color-mix(in_srgb,var(--tj-sev-low)_16%,transparent)] text-sev-low',
@@ -54,7 +54,7 @@ export function Tag({ tone = 'neutral', children, className, title, icon }: TagP
 export type BadgeTone = 'cinnabar' | 'cyan' | 'gold' | 'neutral' | 'ok';
 
 const BADGE_TONES: Record<BadgeTone, string> = {
-  cinnabar: 'bg-cinnabar-500 text-ink-1',
+  cinnabar: 'bg-cinnabar-500 text-on-accent',
   cyan: 'bg-cyan-500 text-on-accent',
   gold: 'bg-gold-500 text-on-gold',
   neutral: 'bg-bg-4 text-ink-2',

@@ -123,8 +123,15 @@ afterEach(() => {
 });
 
 describe('TopologyPage 分层访问关系图', () => {
-  it('按外部端点 → 内部资产 → 采集探针三栏渲染，并用箭头/流光/数据属性标出涉警关系', async () => {
+  it('按外部端点 → 内部资产 → 采集探针三层轨道渲染，并用箭头/流光/数据属性标出涉警关系', async () => {
     await mountReady();
+    const viewport = screen.getByTestId('topology-viewport');
+    expect(viewport.getAttribute('data-projection')).toBe('perspective');
+    expect(viewport.getAttribute('data-yaw')).toBe('-28');
+    expect(viewport.getAttribute('data-pitch')).toBe('24');
+    expect(screen.getByTestId('topology-camera-readout').textContent).toContain('3D 轨道');
+    expect(node(EXT1).style.left).not.toBe(node(INT1).style.left);
+    expect(node(EXT1).getAttribute('data-depth')).toBeTruthy();
     const laneIds = Array.from(document.querySelectorAll('[data-testid^="topology-lane-"]')).map(
       (el) => el.getAttribute('data-testid'),
     );
@@ -291,7 +298,7 @@ describe('TopologyPage 分层访问关系图', () => {
     expect((await screen.findByTestId('route-location')).textContent).toBe('/search?q=ip%3A10.10.2.20');
   });
 
-  it('键盘 +/−/0、方向键与视图按钮可缩放平移复位，输入控件内的按键不误触发', async () => {
+  it('键盘 +/−/0、方向键与视图按钮可缩放旋转平移复位，输入控件内的按键不误触发', async () => {
     await mountReady();
     const viewport = screen.getByTestId('topology-viewport');
     const canvas = screen.getByTestId('topology-canvas');
@@ -314,11 +321,26 @@ describe('TopologyPage 分层访问关系图', () => {
     fireEvent.keyDown(screen.getByTestId('topology-viewport-zoom-in'), { key: '+' });
     expect(viewport.getAttribute('data-zoom')).toBe('100');
 
+    const leftBefore = node(EXT1).style.left;
     fireEvent.keyDown(viewport, { key: 'ArrowLeft' });
-    expect(canvas.style.transform).not.toBe(initial);
+    expect(Number(viewport.getAttribute('data-yaw'))).toBeLessThan(-28);
+    expect(node(EXT1).style.left).not.toBe(leftBefore);
+    // 旋转由 3D 投影重算节点位置，画布 CSS transform 只负责缩放/平移。
+    expect(canvas.style.transform).toBe(initial);
     expect(viewport.getAttribute('data-zoom')).toBe('100');
+    fireEvent.keyDown(viewport, { key: 'ArrowDown' });
+    expect(viewport.getAttribute('data-pitch')).toBe('16');
+    fireEvent.keyDown(viewport, { key: 'ArrowUp', shiftKey: true });
+    expect(viewport.getAttribute('data-pan-y')).toBe('36');
+    fireEvent.keyDown(viewport, { key: 'ArrowRight', shiftKey: true });
+    expect(viewport.getAttribute('data-pan-x')).toBe('-36');
+    expect(canvas.style.transform).not.toBe(initial);
     fireEvent.keyDown(viewport, { key: 'Escape' });
     expect(canvas.style.transform).toBe(initial);
+    expect(viewport.getAttribute('data-yaw')).toBe('-28');
+    expect(viewport.getAttribute('data-pitch')).toBe('24');
+    expect(viewport.getAttribute('data-pan-x')).toBe('0');
+    expect(viewport.getAttribute('data-pan-y')).toBe('0');
 
     fireEvent.click(screen.getByTestId('topology-viewport-zoom-in'));
     expect(viewport.getAttribute('data-zoom')).toBe('125');
@@ -331,28 +353,63 @@ describe('TopologyPage 分层访问关系图', () => {
     expect(canvas.style.transform).toBe(initial);
   });
 
-  it('滚轮以指针为锚缩放并阻止页面滚动，拖拽只平移不改变缩放', async () => {
+  it('普通滚轮不拦截页面滚动；显式滚轮缩放或 Ctrl+滚轮才缩放，左键拖拽旋转、Shift/右键拖拽平移', async () => {
     await mountReady();
     const viewport = screen.getByTestId('topology-viewport');
     const stage = screen.getByTestId('topology-stage');
     const canvas = screen.getByTestId('topology-canvas');
     const initial = canvas.style.transform;
+    const yaw0 = viewport.getAttribute('data-yaw');
 
-    const wheelIn = new WheelEvent('wheel', { deltaY: -300, clientX: 400, clientY: 250, bubbles: true, cancelable: true });
-    const notCanceled = fireEvent(stage, wheelIn);
-    expect(notCanceled).toBe(false);
+    const wheel = (deltaY: number, init: Partial<WheelEventInit> = {}): boolean => {
+      let notCanceled = true;
+      const event = new WheelEvent('wheel', {
+        deltaY, clientX: 400, clientY: 250, bubbles: true, cancelable: true, ...init,
+      });
+      act(() => {
+        notCanceled = stage.dispatchEvent(event);
+      });
+      return notCanceled;
+    };
+
+    // 默认：滚轮属于页面/网格滚动，不 preventDefault，也不改变相机。
+    expect(viewport.getAttribute('data-wheel-mode')).toBe('scroll');
+    expect(wheel(-300)).toBe(true);
+    expect(viewport.getAttribute('data-zoom')).toBe('100');
+    expect(canvas.style.transform).toBe(initial);
+
+    const wheelMode = screen.getByTestId('topology-wheel-mode');
+    expect(wheelMode.getAttribute('aria-pressed')).toBe('false');
+    expect(wheelMode.textContent).toBe('滚轮翻页');
+    fireEvent.click(wheelMode);
+    expect(viewport.getAttribute('data-wheel-mode')).toBe('zoom');
+    expect(wheelMode.getAttribute('aria-pressed')).toBe('true');
+    expect(wheelMode.textContent).toBe('滚轮缩放');
+    expect(wheel(-300)).toBe(false);
     const zoomed = Number(viewport.getAttribute('data-zoom'));
     expect(zoomed).toBeGreaterThan(100);
     expect(canvas.style.transform).not.toBe(initial);
-
-    fireEvent(stage, new WheelEvent('wheel', { deltaY: 300, clientX: 400, clientY: 250, bubbles: true, cancelable: true }));
+    expect(wheel(300)).toBe(false);
     expect(Number(viewport.getAttribute('data-zoom'))).toBeLessThan(zoomed);
     fireEvent.click(screen.getByTestId('topology-viewport-zoom-reset'));
     expect(viewport.getAttribute('data-zoom')).toBe('100');
     expect(canvas.style.transform).toBe(initial);
 
-    const firePointer = (type: string, target: Element, x: number, y: number) => {
-      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 });
+    // 关闭滚轮缩放后恢复页面滚动；Ctrl+滚轮仍可在任何模式下缩放并阻止默认。
+    fireEvent.click(wheelMode);
+    expect(viewport.getAttribute('data-wheel-mode')).toBe('scroll');
+    expect(wheel(-300, { ctrlKey: true })).toBe(false);
+    expect(Number(viewport.getAttribute('data-zoom'))).toBeGreaterThan(100);
+    fireEvent.click(screen.getByTestId('topology-viewport-zoom-reset'));
+
+    const firePointer = (
+      type: string,
+      target: Element,
+      x: number,
+      y: number,
+      init: Partial<MouseEventInit> = {},
+    ) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0, ...init });
       Object.defineProperty(ev, 'pointerId', { value: 1 });
       Object.defineProperty(ev, 'pointerType', { value: 'mouse' });
       act(() => {
@@ -364,21 +421,43 @@ describe('TopologyPage 分层访问关系图', () => {
     firePointer('pointermove', node(INT1), 460, 340);
     firePointer('pointerup', node(INT1), 460, 340);
     expect(canvas.style.transform).toBe(initial);
+    expect(viewport.getAttribute('data-yaw')).toBe(yaw0);
 
+    // 3px 以内的抖动不改变视角。
     firePointer('pointerdown', stage, 400, 300);
-    firePointer('pointermove', stage, 405, 300);
+    firePointer('pointermove', stage, 402, 300);
+    expect(viewport.getAttribute('data-yaw')).toBe(yaw0);
     firePointer('pointermove', stage, 460, 340);
-    expect(canvas.style.transform).not.toBe(initial);
+    expect(viewport.getAttribute('data-yaw')).not.toBe(yaw0);
+    expect(canvas.style.transform).toBe(initial);
     expect(viewport.getAttribute('data-zoom')).toBe('100');
     firePointer('pointerup', stage, 460, 340);
+
+    const yawAfterRotate = viewport.getAttribute('data-yaw');
+    firePointer('pointermove', stage, 560, 400);
+    expect(viewport.getAttribute('data-yaw')).toBe(yawAfterRotate);
+
+    firePointer('pointerdown', stage, 400, 300, { shiftKey: true });
+    firePointer('pointermove', stage, 460, 340, { shiftKey: true });
+    firePointer('pointerup', stage, 460, 340, { shiftKey: true });
+    expect(viewport.getAttribute('data-pan-x')).toBe('60');
+    expect(viewport.getAttribute('data-pan-y')).toBe('40');
+    expect(canvas.style.transform).not.toBe(initial);
     const dragged = canvas.style.transform;
-    firePointer('pointerdown', stage, 460, 340);
-    firePointer('pointermove', stage, 460, 340);
-    expect(canvas.style.transform).toBe(dragged);
-    firePointer('pointercancel', stage, 460, 340);
+
+    firePointer('pointerdown', stage, 460, 340, { button: 2 });
+    firePointer('pointermove', stage, 430, 330, { button: 2 });
+    firePointer('pointercancel', stage, 430, 330, { button: 2 });
+    expect(viewport.getAttribute('data-pan-x')).toBe('30');
+    expect(viewport.getAttribute('data-pan-y')).toBe('30');
+    expect(canvas.style.transform).not.toBe(dragged);
 
     fireEvent.keyDown(viewport, { key: '0' });
     expect(canvas.style.transform).toBe(initial);
+    expect(viewport.getAttribute('data-yaw')).toBe('-28');
+    expect(viewport.getAttribute('data-pitch')).toBe('24');
+    expect(viewport.getAttribute('data-pan-x')).toBe('0');
+    expect(viewport.getAttribute('data-pan-y')).toBe('0');
   });
 
   it('realtime 数据刷新不重置缩放/平移，暂停只停止流光并可恢复', async () => {
@@ -387,6 +466,7 @@ describe('TopologyPage 分层访问关系图', () => {
     fireEvent.click(screen.getByTestId('topology-viewport-zoom-in'));
     fireEvent.keyDown(viewport, { key: 'ArrowLeft' });
     expect(viewport.getAttribute('data-zoom')).toBe('125');
+    const yawBeforeRefresh = viewport.getAttribute('data-yaw');
     const transformed = screen.getByTestId('topology-canvas').style.transform;
     const callsBefore = mocks.topology.mock.calls.length;
 
@@ -395,13 +475,17 @@ describe('TopologyPage 分层访问关系图', () => {
     });
     await waitFor(() => expect(mocks.topology.mock.calls.length).toBeGreaterThan(callsBefore));
     expect(screen.getByTestId('topology-viewport').getAttribute('data-zoom')).toBe('125');
+    expect(screen.getByTestId('topology-viewport').getAttribute('data-yaw')).toBe(yawBeforeRefresh);
     expect(screen.getByTestId('topology-canvas').style.transform).toBe(transformed);
     expect(screen.getByTestId('topology-viewport').getAttribute('data-motion')).toBe('on');
     expect(screen.getByTestId('topology-motion')).toBeTruthy();
+    expect(document.querySelector('[data-edge-key="' + K_RISK + '"] .tj-topology-edge-flow')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /暂停实时/ }));
     expect(screen.getByTestId('topology-viewport').getAttribute('data-motion')).toBe('off');
     expect(screen.queryByTestId('topology-motion')).toBeNull();
+    expect(document.querySelector('[data-edge-key="' + K_RISK + '"] .tj-topology-edge-flow')).toBeNull();
+    expect(document.querySelector('[data-edge-key="' + K_RISK + '"] .tj-topology-edge-glow')).toBeNull();
     expect(screen.getByRole('button', { name: /恢复实时/ })).toBeTruthy();
     expect(screen.getByText(/已暂停 · 截至/)).toBeTruthy();
     expect(screen.getByTestId('topology-viewport').getAttribute('data-zoom')).toBe('125');
@@ -413,6 +497,7 @@ describe('TopologyPage 分层访问关系图', () => {
     fireEvent.click(screen.getByRole('button', { name: /恢复实时/ }));
     expect(screen.getByTestId('topology-viewport').getAttribute('data-motion')).toBe('on');
     expect(screen.getByTestId('topology-motion')).toBeTruthy();
+    expect(document.querySelector('[data-edge-key="' + K_RISK + '"] .tj-topology-edge-flow')).toBeTruthy();
     expect(screen.getByTestId('topology-viewport').getAttribute('data-zoom')).toBe('156');
   });
 
@@ -509,7 +594,7 @@ describe('TopologyPage 分层访问关系图', () => {
     expect(screen.getByTestId('topology-legend')).toBeTruthy();
   });
 
-  it('关系筛选按分区方向过滤连线与节点，并可恢复全部；跨区通道展示汇总标签', async () => {
+  it('关系筛选按分区方向过滤连线与节点，并可恢复全部', async () => {
     await mountReady();
     const filter = screen.getByTestId('topology-relation-filter');
     const all = within(filter).getByRole('button', { name: /全部 4/ });
@@ -520,12 +605,6 @@ describe('TopologyPage 分层访问关系图', () => {
     const probe = within(filter).getByRole('button', { name: /探针观测 1/ });
     const external = within(filter).getByRole('button', { name: /外→外 0/ });
     expect(inbound.getAttribute('aria-pressed')).toBe('false');
-
-    // 通道汇总标签：外部端点↔内部资产、内部资产↔采集探针
-    const pills = Array.from(document.querySelectorAll('.tj-topology-channel-pill')).map((el) => el.textContent ?? '');
-    expect(pills.some((t) => t.includes('外→内'))).toBe(true);
-    expect(pills.some((t) => t.includes('内→外'))).toBe(true);
-    expect(pills.some((t) => t.includes('内→探针') || t.includes('探针→内'))).toBe(true);
 
     fireEvent.click(inbound);
     expect(inbound.getAttribute('aria-pressed')).toBe('true');
@@ -823,6 +902,8 @@ describe('TopologyPage pointer-events 交互契约', () => {
       expect(layout).not.toBeNull();
       expect(layout?.classList.contains('tj-topology-grid')).toBe(false);
       expect(window.getComputedStyle(layout as Element).pointerEvents).not.toBe('none');
+      // 纵向滚动容器交给网格：页面固定满屏时，可在整个拓扑页上下滚动到详情/清单。
+      expect(window.getComputedStyle(layout as Element).overflowY).toBe('auto');
 
       // 背景 rect 仍是唯一的 .tj-topology-grid，并继续不拦截指针；布局改用独立类名。
       const background = container.querySelector('svg.tj-topology-svg > rect.tj-topology-grid');
@@ -839,6 +920,8 @@ describe('TopologyPage pointer-events 交互契约', () => {
         搜索框: screen.getByLabelText('按网段或 IP 过滤拓扑'),
         右侧关系清单: screen.getByTestId('topology-relation-' + K_RISK),
         展开节点: screen.getByTestId('topology-expand-external'),
+        滚轮模式按钮: screen.getByTestId('topology-wheel-mode'),
+        缩放控件: screen.getByTestId('topology-viewport-zoom-in'),
       };
       expect(page.contains(layout)).toBe(true);
       Object.entries(interactive).forEach(([label, el]) => {
@@ -846,13 +929,60 @@ describe('TopologyPage pointer-events 交互契约', () => {
       });
       expect(window.getComputedStyle(edgeHit).pointerEvents).toBe('stroke');
 
+      // 选中节点后其余节点变暗，但必须仍能点击切换选中，不能把 pointer-events 也一起关掉。
+      fireEvent.click(node(EXT1));
+      expect(node(EXT1).getAttribute('aria-pressed')).toBe('true');
+      expect(node(INT2).classList.contains('is-dim')).toBe(true);
+      expect(window.getComputedStyle(node(INT2)).pointerEvents).not.toBe('none');
+      fireEvent.click(node(INT2));
+      expect(node(INT2).getAttribute('aria-pressed')).toBe('true');
+      expect(node(EXT1).getAttribute('aria-pressed')).toBe('false');
+
       // 防止布局类名与 SVG 背景类名重新合流为同一条全局禁用规则。
       expect(topologyCss).toContain('.tj-topology-svg .tj-topology-grid {');
       expect(topologyCss).toContain('.tj-screen-grid.tj-topology-layout-grid {');
       expect(topologyCss).not.toMatch(/^\s*\.tj-topology-grid\s*\{/m);
       expect(topologyCss).not.toContain('.tj-screen-grid.tj-topology-grid {');
+      expect(topologyCss).not.toMatch(/\.tj-topology-3d-node\.is-dim\s*\{[^}]*pointer-events:\s*none/);
+      expect(topologyCss).toContain('.tj-topology-3d-wheel-mode {');
+      expect(topologyCss).toContain('overscroll-behavior: contain;');
     } finally {
       style.remove();
+    }
+  });
+});
+
+describe('TopologyPage 工作台下钻', () => {
+  it('节点详情的告警 / 事件 / 资产入口带 URL 编码的 IP 查询并跳转真实工作台路由', async () => {
+    const cases: Array<[string, string]> = [
+      ['topology-node-alerts', '/alerts?q=203.0.113.9'],
+      ['topology-node-events', '/events?q=203.0.113.9'],
+      ['topology-node-assets', '/assets?q=203.0.113.9'],
+    ];
+    for (const [testId, expected] of cases) {
+      const view = renderPage();
+      await screen.findByTestId('topology-node-' + EXT1);
+      fireEvent.click(node(EXT1));
+      const action = within(screen.getByTestId('topology-inspector-panel')).getByTestId(testId);
+      fireEvent.click(action);
+      await waitFor(() => expect(screen.getByTestId('route-location').textContent).toBe(expected));
+      view.unmount();
+    }
+  });
+
+  it('关系详情按可用的源 IP 进入告警与事件检索，不伪造精确关联', async () => {
+    const cases: Array<[string, string]> = [
+      ['topology-edge-alerts', '/alerts?q=203.0.113.9'],
+      ['topology-edge-events', '/events?q=203.0.113.9'],
+    ];
+    for (const [testId, expected] of cases) {
+      const view = renderPage();
+      await screen.findByTestId('topology-node-' + EXT1);
+      fireEvent.click(hit(K_RISK));
+      const action = within(screen.getByTestId('topology-inspector-panel')).getByTestId(testId);
+      fireEvent.click(action);
+      await waitFor(() => expect(screen.getByTestId('route-location').textContent).toBe(expected));
+      view.unmount();
     }
   });
 });

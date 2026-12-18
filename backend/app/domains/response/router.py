@@ -34,7 +34,7 @@ from .schemas import (
     ResponsePolicyCreate,
     ResponsePolicyUpdate,
 )
-from .vendors import list_vendors
+from .vendors import list_vendors, verification_matrix
 
 router = APIRouter(prefix="/response", tags=["response"])
 
@@ -56,6 +56,11 @@ def _get(db: Session, model: Any, obj_id: int, name: str) -> Any:
 @router.get("/vendors", summary="内置防火墙厂商预设")
 def get_vendors(user: Any = Depends(require_role(Role.VIEWER))) -> dict[str, Any]:
     return {"items": list_vendors()}
+
+
+@router.get("/vendors/verification-matrix", summary="防火墙厂商联动验证矩阵（真实设备/协议级/模拟）")
+def get_vendor_verification_matrix(user: Any = Depends(require_role(Role.VIEWER))) -> dict[str, Any]:
+    return verification_matrix()
 
 
 # ---------------------------------------------------------------------------

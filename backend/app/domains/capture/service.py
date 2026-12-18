@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import queue
 import shutil
 import threading
 import time
@@ -44,7 +45,15 @@ BUSY_DELETE_STATUSES = ("pending", "running", "paused")
 STARTABLE_STATUSES = ("pending", "stopped")
 _LIVE_CHUNK_PACKETS = 200
 _LIVE_FLUSH_SECONDS = 3.0
-_FLUSH_LOCK_ATTEMPTS = 4
+# t18: the live reader never waits for the database.  Chunks are handed to a
+# dedicated writer thread through a bounded queue; the writer retries SQLite
+# lock errors until they commit.  Only when the backlog budget is exhausted do
+# we shed the oldest queued chunk (logged + counted) instead of freezing the
+# packet loop (and therefore the health telemetry).
+_LIVE_WRITE_QUEUE_CHUNKS = 512
+_LIVE_WRITE_DRAIN_SECONDS = 30.0
+_LIVE_WRITE_BACKOFF_BASE = 0.25
+_LIVE_WRITE_BACKOFF_MAX = 2.0
 _PCAP_DISK_HYSTERESIS_PERCENT = 5
 _pcap_quota_lock = threading.Lock()
 
@@ -1069,7 +1078,7 @@ def _run_loop(task_id: int, handle: _Runner) -> None:
 
 
 def _fail_task(task_id: int, message: str) -> None:
-    try:
+    def _mark() -> None:
         with session_scope() as db:
             task = db.get(CaptureTask, task_id)
             if task is None:
@@ -1079,22 +1088,202 @@ def _fail_task(task_id: int, message: str) -> None:
             task.stopped_at = utcnow()
             _emit_status(db, task)
             db.commit()
+
+    try:
+        # t18: marking a task failed must not itself lose to lock contention.
+        _retry_on_lock(_mark, attempts=4, label="capture fail status")
     except Exception:  # pragma: no cover
         logger.exception("failed to mark capture task %s failed", task_id)
 
 
+def _live_write_queue_chunks() -> int:
+    raw = os.environ.get("NDR_CAPTURE_WRITE_QUEUE_CHUNKS", "")
+    try:
+        value = int(raw) if str(raw).strip() else _LIVE_WRITE_QUEUE_CHUNKS
+    except (TypeError, ValueError):
+        value = _LIVE_WRITE_QUEUE_CHUNKS
+    return max(1, min(value, 8192))
+
+
+def _live_write_drain_seconds() -> float:
+    raw = os.environ.get("NDR_CAPTURE_WRITE_DRAIN_SECONDS", "")
+    try:
+        value = float(raw) if str(raw).strip() else _LIVE_WRITE_DRAIN_SECONDS
+    except (TypeError, ValueError):
+        value = _LIVE_WRITE_DRAIN_SECONDS
+    if value != value:  # NaN
+        value = _LIVE_WRITE_DRAIN_SECONDS
+    return max(0.0, min(value, 600.0))
+
+
+def _retry_on_lock(fn, *, attempts: int = 6, base_delay: float = 0.2, label: str = "capture"):
+    """Run *fn* retrying only SQLite lock/busy errors (t18).
+
+    Each attempt must use its own session; ``session_scope`` rolls back on
+    failure.  Raises the last exception when attempts are exhausted or when the
+    error is not lock contention.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - re-raised below when not transient
+            last_exc = exc
+            if not is_locked_error(exc) or attempt >= attempts - 1:
+                raise
+            delay = base_delay * (attempt + 1)
+            logger.warning("%s hit database lock, retrying (%s/%s)", label, attempt + 1, attempts)
+            time.sleep(delay)
+    if last_exc is not None:  # pragma: no cover - loop always returns/raises
+        raise last_exc
+
+
+class _LiveChunkWriter:
+    """Persist live-capture chunks off the packet-reading thread (t18).
+
+    Before t18 the reader called the DB flush inline; while SQLite reported
+    ``database is locked`` (busy_timeout 30s x retries) the loop stopped
+    calling ``_live_record`` and capture_health reported packets_stale.
+    Now the reader only enqueues a chunk; this thread owns the session,
+    retries lock contention without dropping the chunk and commits in order.
+    """
+
+    def __init__(self, task_id: int, *, maxsize: int | None = None) -> None:
+        self.task_id = int(task_id)
+        capacity = maxsize if maxsize is not None else _live_write_queue_chunks()
+        self._queue: "queue.Queue[list[RawPacket]]" = queue.Queue(maxsize=max(1, int(capacity)))
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run, name=f"ndr-capture-writer-{self.task_id}", daemon=True,
+        )
+        self.submitted_chunks = 0
+        self.committed_chunks = 0
+        self.dropped_chunks = 0
+        self.shed_chunks = 0
+        self.lock_retries = 0
+
+    def start(self) -> None:
+        self._thread.start()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def submit(self, chunk: list[RawPacket]) -> None:
+        """Hand a chunk to the writer without ever blocking the reader."""
+        if not chunk or self._closed:
+            return
+        self.submitted_chunks += 1
+        try:
+            self._queue.put_nowait(chunk)
+            return
+        except queue.Full:
+            pass
+        # Backlog budget exhausted: shed the oldest queued chunk and keep the
+        # packet reader + telemetry alive instead of freezing the runner.
+        try:
+            self._queue.get_nowait()
+            self._queue.task_done()
+            self.shed_chunks += 1
+        except queue.Empty:  # pragma: no cover - race with the writer
+            pass
+        try:
+            self._queue.put_nowait(chunk)
+        except queue.Full:  # pragma: no cover - extremely unlikely
+            self.shed_chunks += 1
+        if self.shed_chunks == 1 or self.shed_chunks % 25 == 0:
+            logger.warning(
+                "live capture write backlog full (task=%s, chunks=%s); shedding oldest chunks while the database is unavailable (total_shed=%s)",
+                self.task_id, self._queue.qsize(), self.shed_chunks,
+            )
+
+    def finish(self, *, drain_timeout: float | None = None) -> bool:
+        """Stop accepting chunks and wait (bounded) for the backlog to commit.
+
+        When the timeout expires the daemon writer keeps draining in the
+        background; the caller must not assume the chunks were lost.
+        """
+        self._closed = True
+        timeout = _live_write_drain_seconds() if drain_timeout is None else max(0.0, float(drain_timeout))
+        self._thread.join(timeout)
+        if self._thread.is_alive():
+            logger.warning(
+                "live capture writer still draining (task=%s, queued_chunks=%s); it will keep committing in the background",
+                self.task_id, self._queue.qsize(),
+            )
+            return False
+        return True
+
+    def _run(self) -> None:
+        while True:
+            try:
+                chunk = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._closed:
+                    return
+                continue
+            try:
+                self._write_chunk(chunk)
+            finally:
+                self._queue.task_done()
+
+    def _write_chunk(self, chunk: list[RawPacket]) -> None:
+        attempt = 0
+        while True:
+            try:
+                with session_scope() as db:
+                    task = db.get(CaptureTask, self.task_id)
+                    if task is None:
+                        self.dropped_chunks += 1
+                        return
+                    _process_task(
+                        db, task, packets=chunk, finalize=False, rebase=False,
+                        pcap_source="live", pcap_kind="live",
+                    )
+                self.committed_chunks += 1
+                return
+            except Exception as exc:  # noqa: BLE001
+                if not is_locked_error(exc):
+                    self.dropped_chunks += 1
+                    logger.exception("live capture flush failed (task=%s); dropping %s packets", self.task_id, len(chunk))
+                    return
+                # Transient SQLite lock: never drop the chunk; back off and retry
+                # until the commit succeeds (or the task row disappears).
+                attempt += 1
+                self.lock_retries += 1
+                delay = min(_LIVE_WRITE_BACKOFF_MAX, _LIVE_WRITE_BACKOFF_BASE * (2 ** min(attempt - 1, 4)))
+                if attempt == 1 or attempt % 10 == 0:
+                    logger.warning(
+                        "live capture writer hit database lock; retrying in background (task=%s, attempt=%s, queued_chunks=%s)",
+                        self.task_id, attempt, self._queue.qsize(),
+                    )
+                time.sleep(delay)
+
+
 def _run_live(task_id: int, handle: _Runner) -> None:
     """Linux AF_PACKET live capture runner. Only reachable when raw capture is available."""
-    try:
+    def _load_task_config():
         with session_scope() as db:
             task = db.get(CaptureTask, task_id)
             if task is None or task.mode != "live":
-                return
-            interface = task.interface
-            bpf_filter = task.bpf_filter
-            packet_limit = task.packet_limit
-            duration = task.duration_seconds or 0
-            snaplen = _task_snaplen()
+                return None
+            return {
+                "interface": task.interface,
+                "bpf_filter": task.bpf_filter,
+                "packet_limit": task.packet_limit,
+                "duration": task.duration_seconds or 0,
+                "snaplen": _task_snaplen(),
+            }
+
+    try:
+        task_cfg = _retry_on_lock(_load_task_config, label="live capture start")
+        if task_cfg is None:
+            return
+        interface = task_cfg["interface"]
+        bpf_filter = task_cfg["bpf_filter"]
+        packet_limit = task_cfg["packet_limit"]
+        duration = task_cfg["duration"]
+        snaplen = task_cfg["snaplen"]
         if not interface:
             raise AppError(409, "CAPTURE_INTERFACE_UNAVAILABLE", "实时任务缺少采集网卡")
         _live_register(task_id, interface)
@@ -1103,6 +1292,11 @@ def _run_live(task_id: int, handle: _Runner) -> None:
         deadline_mono = (time.monotonic() + budget) if budget else None
         buffer: list[RawPacket] = []
         last_flush = time.monotonic()
+        # t18: DB persistence runs on its own thread; the packet loop below
+        # only records telemetry and enqueues chunks, so lock contention can
+        # no longer stall packet intake / make capture_health report stale.
+        writer = _LiveChunkWriter(task_id)
+        writer.start()
 
         def flush() -> None:
             nonlocal buffer, last_flush
@@ -1115,30 +1309,22 @@ def _run_live(task_id: int, handle: _Runner) -> None:
                 chunk = _apply_filters(chunk, bpf_filter)
             if not chunk:
                 return
-            for attempt in range(_FLUSH_LOCK_ATTEMPTS):
-                try:
-                    with session_scope() as db:
-                        task = db.get(CaptureTask, task_id)
-                        if task is None:
-                            return
-                        _process_task(
-                            db, task, packets=chunk, finalize=False, rebase=False,
-                            pcap_source="live", pcap_kind="live",
-                        )
+            writer.submit(chunk)
+
+        def finalize_status() -> None:
+            with session_scope() as db:
+                task = db.get(CaptureTask, task_id)
+                if task is None:
                     return
-                except Exception as exc:
-                    # Never let a transient SQLite lock kill the capture runner.
-                    # The transaction has already been rolled back by
-                    # session_scope(), so the whole chunk can be retried safely.
-                    if is_locked_error(exc) and attempt < _FLUSH_LOCK_ATTEMPTS - 1:
-                        logger.warning(
-                            "live capture flush hit database lock, retrying (task=%s, %s/%s)",
-                            task_id, attempt + 1, _FLUSH_LOCK_ATTEMPTS,
-                        )
-                        time.sleep(0.2 * (attempt + 1))
-                        continue
-                    logger.exception("live capture flush failed (task=%s)", task_id)
-                    return
+                if task.status == "stopped" or handle.stop_event.is_set():
+                    if task.status != "stopped":
+                        task.status = "stopped"
+                    task.stopped_at = task.stopped_at or utcnow()
+                elif task.status == "running":
+                    task.status = "completed"
+                    task.stopped_at = utcnow()
+                _emit_status(db, task)
+                db.commit()
 
         def budget_exhausted() -> bool:
             if deadline_mono is not None and time.monotonic() >= deadline_mono:
@@ -1146,52 +1332,50 @@ def _run_live(task_id: int, handle: _Runner) -> None:
             return False
 
         try:
-            for raw in live_capture.iter_live_packets(
-                interface,
-                stop_event=handle.stop_event,
-                pause_event=handle.pause_event,
-                bpf=predicate,
-                deadline_monotonic=deadline_mono,
-                packet_limit=(int(packet_limit) if packet_limit and packet_limit > 0 else None),
-                snaplen=snaplen or 0,
-                promiscuous=True,
-            ):
-                if raw is not None:
-                    buffer.append(raw)
-                    _live_record(task_id, raw)
-                if handle.stop_event.is_set():
-                    break
-                if len(buffer) >= _LIVE_CHUNK_PACKETS or (time.monotonic() - last_flush) >= _LIVE_FLUSH_SECONDS:
-                    flush()
-                if budget_exhausted():
-                    break
-        except live_capture.LiveCaptureError as exc:
-            flush()
-            _fail_task(task_id, str(exc))
-            return
-        except PermissionError as exc:
-            flush()
-            _fail_task(task_id, f"无权限进行原始套接字抓包: {exc}")
-            return
-        except OSError as exc:
-            flush()
-            _fail_task(task_id, f"实时抓包失败: {exc}")
-            return
-        flush()
-
-        with session_scope() as db:
-            task = db.get(CaptureTask, task_id)
-            if task is None:
+            try:
+                for raw in live_capture.iter_live_packets(
+                    interface,
+                    stop_event=handle.stop_event,
+                    pause_event=handle.pause_event,
+                    bpf=predicate,
+                    deadline_monotonic=deadline_mono,
+                    packet_limit=(int(packet_limit) if packet_limit and packet_limit > 0 else None),
+                    snaplen=snaplen or 0,
+                    promiscuous=True,
+                ):
+                    if raw is not None:
+                        buffer.append(raw)
+                        _live_record(task_id, raw)
+                    if handle.stop_event.is_set():
+                        break
+                    if len(buffer) >= _LIVE_CHUNK_PACKETS or (time.monotonic() - last_flush) >= _LIVE_FLUSH_SECONDS:
+                        flush()
+                    if budget_exhausted():
+                        break
+            except live_capture.LiveCaptureError as exc:
+                flush()
+                writer.finish()
+                _fail_task(task_id, str(exc))
                 return
-            if task.status == "stopped" or handle.stop_event.is_set():
-                if task.status != "stopped":
-                    task.status = "stopped"
-                task.stopped_at = task.stopped_at or utcnow()
-            elif task.status == "running":
-                task.status = "completed"
-                task.stopped_at = utcnow()
-            _emit_status(db, task)
-            db.commit()
+            except PermissionError as exc:
+                flush()
+                writer.finish()
+                _fail_task(task_id, f"无权限进行原始套接字抓包: {exc}")
+                return
+            except OSError as exc:
+                flush()
+                writer.finish()
+                _fail_task(task_id, f"实时抓包失败: {exc}")
+                return
+            flush()
+            writer.finish()
+            _retry_on_lock(finalize_status, label="live capture final status")
+        finally:
+            if not writer.closed:
+                try:
+                    writer.finish()
+                except Exception:  # pragma: no cover - defensive
+                    logger.exception("failed to drain live capture writer (task=%s)", task_id)
     except AppError as exc:
         _fail_task(task_id, exc.message)
     except Exception as exc:  # pragma: no cover - defensive

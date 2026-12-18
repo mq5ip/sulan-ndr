@@ -32,6 +32,7 @@ from .distributed import (
 from .ai import AiConversation, AiInsight, AiMessage, AiProvider, AiReport, AiUsage
 from .system import ConfirmationToken, GeoIpRecord, SavedSearch, SystemSetting
 from .network import NetworkInterface, StaticRoute
+from .tts import TtsConfig
 
 __all__ = [
     "Base", "CreatedAtMixin", "TimestampMixin", "utcnow",
@@ -66,4 +67,5 @@ __all__ = [
     # system & network
     "SystemSetting", "GeoIpRecord", "SavedSearch", "ConfirmationToken",
     "NetworkInterface", "StaticRoute",
+    "TtsConfig",
 ]

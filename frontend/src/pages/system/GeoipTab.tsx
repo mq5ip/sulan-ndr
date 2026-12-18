@@ -460,7 +460,7 @@ export default function GeoipTab() {
               查询
             </Button>
           </div>
-          {lookupError ? <div role="alert" className="text-small text-danger">{lookupError}</div> : null}
+          {lookupError ? <div role="alert" className="text-small text-cinnabar-400">{lookupError}</div> : null}
           {lookupResult ? (
             lookupResult.matched ? (
               <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 rounded-lg border border-line-2 bg-bg-2 px-3 py-2.5 text-small" data-testid="geoip-lookup-result">
@@ -715,7 +715,7 @@ export default function GeoipTab() {
               spellCheck={false}
             />
           </Field>
-          {impError ? <div role="alert" className="text-small text-danger">{impError}</div> : null}
+          {impError ? <div role="alert" className="text-small text-cinnabar-400">{impError}</div> : null}
           {impResult ? (
             <div className="flex flex-col gap-2 rounded-lg border border-line-2 bg-bg-2 p-3" data-testid="geoip-import-result">
               <div className="flex flex-wrap items-center gap-2 text-small">

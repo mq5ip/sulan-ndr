@@ -214,7 +214,7 @@ export function TlsKeyManager({ open, onOpenChange, onChanged }: TlsKeyManagerPr
   ], []);
 
   const importModeButtonClass = (active: boolean) =>
-    `inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-small ${active ? 'border-cyan-500 bg-cyan-soft text-cyan-500' : 'border-line-2 bg-bg-2 text-ink-2 hover:text-ink-1'}`;
+    `inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-small ${active ? 'border-cyan-500 bg-cyan-soft text-cyan-400' : 'border-line-2 bg-bg-2 text-ink-2 hover:text-ink-1'}`;
 
   return (
     <>

@@ -192,7 +192,7 @@ function CredentialModal({ open, onOpenChange, title, description, confirmLabel,
         </Field>
         {error ? (
           <p role="alert" className="flex items-start gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_45%,transparent)] bg-cinnabar-soft px-3 py-2 text-small leading-5 text-ink-1" data-testid="two-factor-action-error">
-            <TriangleAlert size={14} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
+            <TriangleAlert size={14} className="mt-0.5 shrink-0 text-cinnabar-400" aria-hidden="true" />
             <span className="min-w-0">{error}</span>
           </p>
         ) : null}
@@ -712,7 +712,7 @@ export function AccountSecurityPage() {
                         </Button>
                       </form>
                       {enableError ? (
-                        <p role="alert" className="mt-2 flex items-start gap-1.5 text-small leading-5 text-danger" data-testid="two-factor-enable-error">
+                        <p role="alert" className="mt-2 flex items-start gap-1.5 text-small leading-5 text-cinnabar-400" data-testid="two-factor-enable-error">
                           <TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
                           <span className="min-w-0">{enableError}</span>
                         </p>

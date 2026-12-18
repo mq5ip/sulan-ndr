@@ -391,7 +391,7 @@ export function AccountAppearancePage() {
                   </div>
                   <div className="rounded-md border border-line-1 bg-bg-2/60 p-2.5">
                     <div className="text-caption text-ink-3">活跃事件</div>
-                    <div className="tj-nums mt-0.5 font-mono text-h2 leading-none text-cinnabar-500">1</div>
+                    <div className="tj-nums mt-0.5 font-mono text-h2 leading-none text-cinnabar-400">1</div>
                   </div>
                   <div className="rounded-md border border-line-1 bg-bg-2/60 p-2.5">
                     <div className="text-caption text-ink-3">风险资产</div>

@@ -485,3 +485,86 @@ def test_sandbox_file_unavailable_and_validation(client, analyst_headers, db_ses
     rf3, _ = _recovered(db, "ok.bin", b"hello " * 50)
     r3 = _submit(client, analyst_headers, rf3.id, engine="cloud_magic")
     assert r3.status_code == 422
+
+def test_sandbox_dynamic_disabled_and_default_engine_never_sends_remote(
+    client, analyst_headers, viewer_headers, db_session, monkeypatch
+):
+    """t9: configured remote endpoint must not imply dynamic capability or auto-upload."""
+    monkeypatch.setenv("NDR_SANDBOX_API_URL", "https://sandbox.invalid/t9-metadata-only")
+    monkeypatch.setenv("NDR_SANDBOX_API_KEY", "unit-test-not-a-real-key")
+    outbound = []
+
+    def unexpected(*args, **kwargs):
+        outbound.append((args, kwargs))
+        raise AssertionError("local_static/simulated must not use the remote sandbox seam")
+
+    monkeypatch.setattr(providers_mod, "http_request", unexpected)
+
+    info = client.get("/api/v1/system/info", headers=viewer_headers)
+    assert info.status_code == 200, info.text
+    assert info.json()["features"]["sandbox_dynamic"] is False
+
+    db = db_session
+    rf, _ = _recovered(db, "t9-local-static.txt", TEXT_SAMPLE)
+    local = _submit(client, analyst_headers, rf.id)
+    assert local.status_code == 201, local.text
+    ld = local.json()
+    assert ld["engine"] == "local_static" and ld["is_simulated"] is False
+    assert ld["report"]["engine"] == "local_static"
+    assert ld["report"]["limitations"] == "静态分析，未执行样本"
+    assert "样本未被实际执行" in ld["report"]["summary"]
+    assert outbound == []
+
+    sim = _submit(client, analyst_headers, rf.id, engine="simulated", force=True)
+    assert sim.status_code == 201, sim.text
+    sd = sim.json()
+    assert sd["engine"] == "simulated" and sd["is_simulated"] is True
+    assert sd["report"]["is_simulated"] is True
+    assert "未执行任何样本" in sd["report"]["limitations"]
+    assert outbound == []
+
+
+def test_remote_api_sends_metadata_allowlist_only(
+    client, analyst_headers, monkeypatch, db_session
+):
+    """t9: remote mode is explicit and sends only the five metadata fields, never sample bytes."""
+    monkeypatch.setenv("NDR_SANDBOX_API_URL", "https://sandbox.invalid/t9-metadata-only")
+    monkeypatch.delenv("NDR_REMOTE_SANDBOX_URL", raising=False)
+    monkeypatch.setenv("NDR_SANDBOX_API_KEY", "unit-test-not-a-real-key")
+    sample = (
+        b"T9_SAMPLE_ONLY_MARKER_7f22b6c1\n"
+        b"this harmless body must never be serialized into an outbound metadata request\n"
+        + bytes(range(256))
+    )
+    rf, _ = _recovered(db_session, "t9-metadata-only.bin", sample)
+    seen = []
+
+    def fake(method, url, **kwargs):
+        seen.append((method, url, kwargs))
+        return 200, {"verdict": "clean", "score": 0, "summary": "local stub reply"}
+
+    monkeypatch.setattr(providers_mod, "http_request", fake)
+    r = _submit(client, analyst_headers, rf.id, engine="remote_api", force=True)
+    assert r.status_code == 201, r.text
+    d = r.json()
+    assert d["engine"] == "remote_api" and d["is_simulated"] is False
+    assert d["report"]["engine"] == "remote_api"
+    assert "未在本地上传或执行样本" in d["report"]["limitations"]
+    assert len(seen) == 1
+    method, url, call = seen[0]
+    assert method == "POST" and url == "https://sandbox.invalid/t9-metadata-only"
+    assert set(call) == {"headers", "json_body", "timeout"}
+    payload = call["json_body"]
+    assert payload == {
+        "sha256": hashlib.sha256(sample).hexdigest(),
+        "md5": hashlib.md5(sample).hexdigest(),
+        "sha1": hashlib.sha1(sample).hexdigest(),
+        "filename": "t9-metadata-only.bin",
+        "file_size": len(sample),
+    }
+    assert set(payload) == {"sha256", "md5", "sha1", "filename", "file_size"}
+    assert not any(k in payload for k in ("content", "bytes", "data", "file"))
+    # The sample bytes and unique marker never appear anywhere in the outbound call.
+    serialized = json.dumps(call, ensure_ascii=False, sort_keys=True, default=str)
+    assert "T9_SAMPLE_ONLY_MARKER_7f22b6c1" not in serialized
+    assert "T9_SAMPLE_ONLY_MARKER" not in serialized

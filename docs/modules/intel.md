@@ -2,7 +2,7 @@
 
 > 域代码：`backend/app/domains/intel/` ｜ 路由前缀：`/api/v1/intel` ｜ 模型：`Ioc`、`IntelProvider`、`IntelCache`、`IntelQuery`、`SandboxSubmission`、`IocSource`（`backend/app/models/intel.py`）｜ 测试：`backend/tests/intel/`、`backend/tests/domains/test_intel_*.py` ｜ 契约：`docs/API.md` §7、本文件、`docs/CONTRACT_CHANGES.md`
 
-本域提供五类能力：①本地 IOC 库（手工 CRUD、CSV/JSON/TXT 批量导入导出、过滤/统计/批量操作）；②情报查询与 Provider 适配器（本地 IOC + 微步 ThreatBook / AlienVault OTX / abuse.ch / 通用 HTTP JSON，带缓存、限速、降级与查询审计）；③IOC 实时匹配（事件驱动的 flow/DNS/TLS/文件命中并产生统一 Alert）；④沙箱适配（本地静态分析 / 演示模拟 / 可选远程 API，**绝不执行样本**）；⑤IOC 批量订阅源（t79：周期性拉取公开封禁列表入库，与管理 API/调度/只读探测）。
+本域提供五类能力：①本地 IOC 库（手工 CRUD、CSV/JSON/TXT 批量导入导出、过滤/统计/批量操作）；②情报查询与 Provider 适配器（本地 IOC + 微步 ThreatBook / AlienVault OTX / abuse.ch / 通用 HTTP JSON，带缓存、限速、降级与查询审计）；③IOC 实时匹配（事件驱动的 flow/DNS/TLS/文件命中并产生统一 Alert）；④沙箱适配（本地静态分析 / 演示模拟 / 可选远程 API；本服务不执行样本，`remote_api` 仅元数据协议，能力与许可边界见 [SANDBOX_REMOTE_RESEARCH.md](../SANDBOX_REMOTE_RESEARCH.md)）；⑤IOC 批量订阅源（t79：周期性拉取公开封禁列表入库，与管理 API/调度/只读探测）。
 
 ## 1. 模块结构
 
@@ -24,7 +24,7 @@
 - 错误体 `{error:{code,message,details,request_id}}`；时间一律 UTC ISO-8601 `Z`；分页 `{items,total,page,page_size,pages}`。
 - 响应绝不回显凭据：Provider `api_key` 仅 `***` 或 `null` + `has_api_key`；`config` 中敏感头（authorization/api_key/apikey/token/secret/cookie/password）掩码为 `***`，更新时传回 `***` 表示保留旧值。
 - 审计动作：`intel.ioc.{create,update,delete,import,export,batch}`、`intel.lookup`、`intel.provider.{create,update,delete,test}`、`intel.sandbox.submit`、`intel.ioc_source.{create,update,delete,test,sync}`；系统/调度触发的同步以 `actor_type=system` 记录。
-- 沙箱安全红线：任何引擎都不得执行/沙箱启动样本；远程 API 仅上传哈希与元数据；演示报告必须带 `is_simulated=true` 与明显限制说明；本地静态分析只做只读字节解析，不落盘原始样本。
+- 沙箱安全红线：本服务自身不启动、不执行样本，也不向远端上传样本字节；`local_static` 仅做只读字节静态解析（不落盘原始样本）；`remote_api` 仅发送哈希/文件名的 JSON 元数据，不能表述为本地动态执行；演示报告必须带 `is_simulated=true` 与明显限制说明。`is_simulated=false` 仅表示非模拟，不是动态执行凭证。
 
 ## 3. 数据模型
 
@@ -73,13 +73,14 @@
 - 匹配字段：Flow `src_ip/dst_ip`；DNS `query_name` 及所有父后缀域名、`answers`（IP/域名）；TLS `sni` 及父后缀、`ja3/ja3s`、`cert_sha256`、`src_ip/dst_ip`；文件 `sha256/md5/sha1`、`source_url` 及其 host、`source_ip/dest_ip`。仅匹配 `is_active=true` 且未过期的 IOC。
 - 命中：IOC `hit_count+1`、`last_hit_at=now`；`upsert_alert` 写统一 Alert（`source="intel"`、`engine="intel"`、`alert_type="ioc_match"`、`severity`：malicious→high、suspicious→medium、其它→low，`confidence=IOC.confidence`，`dedup_key="ioc:{ioc_id}:{entity_type}:{entity_id}"`，证据含命中字段、匹配值、IOC 快照，关联 `ioc_id` 与实体 id）。同一 IOC 对同一实体在去重窗口内合并计数。
 
-## 7. 沙箱（仅静态分析/外部 API/模拟；**绝不执行样本**）
+## 7. 沙箱（本地静态分析 / 外部 API / 演示模拟；本服务不执行样本）
 
 - 提交：`POST /intel/sandbox/submissions {file_id, engine? (local_static), force?}`（analyst+）；样本不存在或磁盘文件缺失 → 409 `FILE_UNAVAILABLE`（`details.reason="file_unavailable"`）；`engine=simulated` 在正式版（`NDR_EDITION=release`）→ 403 `DEMO_DISABLED`；`engine=remote_api` 未配置 `NDR_SANDBOX_API_URL` → 422 `details.reason="remote_sandbox_not_configured"`。
 - 缓存：同文件、同 `engine`、`status=completed` 且在 TTL（`NDR_SANDBOX_CACHE_TTL_SECONDS`，默认 3600）内且 `force=false` → 200 `cached=true`；新提交 201 `cached=false`。
 - `local_static`：流式哈希（md5/sha1/sha256）、最大 8MB 读取样本字节做内存静态分析（64MB 文件只做哈希）、文件类型识别（PE/ELF/PDF/ZIP/OLE/脚本/文本等）、字节熵、字符串与可疑字符串、内嵌网络指标 `{ips,domains,urls,hashes}`、PE/ELF 结构信息、脚本/双扩展名/加壳/编码命令/嵌入可执行等启发式命中、与启用中的 `AvSignature` 交叉（hash/byte_pattern/string/heuristic，受 file_types/大小约束）；产出 `report={summary,engine,is_simulated:false,static_analysis,limitations:"静态分析，未执行样本",verdict,score,threat_family,generated_at}`、`timeline` 阶段、`network_indicators={ips,domains,urls}`；`verdict` ∈ malicious/suspicious/clean/unknown。
 - `simulated`：按 sha256 确定性生成演示报告，`is_simulated=true`、`engine="simulated"`，明确标注“未执行任何样本，不可作为真实检测结论”；示例指标使用保留/无效域与占位说明。
-- `remote_api`：经 `NDR_SANDBOX_API_URL`/`NDR_SANDBOX_API_KEY`/`NDR_SANDBOX_API_TIMEOUT` 配置，仅 POST 元数据（哈希/文件名/大小，不上传样本字节）；远端失败/超时 → 提交 `status="failed"`、`report.error`，仍返回 201 且不抛 5xx；远端结果归一为报告并保留 `report.remote`（≤16KB）。
+- `remote_api`：经 `NDR_SANDBOX_API_URL`/`NDR_SANDBOX_API_KEY`/`NDR_SANDBOX_API_TIMEOUT` 配置，仅 POST 元数据（哈希/文件名/大小，不上传样本字节）；远端失败/超时 → 提交 `status="failed"`、`report.error`，仍返回 201 且不抛 5xx；远端结果归一为报告并保留 `report.remote`（≤16KB）；`is_simulated=false` 仅表示非演示模拟，不等于本服务执行过样本，远端返回声明未经本地独立核验。
+- **t9 能力边界**：当前无隔离动态执行引擎，`/system/info.features.sandbox_dynamic` 固定 `false`，默认 `engine=local_static`，没有“默认开启动态沙箱”开关；仅显式选择 `engine=remote_api` 且运维设置 `NDR_SANDBOX_API_URL`（或兼容变量）才发元数据请求，配置 URL/凭据不会让默认静态/模拟路径自动外传。官方资料与合规调研见 [SANDBOX_REMOTE_RESEARCH.md](../SANDBOX_REMOTE_RESEARCH.md)。
 - 告警：`malicious` → `alert_type="sandbox_malicious"`（score≥90 critical 否则 high）；`suspicious` → `sandbox_suspicious`（medium）；`source="sandbox"`、`engine="sandbox"`、`dedup_key="sandbox:{sha256}:{verdict}"`、`confidence=score`、关联 `file_id/flow_id/src_ip/dst_ip`，证据含提交号、判定、得分、家族、引擎、`is_simulated`、命中摘要；模拟报告告警描述带“模拟报告”前缀。
 - 列表 `GET /intel/sandbox/submissions`：过滤 `file_id/status/verdict/engine/is_simulated/start/end`，列表默认省略 `report/timeline/network_indicators`（`include=report` 时返回）；详情总是包含大字段。
 
@@ -168,5 +169,5 @@
   - `test_ioc_feed_parse.py`（8）：lines/hosts/ips/domains/urls 解析、自定义注释前缀与 sinkhole、指标推断、超限与非法格式、运行时拼装标准测试串过滤、空内容/BOM。
   - `test_ioc_sources_api.py`（6）：播种门控矩阵、播种幂等与运营字段保留、bootstrap 与调度门控（`NDR_INTEL_FEED_AUTO`）、CRUD/RBAC/过滤/审计/删除保留 IOC、出站校验 422、内置源 409 `BUILTIN_SOURCE` 限制。
   - `test_ioc_sources_sync.py`（10）：生命周期（创建/304/更新/停用/恢复/保留命中字段/删源保留 IOC）、冲突保留、失败与空 feed 不停用、超限原子失败、重定向/SSRF/大小/超时守卫、`/test` 只读与审计、并发 409 与 sync-all、到期调度与门控、测试串过滤不出现在结果、feed IOC 端到端 matcher 告警（flow + DNS）。
-- 既有 t6 用例 `backend/tests/domains/test_intel_*.py`、`backend/tests/domains/test_analytics_*.py` 保持全绿；表数相关断言当时已同步为 60 张（`tests/core/test_auth_captcha_2fa.py`、`tests/capture/test_tls_decrypt.py`、`deploy/tests/verify_deploy.sh`）。2026-12-17 应用特征库新增 `app_signatures` 后，当前表数为 61（见 `CONTRACT_CHANGES.md`）。
+- 既有 t6 用例 `backend/tests/domains/test_intel_*.py`、`backend/tests/domains/test_analytics_*.py` 保持全绿；表数相关断言当时已同步为 60 张（`tests/core/test_auth_captcha_2fa.py`、`tests/capture/test_tls_decrypt.py`、`deploy/tests/verify_deploy.sh`）。2026-12-17 应用特征库新增 `app_signatures` 后，该变更完成后表数为 61；随后 TTS 配置新增 `tts_config`，当前表数为 62（见 `CONTRACT_CHANGES.md` 与 `TTS.md`）。
 - 运行方式（测试全程不访问公网，使用本地 127.0.0.1 随机端口 HTTP 服务器）：`cd backend && PYTHONDONTWRITEBYTECODE=1 python -B -m pytest tests/intel tests/domains/test_intel_*.py -q -p no:cacheprovider`。

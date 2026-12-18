@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import logging
+import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect as sa_inspect, select, update
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core import (
     AppError,
@@ -26,7 +28,7 @@ from app.core import (
 from app.models.alert import Alert
 from app.domains.incidents.mitre import infer_mitre
 from app.models.signature import AppSignature, AvSignature, IdsRule
-from app.models.traffic import RecoveredFile
+from app.models.traffic import Flow, RecoveredFile
 
 from . import app_engine, av_engine, ids_engine
 from .ids_engine import ScanContext
@@ -259,10 +261,14 @@ def identify_apps(
 ) -> dict:
     """Match enabled AppSignature rules against flow metadata and store the result.
 
-    The result is written to flow.meta["app_identification"] (a new dict is
-    assigned so SQLAlchemy tracks the JSON change).  This is an identification
-    annotation, not an alert; callers own the transaction.  When the app engine
-    is disabled the existing metadata is left untouched.
+    The result is written to flow.meta["app_identification"].  On SQLite a
+    persistent ORM flow is updated with JSON_SET so only this annotation key is
+    replaced: concurrent writers that already merged other metadata keys (for
+    example probe metadata) are preserved instead of being overwritten by a
+    stale full-document ORM assignment.  Other flow-like objects still receive
+    the in-memory annotation.  This is an identification annotation, not an
+    alert; callers own the transaction.  When the app engine is disabled the
+    existing metadata is left untouched.
     """
     if not _engine_config(db).get("app", True):
         return {"engine": "app", "status": "disabled", "rules_count": 0, "matched_count": 0, "matches": []}
@@ -297,6 +303,39 @@ def identify_apps(
         meta = getattr(flow, "meta", None)
         new_meta = dict(meta) if isinstance(meta, dict) else {}
         new_meta["app_identification"] = result
+        state = sa_inspect(flow, raiseerr=False)
+        is_persistent_flow = (
+            isinstance(flow, Flow)
+            and state is not None
+            and state.persistent
+            and state.session is db
+            and getattr(flow, "id", None) is not None
+        )
+        if is_persistent_flow and db.get_bind().dialect.name == "sqlite":
+            # Persist only our key in one UPDATE.  SQLite evaluates JSON_SET
+            # against the latest committed row while holding the write lock,
+            # so keys added to metadata by a concurrent writer survive even if
+            # this ORM object was loaded before that writer committed.
+            db.flush()  # keep any unrelated pending ORM values, without writing meta
+            payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            stmt = (
+                update(Flow)
+                .where(Flow.id == flow.id)
+                .values(
+                    meta=func.json_set(
+                        func.coalesce(Flow.meta, func.json("{}")),
+                        "$.app_identification",
+                        func.json(payload),
+                    )
+                )
+                .execution_options(synchronize_session=False)
+            )
+            updated = db.execute(stmt)
+            if updated.rowcount:
+                # Clear the ORM's stale snapshot; the next read sees DB keys.
+                set_committed_value(flow, "meta", new_meta)
+                db.expire(flow, ["meta"])
+                return result
         setattr(flow, "meta", new_meta)
     return result
 

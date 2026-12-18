@@ -95,7 +95,7 @@ export function OpsErrorBanner({ error, fallback = '加载失败', title, onRetr
     >
       {title ? <span className="font-medium">{title}：</span> : null}
       {detail}
-      {code ? <span className="ml-2 font-mono text-[11px] opacity-70">{code}</span> : null}
+      {code ? <span className="ml-2 font-mono text-[11px] text-ink-1">{code}</span> : null}
     </Banner>
   );
 }

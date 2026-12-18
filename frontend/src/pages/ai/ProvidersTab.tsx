@@ -198,7 +198,7 @@ export default function ProvidersTab({ status, statusLoading, onRefreshStatus }:
           tone={testResult.ok ? 'info' : 'danger'}
           action={<Button size="sm" variant="ghost" onClick={() => setTestResult(null)}>关闭</Button>}
         >
-          <span className="flex flex-wrap items-center gap-2"><strong>{testResult.name} · {testResult.ok ? '连通性测试通过' : '连通性测试失败'}</strong><span>{testResult.message || (testResult.ok ? '服务可达' : '连接失败')}</span>{testResult.latency_ms != null ? <span className="font-mono text-[11px] opacity-80">延迟 {Math.round(Number(testResult.latency_ms))} ms</span> : null}</span>
+          <span className="flex flex-wrap items-center gap-2"><strong>{testResult.name} · {testResult.ok ? '连通性测试通过' : '连通性测试失败'}</strong><span>{testResult.message || (testResult.ok ? '服务可达' : '连接失败')}</span>{testResult.latency_ms != null ? <span className="font-mono text-[11px]">延迟 {Math.round(Number(testResult.latency_ms))} ms</span> : null}</span>
         </Banner>
       ) : null}
       {query.error ? <OpsErrorBanner error={query.error} title="服务商列表加载失败" onRetry={() => void query.refetch()} /> : null}

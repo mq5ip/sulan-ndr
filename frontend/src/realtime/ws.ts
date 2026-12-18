@@ -9,6 +9,9 @@ import { onSessionEvent, tokenStore } from '@/api/session';
 import { API_BASE, refreshSession } from '@/api/client';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+/** 实时推送降级原因：ticket=取票据失败/网络或5xx；auth=未登录或凭据失效；connection=已获票据但通道中断。 */
+export type WsIssue = 'ticket' | 'auth' | 'connection' | null;
+export interface WsConnectionSnapshot { status: WsStatus; issue: WsIssue }
 
 export const WS_TOPICS = [
   'alerts',
@@ -58,6 +61,8 @@ export class RealtimeClient {
   private disposed = false;
   private connectSeq = 0;
   private ticketInFlight = false;
+  private issue: WsIssue = null;
+  private snapshot: WsConnectionSnapshot = { status: 'idle', issue: null };
 
   constructor() {
     // 任意 API 调用的刷新成功后：若正在退避等待，立即重连
@@ -68,6 +73,7 @@ export class RealtimeClient {
       }
       if (event.type === 'expired') {
         this.stop();
+        this.setIssue('auth');
         this.setStatus('disconnected');
       }
     });
@@ -80,11 +86,13 @@ export class RealtimeClient {
   /** 开始（幂等）：登录成功后调用 */
   start(): void {
     if (this.disposed) return;
+    // 幂等：重连退避/票据请求/握手进行中再次 start（例如鉴权状态刷新）不得重置退避或再发票据。
+    if (this.shouldRun && (this.ws || this.ticketInFlight || this.reconnectTimer !== null
+      || this.status === 'connected' || this.status === 'connecting' || this.status === 'reconnecting')) return;
     this.shouldRun = true;
-    if (this.status === 'connected' || this.status === 'connecting') return;
-    if (this.ws) return;
     this.attempt = 0;
     this.clearReconnectTimer();
+    this.setIssue(null);
     this.open();
   }
 
@@ -95,6 +103,7 @@ export class RealtimeClient {
     this.ticketInFlight = false;
     this.clearTimers();
     this.attempt = 0;
+    this.setIssue(null);
     if (this.ws) {
       const ws = this.ws;
       this.ws = null;
@@ -135,15 +144,31 @@ export class RealtimeClient {
 
   getStatusSnapshot = (): WsStatus => this.status;
 
+  /** 稳定的连接快照，供 useWsConnection 显示票据/连接降级。 */
+  getConnectionSnapshot = (): WsConnectionSnapshot => this.snapshot;
+  subscribeConnection = (listener: () => void): (() => void) => this.onStatus(listener as WsStatusListener);
+
   /** 标记：重连成功（供 RealtimeBridge 订阅） */
   onReconnected?: () => void;
 
   private setStatus(next: WsStatus): void {
     if (this.status === next) return;
     this.status = next;
+    this.publish();
+  }
+
+  private setIssue(next: WsIssue): void {
+    if (this.issue === next) return;
+    this.issue = next;
+    this.publish();
+  }
+
+  private publish(): void {
+    if (this.snapshot.status === this.status && this.snapshot.issue === this.issue) return;
+    this.snapshot = { status: this.status, issue: this.issue };
     this.statusListeners.forEach((fn) => {
       try {
-        fn(next);
+        fn(this.status);
       } catch {
         /* ignore */
       }
@@ -155,6 +180,7 @@ export class RealtimeClient {
     const token = tokenStore.getAccessToken();
     if (!token) {
       this.shouldRun = false;
+      this.setIssue('auth');
       this.setStatus('disconnected');
       return;
     }
@@ -168,7 +194,7 @@ export class RealtimeClient {
   }
 
   /** 换取一次性 WS 票据；网络失败或票据无效返回 null；401 时单飞刷新后重试一次。 */
-  private async fetchWsTicket(retryOn401: boolean): Promise<string | null> {
+  private async fetchWsTicket(retryOn401: boolean): Promise<{ ticket: string | null; issue: WsIssue }> {
     const doFetch = (): Promise<Response> =>
       fetch(`${API_BASE}/auth/ws-ticket`, {
         method: 'POST',
@@ -179,29 +205,32 @@ export class RealtimeClient {
       res = await doFetch();
       if (res.status === 401 && retryOn401) {
         const refreshed = await refreshSession();
-        if (!refreshed) return null;
+        if (!refreshed) return { ticket: null, issue: 'auth' };
         res = await doFetch();
       }
-      if (!res.ok) return null;
+      if (!res.ok) return { ticket: null, issue: res.status === 401 || res.status === 403 ? 'auth' : 'ticket' };
       const body = (await res.json()) as { ticket?: unknown };
-      return typeof body.ticket === 'string' && body.ticket ? body.ticket : null;
+      return typeof body.ticket === 'string' && body.ticket ? { ticket: body.ticket, issue: null } : { ticket: null, issue: 'ticket' };
     } catch {
-      return null;
+      return { ticket: null, issue: 'ticket' };
     }
   }
 
   private async openWithTicket(seq: number): Promise<void> {
-    const ticket = await this.fetchWsTicket(true);
+    const { ticket, issue } = await this.fetchWsTicket(true);
     if (!this.shouldRun || seq !== this.connectSeq) return;
     if (!ticket) {
+      this.setIssue(issue ?? 'ticket');
       this.scheduleReconnect();
       return;
     }
+    this.setIssue(null);
     this.ticketInFlight = false;
     let ws: WebSocket;
     try {
       ws = new WebSocket(wsUrl(ticket));
     } catch {
+      this.setIssue('connection');
       this.scheduleReconnect();
       return;
     }
@@ -213,6 +242,7 @@ export class RealtimeClient {
       this.clearReconnectTimer();
       const wasReconnect = this.everConnected;
       this.everConnected = true;
+      this.setIssue(null);
       this.setStatus('connected');
       // 默认订阅全部主题；服务端同样默认全部，但显式发送以支持重连后恢复子集
       this.sendJson({ action: 'subscribe', topics: this.topics });
@@ -260,6 +290,7 @@ export class RealtimeClient {
         void this.handleUnauthorized();
         return;
       }
+      this.setIssue('connection');
       this.scheduleReconnect();
     };
 
@@ -279,12 +310,14 @@ export class RealtimeClient {
     }
     // 若 refreshSession 因 401/403 失败，会广播 expired → 上面的订阅已 stop 本客户端
     if (!this.shouldRun) return;
+    this.setIssue('auth');
     this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
     if (!this.shouldRun) return;
-    this.clearReconnectTimer();
+    // 同一时刻只保留一个退避定时器，重复 close/error 不重置退避次数。
+    if (this.reconnectTimer !== null) return;
     this.setStatus('reconnecting');
     const delay = backoffDelay(this.attempt);
     this.attempt += 1;

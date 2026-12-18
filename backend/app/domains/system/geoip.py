@@ -406,6 +406,7 @@ def _empty_lookup(ip: str) -> dict[str, Any]:
         "matched": False,
         "country_code": None,
         "country_name": None,
+        "country_name_zh": None,
         "region": None,
         "city": None,
         "latitude": None,
@@ -438,6 +439,7 @@ def _lookup_addr(addr: ipaddress._BaseAddress) -> dict[str, Any]:
         for key in (
             "country_code",
             "country_name",
+            "country_name_zh",
             "region",
             "city",
             "latitude",
@@ -457,6 +459,11 @@ def _lookup_addr(addr: ipaddress._BaseAddress) -> dict[str, Any]:
             if lat is not None and lon is not None:
                 result["latitude"] = lat
                 result["longitude"] = lon
+        # Chinese names are a display lookup over the bundled ISO mapping; they
+        # work for manual/upgraded/built-in hits without storing another DB column.
+        zh_name = geoip_data.country_name_zh(result.get("country_code"))
+        if zh_name is not None:
+            result["country_name_zh"] = zh_name
         return result
     # No manual/demo database record: fall back to the upgraded dataset and
     # then to the bundled DB-IP Lite dataset (lazy in-memory indexes).
@@ -471,6 +478,7 @@ def _lookup_addr(addr: ipaddress._BaseAddress) -> dict[str, Any]:
         for key in (
             "country_code",
             "country_name",
+            "country_name_zh",
             "region",
             "city",
             "latitude",

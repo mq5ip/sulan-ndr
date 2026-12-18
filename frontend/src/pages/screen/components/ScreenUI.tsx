@@ -35,7 +35,7 @@ export function ScreenHeader({ eyebrow, title, description, children }: ScreenHe
     <div className="flex h-[52px] shrink-0 items-center justify-between gap-6" data-testid="screen-header">
       <div className="flex min-w-0 items-center gap-5">
         <div className="shrink-0">
-          <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.32em] text-gold-500/90">
+          <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.32em] text-gold-500">
             <span className="inline-block h-px w-5 bg-gold-500/60" aria-hidden />
             {eyebrow}
           </div>
@@ -188,7 +188,7 @@ export type ScreenBadgeTone = 'cyan' | 'gold' | 'danger' | 'ok' | 'muted' | 'vio
 const BADGE_TONE: Record<ScreenBadgeTone, string> = {
   cyan: 'border-[color-mix(in_srgb,var(--tj-cyan-500)_40%,transparent)] bg-[color-mix(in_srgb,var(--tj-cyan-500)_10%,transparent)] text-cyan-400',
   gold: 'border-[color-mix(in_srgb,var(--tj-gold-500)_42%,transparent)] bg-[color-mix(in_srgb,var(--tj-gold-500)_10%,transparent)] text-gold-500',
-  danger: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_12%,transparent)] text-cinnabar-500',
+  danger: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_12%,transparent)] text-cinnabar-400',
   ok: 'border-[color-mix(in_srgb,var(--tj-ok)_42%,transparent)] bg-[color-mix(in_srgb,var(--tj-ok)_10%,transparent)] text-ok',
   muted: 'border-line-1 bg-bg-3 text-ink-3',
     violet: 'border-[color-mix(in_srgb,var(--tj-simulated)_42%,transparent)] bg-[color-mix(in_srgb,var(--tj-simulated)_10%,transparent)] text-simulated',
@@ -253,7 +253,7 @@ export function ScreenWindowSwitch({
             data-testid={w.key === 'realtime' ? 'screen-window-realtime' : undefined}
             onClick={() => onChange(w.key)}
             className={cn(
-              'inline-flex h-7 items-center gap-1.5 rounded-sm px-2.5 font-mono text-[11px] tracking-[0.08em] transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+              'inline-flex h-7 items-center gap-1.5 rounded-sm px-2.5 font-mono text-[11px] tracking-[0.08em] transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-4',
               active
                 ? 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_18%,transparent)] text-cyan-400 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--tj-cyan-500)_45%,transparent)]'
                 : 'text-ink-3 hover:bg-bg-3 hover:text-ink-1',
@@ -306,7 +306,7 @@ export function ScreenError({
       role="alert"
       className={cn('flex h-full min-h-[120px] flex-col items-center justify-center gap-2.5 px-4 py-4 text-center', className)}
     >
-      <span className="flex h-9 w-9 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_40%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_10%,transparent)] text-cinnabar-500">
+      <span className="flex h-9 w-9 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_40%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_10%,transparent)] text-cinnabar-400">
         <AlertTriangle size={16} aria-hidden />
       </span>
       <div className="max-w-[360px] text-small leading-relaxed text-ink-2">{message}</div>

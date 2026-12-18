@@ -848,7 +848,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
             </RoleButton>
           ) : null}
           {r.status !== 'active' ? (
-            <RoleButton minRole="admin" size="sm" variant="ghost" icon={<Trash2 size={12} />} className="text-cinnabar-500 hover:text-cinnabar-500" onClick={() => setConfirm({ kind: 'delete', pkg: r })}>
+            <RoleButton minRole="admin" size="sm" variant="ghost" icon={<Trash2 size={12} />} className="text-cinnabar-400 hover:text-cinnabar-400" onClick={() => setConfirm({ kind: 'delete', pkg: r })}>
               删除
             </RoleButton>
           ) : null}
@@ -893,8 +893,8 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
               {r.last_status ? <Tag tone={sourceStatusTone(r.last_status)}>{r.last_status}</Tag> : <span className="text-caption text-ink-3">未检测</span>}
             </div>
             {r.last_checked_at ? <div className="text-caption text-ink-3">{formatRelativeTime(r.last_checked_at)}</div> : null}
-            {tr ? <div className={`text-caption ${tr.ok ? 'text-ok' : 'text-danger'}`} title={tr.message}>{tr.message}</div> : null}
-            {r.last_error && !tr ? <div className="tj-truncate max-w-[170px] text-caption text-danger" title={r.last_error}>{r.last_error}</div> : null}
+            {tr ? <div className={`text-caption ${tr.ok ? 'text-ok' : 'text-cinnabar-400'}`} title={tr.message}>{tr.message}</div> : null}
+            {r.last_error && !tr ? <div className="tj-truncate max-w-[170px] text-caption text-cinnabar-400" title={r.last_error}>{r.last_error}</div> : null}
           </div>
         );
       },
@@ -914,7 +914,7 @@ export function SignatureUpgradeTab({ initialAction }: { initialAction?: 'run-up
             编辑
           </RoleButton>
           {!r.is_builtin ? (
-            <RoleButton minRole="admin" size="sm" variant="ghost" icon={<Trash2 size={12} />} className="text-cinnabar-500 hover:text-cinnabar-500" onClick={() => setDeletingSource(r)}>
+            <RoleButton minRole="admin" size="sm" variant="ghost" icon={<Trash2 size={12} />} className="text-cinnabar-400 hover:text-cinnabar-400" onClick={() => setDeletingSource(r)}>
               删除
             </RoleButton>
           ) : null}

@@ -49,7 +49,7 @@ export function BootErrorScreen() {
       <CelestialBackdrop grid={false} />
       <div className="tj-glass relative z-10 w-full max-w-[480px] rounded-lg border border-line-1 p-8 shadow-overlay">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-danger">
+          <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-cinnabar-400">
             <CircleAlert size={20} aria-hidden />
           </div>
           <div>

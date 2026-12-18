@@ -125,7 +125,7 @@
 
 ### 1.6 能力与模拟标识（响应中必须出现）
 
-- `is_simulated`（bool）：采集任务、响应动作、防火墙设备、沙箱提交等"未真实作用于物理/网络设备"的标识。
+- `is_simulated`（bool）：演示/模拟标识。采集任务、响应动作、防火墙设备、沙箱提交等中 `true` 表示结果来自模拟、未真实作用于目标或设备。**取 `false` 不等于已实际执行/生效**：例如沙箱 `local_static` 仅静态分析，`remote_api` 返回外部沙箱声明（详见 §7.3）。
 - `simulated` / `executed`（bool）：运维类动作（服务重启、主机重启、网络应用、DNS 应用）响应中必须同时出现；模拟时 `simulated=true, executed=false`。
 - `is_fallback`（bool）：AI 结果来自本地降级引擎时 `true`，且 `provider="fallback"`。
 - `degraded`（bool）：聚合/查询结果不完整（如 GeoIP 缺失、远程情报源失败）时置 true，并在 `notes`/`degraded_reason` 说明。
@@ -169,7 +169,7 @@
 | POST | `/auth/refresh` | 公开（凭 refresh_token） | 请求 `{refresh_token}` → 200 同 login 的令牌字段（新 refresh 轮换，旧 refresh 记 revoked/replaced_by_jti）。失效/过期/重放 401：过期 `details.reason="token_expired"`；重放已旋转/吊销的 refresh → 吊销该用户全部 refresh，`details.reason="token_replayed"`；用户被停用 `user_inactive`；access/refresh 的 `tv` 与用户 `token_version` 不一致（登出/改密/重置/降级/停用后）→ 吊销该用户全部 refresh，`details.reason="token_revoked"`。 |
 | POST | `/auth/logout` | 认证 | 可选请求 `{refresh_token}`；吊销该 refresh（缺省、未提供或不属于当前用户时吊销该用户全部 refresh），**同时吊销该用户全部 API Token 并自增 `token_version`，使所有已签发 access token 立即失效**。204。 |
 | GET | `/auth/me` | 认证 | 当前用户 UserOut。 |
-| POST | `/auth/ws-ticket` | 认证 | 签发一次性 WebSocket 票据（供浏览器 WS 握手使用，避免 access token 进入 URL/访问日志）。无请求体 → 201 `{ticket, token_type:"ws-ticket", expires_at, expires_in_seconds:30}`。票据 30 秒有效、仅能使用一次，绑定当前用户的角色、token scopes、`token_version`、access token 到期时间与 API Token id；`must_change_password=true` 用户被拒（403 `details.reason="password_change_required"`）。`GET /api/v1/ws?ticket=<ticket>` 以票据换连接，详见 §19。 |
+| POST | `/auth/ws-ticket` | 认证 | 签发一次性 WebSocket 票据（供浏览器 WS 握手使用，避免 access token 进入 URL/访问日志）。无请求体 → 201 `{ticket, token_type:"ws-ticket", expires_at, expires_in_seconds:30}`。票据 30 秒有效、仅能使用一次，绑定当前用户的角色、token scopes、`token_version`、access token 到期时间与 API Token id；`must_change_password=true` 用户被拒（403 `details.reason="password_change_required"`）。t19 起票据只存进程内有界内存而非数据库：签发不等待 SQLite 写锁；审计在锁争用时短暂等待后可能跳过（warning），不使签发失败；默认只支持单个 uvicorn worker，重启/换 worker 后旧票据失效。`GET /api/v1/ws?ticket=<ticket>` 以票据换连接，详见 §19。 |
 | POST | `/auth/change-password` | 认证 | `{current_password, new_password}`；校验当前密码（错误 400 `BAD_REQUEST` `details.reason="invalid_current_password"`）、新密码不得与当前密码相同（422）、复杂度（`security.password.*`）；成功后清除 `must_change_password`、自增 `token_version`、吊销该用户所有 refresh 与全部 API Token（**所有已签发 access token 立即失效，包括当前会话；前端应使用新密码重新登录**），并尽力删除初始口令文件 `data/initial_admin_password.txt`。200 `{ok:true}`。 |
 | GET | `/users` | admin | 列表；过滤 `q`（username）、`role`、`is_active`；分页。 |
 | POST | `/users` | admin | `{username, password, role, is_active?, must_change_password?}`（默认 true）→ 201。用户名唯一（409）。密码满足复杂度（422）。 |
@@ -499,16 +499,18 @@
 
 **Provider 适配器约定**：`threatbook` 对应微步在线 API（`https://api.threatbook.cn/v3/...`，具体端点/鉴权由 t6 按公开 API 实现）；`otx` 对应 AlienVault OTX（需 key）；`abuse_ch` 对应 abuse.ch 公开接口（URLhaus/ThreatFox，若 key 可空则允许无 key）；`generic` 为可配置 HTTP JSON 适配。远程返回必须归一为 `{verdict, score(0-100), threat_type?, description?, tags?}` 并写 `intel_cache`（`raw` 保存归一前关键字段，≤ 32KB）；**离线模式**：无 Provider 启用/无可达外网时仅本地 IOC，界面标注"离线/仅本地情报"。
 
-### 7.3 沙箱（仅静态分析/外部 API/模拟；**绝不执行样本**）
+### 7.3 沙箱（本地静态分析 / 外部 API / 演示模拟；本服务不执行样本）
 
 > 正式版（§1.7）：`engine="simulated"` 提交返回 403 `DEMO_DISABLED`（`feature="sandbox_simulated"`）。
+>
+> **t9 能力边界**：当前没有隔离动态执行引擎，`GET /system/info.features.sandbox_dynamic` 固定为 `false`，默认 `engine=local_static`，没有“动态沙箱默认开启”的可用开关。`is_simulated=false` 仅表示非演示模拟，不等于本服务执行了样本：`local_static` 只读静态分析；`remote_api` 只发送元数据并接收外部声明，远端是否分析/执行由外部服务及合同决定，本地未验证。官方资料调研、许可与保密边界见 [SANDBOX_REMOTE_RESEARCH.md](SANDBOX_REMOTE_RESEARCH.md)。
 
 **SandboxSubmission 响应字段**：`{id, submission_uid, file_id, filename, sha256, md5, file_size, status, verdict, score, threat_family, engine, is_simulated, report, timeline, network_indicators, submitted_by, created_at, completed_at}`（`report/timeline/network_indicators` 为 JSON；`engine ∈ local_static|remote_api|simulated`）。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/intel/sandbox/submissions` | viewer+ | 过滤 `file_id`、`status`、`verdict`、`engine`、`is_simulated`、`start`/`end`、分页；列表项省略 `report`/`timeline`/`network_indicators` 大字段（`include=report` 可带）。默认 `sort=-created_at`。 |
-| POST | `/intel/sandbox/submissions` | analyst+ | `{file_id, engine?:"local_static"|"simulated"|"remote_api" (默认 local_static), force? (默认 false：同 sha256 有 completed 且未过期报告直接返回，200)}`。**同步执行**：`local_static` 做静态特征分析（文件类型识别、哈希、字符串/URL/域名/IP 提取、熵、PE/ELF/脚本启发式、YARA-like 内置规则、与 AV 特征库交叉），不执行样本；`simulated` 生成标注为模拟的演示报告（`is_simulated=true`）；`remote_api` 需配置外部沙箱 API（未配置 → 422 `details.reason="remote_sandbox_not_configured"`；实现为可选项，若支持则仅上传哈希/可选样本并标记 `is_simulated=false`）。`remote_api` 调用超时→502? 不：`status="failed"`、错误写 `report.error`，返回 201。响应：新提交 201，命中缓存 200；`{...submission, cached?:bool}`。文件缺失 409 `FILE_UNAVAILABLE`。报告 `report` 至少含 `{summary, engine, is_simulated, static_analysis:{file_type, entropy, strings_count, suspicious_strings:[...], embedded_iocs:{ips,domains,urls,hashes}, pe_info?/elf_info?, heuristics_hits:[...], av_matches:[...]}, limitations:"静态分析，未执行样本"}`；`network_indicators` = `{ips, domains, urls}`；`timeline` = 可选静态阶段时间线。`verdict` ∈ `malicious|suspicious|clean|unknown`，`score` 0–100。 |
+| POST | `/intel/sandbox/submissions` | analyst+ | `{file_id, engine?:"local_static"|"simulated"|"remote_api" (默认 local_static), force? (默认 false：同 sha256 有 completed 且未过期报告直接返回，200)}`。**同步处理**：`local_static` 做静态特征分析（文件类型识别、哈希、字符串/URL/域名/IP 提取、熵、PE/ELF/脚本启发式、YARA-like 内置规则、与 AV 特征库交叉），不执行样本；`simulated` 生成标注为模拟的演示报告（`is_simulated=true`）；`remote_api` 仅在请求显式指定且运维已配置外部沙箱 API 时使用（未配置 → 422 `details.reason="remote_sandbox_not_configured"`）；配置 URL/密钥不会自动把默认 `local_static` 切到远端。它只发送 JSON `{sha256,md5,sha1,filename,file_size}`，不上传样本、文件字节或 multipart；`report.remote` 保存远端返回（≤16KB），`is_simulated=false` 仅指非演示模拟，**不证明已动态执行**，远端分析能力与真实厂商协议未在本地验证。失败/超时：`status="failed"`、错误写 `report.error`，仍返回 201。响应：新提交 201，命中缓存 200；`{...submission, cached?:bool}`。文件缺失 409 `FILE_UNAVAILABLE`。报告 `report` 至少含 `{summary, engine, is_simulated, static_analysis:{file_type, entropy, strings_count, suspicious_strings:[...], embedded_iocs:{ips,domains,urls,hashes}, pe_info?/elf_info?, heuristics_hits:[...], av_matches:[...]}, limitations}`；`local_static` 的 `limitations` 为 `"静态分析，未执行样本"`，`simulated` 明确为未执行任何样本的演示报告，`remote_api` 为远端返回的限制声明（缺省为未在本地上传或执行样本的说明），三者不得表述为本系统已动态执行；`network_indicators` = `{ips, domains, urls}`；`timeline` = 可选静态阶段时间线。`verdict` ∈ `malicious|suspicious|clean|unknown`，`score` 0–100。 |
 | GET | `/intel/sandbox/submissions/{id}` | viewer+ | 详情（含大字段）。 |
 
 ### 7.4 IOC 订阅源（t79，批量公开 feed）
@@ -895,6 +897,10 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 **性能说明（t3）**：非 realtime 快照缓存 TTL 由 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 10，`0` 关闭）控制；相对窗口（1h/6h/24h/...）的 `start`/`end` 不进入缓存键，绝对时间窗保持独立键。数据版本戳由一条 UNION ALL 查询计算，realtime 请求始终绕过缓存；`GET /dashboards/realtime-status` 的流量/威胁聚合由 9 条语句合并为 3 条（流量 1 + 告警/事件各 1），其余健康/探针查询与响应字段不变。详见 [PERFORMANCE.md](PERFORMANCE.md)。
 
+**性能与缓存补充（t6）**：`NDR_CACHE_BACKEND=redis` 可启用可选的共享快照 L2（Redis），与进程内 L1 组合；默认 `memory` 不引入新依赖。L2 只缓存非 realtime、TTL>0 的快照，值为 JSON，键带 `NDR_REDIS_KEY_PREFIX`（默认 `ndr:dash:`）；Redis 不可用、`redis` 包未安装、超时（默认 0.2s）或命令报错时 fail-open：进入 `NDR_REDIS_RETRY_SECONDS`（默认 30s）熔断，回退本地 L1 或重建，接口响应与错误语义不变。同一快照的并发重建等待上限由 `NDR_DASHBOARD_INFLIGHT_WAIT`（秒，默认 120，夹取 1–600）控制。响应键、分页与 facets 语义不变：`/search/facets` 每个字段的 top-10 及并列排序（count 降序，值文本升序）与旧实现逐项一致，flows 的 6 个分面字段由 6 条 GROUP BY 合并为 1 条语句；单 scope 检索的 `total` 改为不相关标量子查询计算，仍为过滤后全部匹配数，与分页无关。排序/分页语义不变；`q` 关键字仍对 flows 文本列做 LIKE 全表匹配，没有索引加速。详见 [PERFORMANCE.md](PERFORMANCE.md) §9、§12 与 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
+
+**大库长窗口快照（t17）**：`/dashboards/traffic`、`/dashboards/geo`、`/dashboards/topology` 在命名窗口 ≥24h 且 `max(flows.id) ≥ NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS`（默认 100000）时改为“先返回本地快照、后台单飞重建”：快照在 `<data_dir>/dashboard_snapshots/` 下按 key 存 JSON。TTL（默认 300s）内的快照直接返回；过期快照仍先返回并带 `snapshot_stale: true`，由一个后台线程重建。首次没有任何快照时，请求最多等待 `NDR_DASHBOARD_SNAPSHOT_WAIT`（默认 8s，夹取 0–60），超时返回既有 `degraded: true` 形状的空占位并附加 `computing: true`（traffic：`kpi` 全 0、`timeline` 全 0 桶、各列表为空；geo：`points/arcs/countries` 为空、`geo_source: "none"`、`has_traffic: false`；topology：`nodes/edges` 为空，`meta` 保留），后台继续构建，后续请求即可命中。快照响应附加 `snapshot_age_ms`。`window/start/end/generated_at/realtime/refresh_after_ms` 等既有字段不变；小库、1h/6h、realtime 与显式 `start`/`end` 仍同步计算。设置 `NDR_DASHBOARD_SNAPSHOT=0` 可整体关闭快照路径回到同步构建。详见 [PERFORMANCE.md](PERFORMANCE.md) §9。
+
 ---
 
 ## 14. response（响应处置、防火墙适配器、策略）
@@ -1190,9 +1196,10 @@ POST /api/v1/ai/providers
 | PATCH/DELETE | `/system/geoip/records/{id}` | admin | 200/204。 |
 | POST | `/system/geoip/import` | admin | `{format:"csv"|"json", content (≤5MB), mode:"skip"|"upsert" (默认 skip)}` → 200 `{total, created, updated, skipped, failed, errors:[{line, message}]}`。CSV 表头：`cidr,country_code,country_name,region,city,latitude,longitude,asn,as_org`；JSON 数组。逐行校验。 |
 | GET | `/system/geoip/export` | admin | `format=csv|json` 附件。 |
-| GET | `/system/geoip/lookup` | viewer+ | `?ip=8.8.8.8` → 200 `{ip, matched:bool, country_code?, country_name?, region?, city?, latitude?, longitude?, asn?, as_org?, cidr?, is_demo?, source?}`；`source` ∈ `manual`/`demo`/`upgrade`/`builtin`；查询优先级：数据库记录（manual/demo）> 在线升级数据集（upgrade）> 内置离线库（builtin，DB-IP 2026-12，仅国家级 + 国家质心经纬度；`region/city/asn/as_org` 为 null）；非法 IP 422；未命中 `matched:false`。 |
+| GET | `/system/geoip/lookup` | viewer+ | `?ip=8.8.8.8` → 200 `{ip, matched:bool, country_code?, country_name?, country_name_zh?, region?, city?, latitude?, longitude?, asn?, as_org?, cidr?, is_demo?, source?}`；`source` ∈ `manual`/`demo`/`upgrade`/`builtin`；`country_name_zh` 为按国家代码补充的中文显示名，未知代码成功查询时缺省/`null`。查询优先级：数据库记录（manual/demo）> 在线升级数据集（upgrade）> 内置离线库（builtin，DB-IP 2026-12，仅国家级 + 国家质心经纬度；`region/city/asn/as_org` 为 null，不因静态城市参考目录而有城市归属）；非法 IP 422；未命中 `matched:false`。 |
 | POST | `/system/geoip/reload` | admin | 清空 GeoIP 内存索引并按当前库（及 `geo.demo_seed_enabled` 的演示种子）重建；内置演示段（`is_demo=true, source="demo"`）在启动时自动载入（若表内无 demo 记录且 `geo.demo_seed_enabled=true`）；200 `{reloaded:true, records, demo_records, duration_ms}`。 |
-| GET | `/system/geoip/status` | viewer+ | 内置库与在线升级状态：`{builtin:{version,record_count,attribution,updated_at}, current:{version,record_count,source("upgrade"|"builtin"),source_id,source_name,updated_at,is_builtin,previous_available}, auto_update_enabled, interval_minutes, last_check_at, last_update_at, last_status, last_error, sources:[...]}`。 |
+| GET | `/system/geoip/status` | viewer+ | 内置库与在线升级状态：`{builtin:{version,record_count,attribution,updated_at,reference:{country_count,countries_with_zh,place_count,countries_with_places,countries_without_places,attribution}}, current:{version,record_count,source("upgrade"|"builtin"),source_id,source_name,updated_at,is_builtin,previous_available}, auto_update_enabled, interval_minutes, last_check_at, last_update_at, last_status, last_error, sources:[...]}`。`reference` 为静态地理参考摘要，不是 IP 数据。 |
+| GET | `/system/geoip/countries` | viewer+ | 200 `{country_count, countries_with_zh, place_count, countries_with_places, countries_without_places:[string], attribution, countries:[{country_code, country_name, country_name_zh, latitude, longitude, cities:[{country_code, name, name_ascii, region, latitude, longitude, capital, population}]}]}`；`countries` 按代码排序，`cities` 按首都、人口降序、名称稳定排序；返回副本。参考目录含 250 国/地区、849 个主要城市点，覆盖 225 国，25 国 `cities=[]`（合法空态）；`place_count`/覆盖数不随缓存调用方修改。仅供参考展示，不写入数据库，也不改变 IP `lookup` 的城市字段；国家英文/历史别名以 Natural Earth 快照为准。 |
 | PUT | `/system/geoip/config` | admin | `{auto_update_enabled?, interval_minutes? (5–10080)}`；开启后由调度任务 `system.geoip_auto_update` 定期检查；默认关闭、间隔 1440 分钟。 |
 | GET/POST | `/system/geoip/sources` | viewer+ / admin | 在线数据集源列表 / 新增源 `{name, url, format(auto|csv|json), enabled, verify_tls, sha256?, url 支持 {yyyy}/{mm} 占位符}`；URL 保存时与请求时均经出站 SSRF 校验（默认 HTTPS、拒绝私网/回环/元数据）。 |
 | PATCH/DELETE | `/system/geoip/sources/{source_id}` | admin | 修改/删除源；默认源（id=1，DB-IP Lite 月度源）不可删除（409 `details.reason="default_source"`）。 |
@@ -1201,6 +1208,8 @@ POST /api/v1/ai/providers
 | POST | `/system/geoip/rollback` | admin | 回滚到上一版升级数据集；无上一版 409 `details.reason="no_previous"`；200 `{ok:true, rolled_back:true, version, record_count, source_id, source_name, message, previous_available}`。 |
 
 升级数据集存放于 `<data_dir>/geoip/{config.json,current/,previous/}`（不新增数据库表）；详细格式、解析上限（2,000,000 条）、禁用重定向与测试隔离开关（`NDR_GEOIP_ALLOW_LOCAL`/`NDR_GEOIP_ALLOW_PRIVATE`）见 `docs/modules/system.md` §17。
+
+`GET /system/geoip/countries` 的参考城市来自随包分发的 Natural Earth 1:10m 人口地物策展子集，不含 IP、CIDR 或 ASN，也不代表某 IP 的城市定位；国家质心、中文显示名、来源许可证与城市策展规则见 `backend/app/domains/system/data/README.md`。该接口只读，不需要演示开关或在线更新；参考文件损坏时国家/IP 查询继续工作，摘要显示零城市且不伪造地点。
 
 ### 17.5 服务管理
 
@@ -1339,13 +1348,14 @@ POST /api/v1/ai/providers
 
 **端点**：`GET /api/v1/ws?ticket=<ticket>`（WebSocket upgrade）。**安全模型（T32）**：
 
-- 浏览器无法为 WebSocket 设置自定义头，因此先通过已认证的 HTTPS 调用 `POST /api/v1/auth/ws-ticket` 获取一次性票据，再以 `?ticket=<ticket>` 握手。票据 30 秒有效、**仅能使用一次**（消费即标记 used），绑定用户角色、token scopes、`token_version`、access token 到期时间与 API Token id。
+- 浏览器无法为 WebSocket 设置自定义头，因此先通过已认证的 HTTPS 调用 `POST /api/v1/auth/ws-ticket` 获取一次性票据，再以 `?ticket=<ticket>` 握手。票据 30 秒有效、**仅能使用一次**（在进程内存中原子取出并作废，重放与非法输入不会通过），绑定用户角色、token scopes、`token_version`、access token 到期时间与 API Token id。
 - 旧的 `?token=<access_token>` 查询参数**不再接受**（避免 access token 进入 URL 与访问日志），携带 `?token=` 会被当作无凭证以 4401 关闭。
 - 非浏览器客户端也可用请求头 `Authorization: Bearer <access_token>` 或 `X-API-Key: tj_...`（或 `Authorization: tj_...`）握手，无需票据。
 - `must_change_password=true` 的用户不能签发 ws-ticket（403 `details.reason="password_change_required"`），也不能连接 WebSocket（4401）。
 - 凭证缺失/非法/过期/票据被重放或用户 `must_change_password`：握手可成功但服务端立即以 close code **4401** 关闭（reason=`unauthorized` / `token_expired` / `token_revoked` / `user_inactive` / `password_change_required`）。
 - 连接建立后服务端约每 3 秒复核凭证状态：access token 到期、`token_version` 变化（登出/改密/被重置/降级/停用）、API Token 被吊销/过期、用户被停用或强制改密 → 以 4401 关闭连接，reason 对应 `token_expired` / `token_revoked` / `user_inactive` / `password_change_required`。
 - **订阅受角色与 token scopes 限制**：每个 topic 映射到资源 scope（见 §19.3），`viewer` 可连接，但只能订阅其 token scopes 允许的 topic；未知 topic 一律拒绝（fail-closed）。事件数据与 REST 列表字段同构（不做敏感字段脱敏以外的裁剪）。
+- **票据存储与部署边界（t19）**：一次性票据只在**单进程有界内存**（`OrderedDict`，键为票据哈希，锁内原子弹出；TTL 30s 用单调时钟判断）。`NDR_WS_TICKET_MAX_ENTRIES` 默认 10000、夹取 1–200000；满时先清理过期项，再淘汰最久未消费的票据并记 warning／`evicted` 计数。签发不写数据库；仅在无锁时尽力写一条 `auth.ws_ticket` 审计，SQLite 锁争用时该连接临时使用 50ms `busy_timeout`，失败回滚并 warning，票据仍返回 201。正常无锁仍保留审计记录。`GET /api/v1/health` 的 `components.websocket.server.ticket_store` 只给非敏感计数：`{backend:"memory", ttl_seconds:30, max_entries, outstanding, issued, consumed, expired, evicted}`。重启或跨 worker 会使未消费票据失效（重新签发即可）；多 worker/多实例不共享票据，默认单 worker 部署。握手仍从数据库读取 User/API Token 校验 active/角色/`token_version`/到期，只有票据写入离开了热路径。旧的 `ws_tickets` 表仅为模式兼容保留，不再写新票据。
 
 ### 19.1 客户端 → 服务端 帧
 
@@ -1478,7 +1488,7 @@ POST /api/v1/ai/providers
 | 55 | confirmation_tokens | /system/confirmations（§17） | 明文 token 仅签发时一次；库仅 token_hash |
 | 56 | network_interfaces | /network/interfaces（§18） | |
 | 57 | static_routes | /network/routes（§18） | |
-| 58 | ws_tickets | /auth/ws-ticket（§2、§19） | WebSocket 一次性握手票据；仅存 `ticket_hash`，明文票据只在签发响应中返回一次，不暴露任何查询端点 |
+| 58 | ws_tickets | /auth/ws-ticket（§2、§19） | t19 起为兼容旧模式保留的遗留表，不再写入/读取新票据；一次性握手票据仅存进程内有界内存（TTL 30s、单 worker），非敏感计数见 `/health` 的 `ticket_store` |
 | 59 | tls_session_keys | /capture/tls/keys（§3） | TLS 解密密钥元数据；secret 不回显/不返回；导入/删除需 admin 并写审计 |
 | 60 | ioc_sources | /intel/ioc-sources（§7） | IOC 订阅源；端点与脱敏语义见 §7 |
 | 61 | app_signatures | /detection/app-signatures（§4.4） | 应用指纹；`match` 为元数据条件 JSON；内置仅可改 enabled/severity/confidence；应用识别写 flow.meta 不改告警 |

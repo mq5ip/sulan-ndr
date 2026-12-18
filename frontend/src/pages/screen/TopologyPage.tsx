@@ -66,6 +66,11 @@ import './topology/topology.css';
 /** 默认“访问关系清单”一次展示的最大条数；超出时提示用关系筛选 / 搜索缩小范围 */
 const RELATION_INDEX_LIMIT = 60;
 
+/** 从拓扑进入现有工作台的查询下钻；无 ID 时使用服务端全文检索，不把模糊结果冒充精确关联。 */
+function drillSearchTarget(path: '/alerts' | '/events' | '/assets', ip: string): string {
+  return path + '?q=' + encodeURIComponent(ip);
+}
+
 function useFullscreen(): [boolean, () => void] {
   const [isFullscreen, setIsFullscreen] = useState(false);
   useEffect(() => {
@@ -289,7 +294,7 @@ export default function TopologyPage() {
       <ScreenHeader
         eyebrow="SCREEN · 02 / TOPOLOGY"
         title="网络拓扑"
-        description="分层访问关系图：外部端点 → 内部资产 → 采集探针。箭头为访问方向，线越粗流量越大，红色流光为涉警；点击节点可在右侧查看全部关联 IP、关系类型、流量、会话、告警与探针归属，搜索 IP / 资产 / 探针可直接聚焦。"
+        description="3D 访问关系场景：外部端点、内部资产与采集探针沿分层轨道排布，拖拽可旋转视角，Shift / 右键拖拽可平移。方向箭头表示访问方向，线越粗流量越大，红色流光为涉警；点击节点可在右侧查看全部关联 IP、关系类型、流量、会话、告警与探针归属，搜索 IP / 资产 / 探针可直接聚焦。"
       >
         <label className="relative flex h-8 items-center">
           <Search size={13} className="pointer-events-none absolute left-2.5 text-ink-4" aria-hidden />
@@ -357,7 +362,7 @@ export default function TopologyPage() {
               ? undefined
               : `${formatNumber(relationFiltered.nodes.length)} 节点 · ${formatNumber(relationFiltered.edges.length)} 条关系`
           }
-          className="col-span-1 min-h-[340px] sm:min-h-[520px] xl:col-span-8 xl:min-h-0"
+          className="col-span-1 min-h-[620px] sm:min-h-[680px] xl:col-span-8 xl:min-h-[620px]"
           bodyClassName="flex min-h-0 flex-1 flex-col"
           actions={
             <div className="flex items-center gap-2">
@@ -462,7 +467,7 @@ export default function TopologyPage() {
                       )}
                     >
                       {meta.label}
-                      <span className={active ? 'opacity-80' : 'text-ink-4'}>{relationCounts[relation]}</span>
+                      <span className={active ? '' : 'text-ink-4'}>{relationCounts[relation]}</span>
                     </button>
                   );
                 })}
@@ -522,7 +527,7 @@ export default function TopologyPage() {
                 </span>
                 <span className="inline-flex items-center gap-1.5">节点色 = 风险等级 / 类型</span>
                 <span className="ml-auto text-ink-4">
-                  点击节点 / 连线在右侧看详情与关联清单 · 悬停节点看关系摘要 · 双击节点下钻 · 滚轮缩放 · 拖拽平移 · 0 复位
+                  左键拖拽旋转 · Shift / 右键拖拽平移 · 方向键旋转 · Shift + 方向键平移 · ＋ / － 或 Ctrl + 滚轮缩放 · 0 复位 · 普通滚轮滚动页面
                 </span>
               </div>
               {relationFiltered.nodes.length === 0 ? (
@@ -551,7 +556,7 @@ export default function TopologyPage() {
                   />
                 </div>
               ) : (
-                <div className="relative min-h-0 flex-1">
+                <div className="relative min-h-[480px] flex-1 sm:min-h-[520px]">
                   <TopologyGraph
                     nodes={relationFiltered.nodes}
                     edges={relationFiltered.edges}
@@ -653,7 +658,7 @@ export default function TopologyPage() {
                                 <span className="tj-nums text-ink-2">{formatBytes(item.edge.bytes)}</span>
                                 <span className="tj-nums">会话 {formatNumber(item.edge.flows)}</span>
                                 {item.edge.alert_count > 0 ? (
-                                  <span className="tj-nums text-cinnabar-500">涉警 {formatNumber(item.edge.alert_count)}</span>
+                                  <span className="tj-nums text-cinnabar-400">涉警 {formatNumber(item.edge.alert_count)}</span>
                                 ) : null}
                                 <span
                                   className={cn('inline-flex items-center gap-1', !item.probe.attributed && 'text-ink-4')}
@@ -713,15 +718,46 @@ export default function TopologyPage() {
                     </Button>
                   ) : null}
                   {selectedNode.ip ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={<Search size={13} aria-hidden />}
-                      onClick={() => navigate(`/search?q=${encodeURIComponent(`ip:${selectedNode.ip}`)}`)}
-                      className="w-full"
-                    >
-                      检索该 IP 的全流量
-                    </Button>
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<Search size={13} aria-hidden />}
+                        onClick={() => navigate(`/search?q=${encodeURIComponent(`ip:${selectedNode.ip}`)}`)}
+                        className="w-full"
+                      >
+                        检索该 IP 的全流量
+                      </Button>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="topology-node-alerts"
+                          onClick={() => navigate(drillSearchTarget('/alerts', selectedNode.ip!))}
+                          className="w-full"
+                        >
+                          检索相关告警
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          data-testid="topology-node-events"
+                          onClick={() => navigate(drillSearchTarget('/events', selectedNode.ip!))}
+                          className="w-full"
+                        >
+                          检索相关事件
+                        </Button>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="topology-node-assets"
+                        onClick={() => navigate(drillSearchTarget('/assets', selectedNode.ip!))}
+                        className="w-full"
+                      >
+                        按 IP 检索资产
+                      </Button>
+                    </>
                   ) : null}
                 </div>
               </div>
@@ -799,15 +835,37 @@ export default function TopologyPage() {
                         </Button>
                       ) : null}
                       {(s?.ip || t?.ip) ? (
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          iconRight={<ArrowRight size={13} aria-hidden />}
-                          onClick={() => navigate(`/search?q=${encodeURIComponent(`ip:${s?.ip || t?.ip || ''}`)}`)}
-                          className="w-full"
-                        >
-                          下钻该会话全流量
-                        </Button>
+                        <>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            iconRight={<ArrowRight size={13} aria-hidden />}
+                            onClick={() => navigate(`/search?q=${encodeURIComponent(`ip:${s?.ip || t?.ip || ''}`)}`)}
+                            className="w-full"
+                          >
+                            下钻该会话全流量
+                          </Button>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              data-testid="topology-edge-alerts"
+                              onClick={() => navigate(drillSearchTarget('/alerts', s?.ip || t?.ip || ''))}
+                              className="w-full"
+                            >
+                              按 IP 查告警
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              data-testid="topology-edge-events"
+                              onClick={() => navigate(drillSearchTarget('/events', s?.ip || t?.ip || ''))}
+                              className="w-full"
+                            >
+                              按 IP 查事件
+                            </Button>
+                          </div>
+                        </>
                       ) : null}
                     </div>
                   </div>
@@ -866,7 +924,7 @@ export default function TopologyPage() {
                             <span className="tj-nums text-ink-2">{formatBytes(item.edge.bytes)}</span>
                             <span className="tj-nums">会话 {formatNumber(item.edge.flows)}</span>
                             {item.edge.alert_count > 0 ? (
-                              <span className="tj-nums text-cinnabar-500">涉警 {formatNumber(item.edge.alert_count)}</span>
+                              <span className="tj-nums text-cinnabar-400">涉警 {formatNumber(item.edge.alert_count)}</span>
                             ) : null}
                             <span
                               className={cn('ml-auto inline-flex min-w-0 items-center gap-1', !item.probe.attributed && 'text-ink-4')}
@@ -922,7 +980,7 @@ export default function TopologyPage() {
                   >
                     <span className="h-1.5 w-1.5 shrink-0 rotate-45 rounded-[1px]" style={{ background: nodeAccent(n) }} aria-hidden />
                     <span className="max-w-[132px] truncate font-mono">{n.ip || n.label || n.id}</span>
-                    <span className="tj-nums shrink-0 font-mono text-[10px] text-cinnabar-500">{n.alert_count}</span>
+                    <span className="tj-nums shrink-0 font-mono text-[10px] text-cinnabar-400">{n.alert_count}</span>
                   </button>
                 ))}
               </div>
@@ -965,9 +1023,9 @@ export default function TopologyPage() {
                           <span className="tj-nums shrink-0 font-mono text-[11px] text-ink-1">{formatBytes(e.bytes)}</span>
                         </span>
                         <span className="flex items-center gap-2 text-[10px] text-ink-4">
-                          {e.app_protocol ? <span className="text-cyan-400/80">{e.app_protocol}</span> : null}
+                          {e.app_protocol ? <span className="text-cyan-400">{e.app_protocol}</span> : null}
                           <span>会话 {formatNumber(e.flows)}</span>
-                          {e.alert_count > 0 ? <span className="text-cinnabar-500">涉警 {e.alert_count}</span> : null}
+                          {e.alert_count > 0 ? <span className="text-cinnabar-400">涉警 {e.alert_count}</span> : null}
                         </span>
                       </button>
                     </li>

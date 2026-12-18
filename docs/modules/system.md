@@ -12,8 +12,8 @@
 | `system/schemas.py` | 请求体模型：`GeoIpCreateIn` / `GeoIpUpdateIn` / `GeoIpImportIn` / `GeoIpConfigIn` / `GeoIpSourceCreateIn` / `GeoIpSourceUpdateIn` / `GeoIpUpgradeIn` / `ConfirmationCreateIn` / `HostRebootIn` / `ServiceRestartIn`（`extra="forbid"`，布尔字段 `StrictBool`）。 |
 | `system/info.py` | `get_system_info`：`app/platform/host/features/limits/time` 汇总；`features` 反映 `demo_mode`、真实采集、`live_response`、`host_ops`、AI/播报/通知开关等能力。 |
 | `system/geoip.py` | GeoIP 记录 CRUD、CSV/JSON 导入导出、内存索引（最长前缀匹配）、启动种子（`geo.demo_seed_enabled`）；`lookup_ip` 优先级为数据库记录 > 在线升级数据集 > 内置库。 |
-| `system/geoip_data.py` | 溯澜 NDR GeoIP 内置离线库（DB-IP Lite，懒加载区间二分索引）+ 在线升级数据集管理：`status`/`config`/升级源 CRUD/`test`/`upgrade`/`rollback`、文件配置（`<data_dir>/geoip/`）、出站校验与下载限制、原子切换与回滚、自动更新调度任务 `system.geoip_auto_update`。不新增数据库表。 |
-| `system/data/geoip_builtin.csv.gz`、`system/data/geoip_countries.json`、`system/data/README.md` | 内置国家级区间库（DB-IP Lite 2026-12，CC BY 4.0，711,225 条有效区间）与国家名称/质心映射（250 个代码；缺失质心为 `null`）；来源、许可与精度边界见 `system/data/README.md`。 |
+| `system/geoip_data.py` | 溯澜 NDR GeoIP 内置离线库（DB-IP Lite，懒加载区间二分索引）+ 在线升级数据集管理：`status`/`config`/升级源 CRUD/`test`/`upgrade`/`rollback`、文件配置（`<data_dir>/geoip/`）、出站校验与下载限制、原子切换与回滚、自动更新调度任务 `system.geoip_auto_update`；另加载静态国家中文名/质心/主要城市参考目录（`country_name_zh`/`get_reference_catalog`），不写入查询数据库。不新增数据库表。 |
+| `system/data/geoip_builtin.csv.gz`、`system/data/geoip_countries.json`、`system/data/geoip_places.json`、`system/data/README.md` | 内置国家级区间库（DB-IP Lite 2026-12，CC BY 4.0，711,225 条有效区间）、250 个国家/地区名称（含 `name_zh`）/质心映射，以及 Natural Earth 1:10m 策展的 849 个主要城市参考点（覆盖 225 国）；来源、哈希、许可、空国家与精度边界见 `system/data/README.md`。 |
 | `system/services.py` | 服务状态列表（systemd/docker/进程探测）与重启；非 Linux/非托管为模拟，托管单元必须确认令牌。 |
 | `system/host.py` | 主机重启（环境变量 + 设置双重门禁 + 确认令牌）。 |
 | `system/hostops.py` | 底层命令封装：`validate_argv`（禁用 `\x00/\r/\n`、长度上限）、`run_command`（`shell=False` + argv 白名单调用）、`schedule_background`、`host_ops_available`（需 `NDR_HOST_OPS_ENABLED` 且 `host.ops_enabled`）。 |
@@ -67,12 +67,14 @@
 | DELETE | `/system/geoip/records/{id}` | admin | 204；写审计 `system.geoip.delete`。 |
 | POST | `/system/geoip/import` | admin | `{format:"csv" 或 "json", content (`≤5MB`), mode:"skip" 或 "upsert" (默认 skip)}` → 200 `{total, created, updated, skipped, failed, errors:[{line,message}]}`。CSV 表头 `cidr,country_code,country_name,region,city,latitude,longitude,asn,as_org`；JSON 为对象数组；逐行校验并收集错误；超过 5MB → 413 `PAYLOAD_TOO_LARGE`；写审计 `system.geoip.import`。 |
 | GET | `/system/geoip/export` | admin | `format=csv` 或 `format=json` 附件（`geoip_YYYYmmdd_HHMMSS.csv/.json`，`X-Export-Rows`；JSON 导出不含 `id`/`updated_at`，可直接回灌导入）；写审计 `system.geoip.export`。 |
-| GET | `/system/geoip/lookup?ip=` | viewer+ | 200 `{ip, matched, country_code?, country_name?, region?, city?, latitude?, longitude?, asn?, as_org?, cidr?, is_demo?, source?}`；非法 IP 422；未命中 `matched:false`。 |
+| GET | `/system/geoip/lookup?ip=` | viewer+ | 200 `{ip, matched, country_code?, country_name?, country_name_zh?, region?, city?, latitude?, longitude?, asn?, as_org?, cidr?, is_demo?, source?}`；`country_name_zh` 按命中国家代码补充，未知代码缺省/`null`；非法 IP 422；未命中 `matched:false`。 |
 | POST | `/system/geoip/reload` | admin | 清空并按当前库重建内存索引（表为空时按 `geo.demo_seed_enabled` 补演示种子）；200 `{reloaded:true, records, demo_records, duration_ms}`；写审计 `system.geoip.reload`。 |
 
 启动钩子 `on_startup`：按 `geo.demo_seed_enabled` 载入内置演示段（`is_demo=true, source="demo"`）并重建索引；种子/重建失败仅记日志不影响启动。
 
 查询优先级（t34 起）：数据库记录（手工 / demo）> 在线升级数据集（`source="upgrade"`）> 内置离线库（`source="builtin"`）。内置库仅提供国家级代码与质心近似坐标（无城市/ASN）；未命中返回 `matched:false`。新端点与升级流程见 `17`。
+
+静态参考目录（见 §17.5）：`GET /system/geoip/countries` 提供全部国家的中文显示名与策展城市点，供界面选择/展示；它不参与 IP 地点归属，IP `lookup` 不会因此把 `city` 填成参考城市。
 
 ## 6. 服务管理
 
@@ -187,6 +189,7 @@ t34 新增：`system.geoip.config.update`、`system.geoip.source.create|update|d
 | `backend/tests/domains/test_system_host_metrics.py` | 主机实时指标：权限（401/200 且不写审计）、参数边界 422、首采样与第二次采样（CPU/磁盘/网卡速率）、`include_processes`/`top_n`、传感器缺失降级、psutil 不可用降级、采集异常恢复、窗口切片与缓冲上限、并发安全、调度注册幂等与 `NDR_HOST_METRICS_SCHEDULER=0`、真实 psutil snapshot 结构。 |
 | `backend/tests/domains/test_system/test_geoip_data.py` | 内置库（DB-IP Lite）加载与 IPv4/IPv6/未命中/质心缺失查询；CSV/GZ/JSON 解析、表头与两列/重排格式、`ZZ` 跳过、区间重叠/非法代码/非法 IP/UTF-8/gzip 错误、大小与解压上限。 |
 | `backend/tests/domains/test_system/test_geoip_api.py` | 本地回环 mock HTTP 源（不联网）：status/权限矩阵、手工记录优先、config 校验与调度、源 CRUD/SSRF/默认源不可删、`test` 不改状态、升级成功原子切换/失败保留旧库/回滚、模板源当前月回退上月、重定向/SHA-256/格式/大小/运行时出站复验拒绝、自动更新 tick 与审计。 |
+| `backend/tests/domains/test_system/test_geoip_reference.py` | 静态国家/城市参考（6 项）：250 国均有中文名/质心、849 城来源哈希/结构/排序/空国家、缺文件或坏条目不拖垮国家/IP 查询、缓存副本隔离、`/geoip/countries` 权限与 status/lookup 中文名；不声称 IP 城市级定位。 |
 | `backend/tests/domains/test_system_online_upgrade.py` | 45 项确定性用例（临时 Ed25519 密钥 + 注入假 HTTP，不联网）：status/权限/features.online_upgrade、不可用原因（缺公钥/离线能力/非法源/私网/元数据）、默认源与覆盖、公钥格式、check 成功/缓存/审计、签名失败矩阵与编码、清单校验矩阵、版本策略（降级/已最新/更高 build）、架构选择与不匹配、确认令牌 428/422/复用、成功入队与离线作业详情复用、哈希/大小/清理、ZIP 与清单不一致/edition/产品、活跃作业与并发 409、SSRF/重定向、抓取失败/大小上限/超时、审计无敏感信息。 |
 
 运行：
@@ -252,11 +255,11 @@ python -m pytest tests/domains/test_system tests/domains/test_system_info_geoip.
 
 ### 17.1 内置库与数据来源
 
-- 文件：`backend/app/domains/system/data/geoip_builtin.csv.gz`（DB-IP IP to Country Lite **2026-12**，CC BY 4.0，署名 **IP Geolocation by DB-IP (https://db-ip.com)**）与 `data/geoip_countries.json`（250 个国家/地区代码的英文名与质心；质心由 Natural Earth 1:110m 最大多边形派生，缺失如 `SG` 为 `null`，不编造）。来源、许可、SHA-256 与格式详见 `backend/app/domains/system/data/README.md`。
+- 文件：`backend/app/domains/system/data/geoip_builtin.csv.gz`（DB-IP IP to Country Lite **2026-12**，CC BY 4.0，署名 **IP Geolocation by DB-IP (https://db-ip.com)**）与 `data/geoip_countries.json`（250 个国家/地区代码的英文名、中文显示名与质心；质心由 Natural Earth 1:110m 最大多边形派生，当前 250 条均有数值型坐标）。来源、许可、SHA-256 与格式详见 `backend/app/domains/system/data/README.md`。
 - 格式 `start_ip,end_ip,country_code`（无表头）：711,243 行 = IPv4 366,769 + IPv6 344,474；`ZZ` 共 18 行跳过，有效索引 **711,225** 条。版本常量 `BUILTIN_GEOIP_VERSION="2026-12"`。
 - 懒加载：首次查询时解析并构建 IPv4 `array('I')` 区间二分索引与 IPv6 整数对区间二分索引；进程内缓存，不写入数据库。
-- 精度边界：仅国家/地区级代码；`region/city/asn/as_org` 为 `null`；经纬度为国家级质心近似值（部分国家为 `null`）。未分配/保留/私网及未收录区间未命中。
-- 查询优先级：数据库 `geoip_records`（`manual`/`demo`，保留城市/ASN 等字段）> 在线升级数据集（`source="upgrade"`）> 内置库（`source="builtin"`）。响应字段保持不变：`{ip, matched, country_code, country_name, region, city, latitude, longitude, asn, as_org, cidr, is_demo, source}`。
+- 精度边界：仅国家/地区级代码；`region/city/asn/as_org` 为 `null`；经纬度为国家级质心近似值，`country_name_zh` 是中文显示名补充。未分配/保留/私网及未收录区间未命中。
+- 查询优先级：数据库 `geoip_records`（`manual`/`demo`，保留城市/ASN 等字段）> 在线升级数据集（`source="upgrade"`）> 内置库（`source="builtin"`）。响应字段加性扩展为 `{ip, matched, country_code, country_name, country_name_zh?, region, city, latitude, longitude, asn, as_org, cidr, is_demo, source}`：中文名只来自国家代码映射，未知代码缺省/`null`。静态 `geoip_places.json` 城市只供参考目录，不注入 IP 查询结果。
 
 ### 17.2 端点
 
@@ -286,6 +289,16 @@ python -m pytest tests/domains/test_system tests/domains/test_system_info_geoip.
 
 - 自动化测试全部使用本地回环 `ThreadingHTTPServer` mock（`backend/tests/domains/test_system/test_geoip_api.py`，通过 `conftest.py` 设置 `NDR_GEOIP_ALLOW_LOCAL=1`），**不访问公网**；`test_geoip_data.py` 覆盖内置库加载、解析器与错误路径。
 - 未验证边界：自动化测试不断言真实公网 DB-IP 月度源的实际下载与内容变化（仅在开发期可人工可选验证源可达性）；内置库为国家级近似，无城市/ASN 精度；JSON/CSV 解析以内存构建索引，超大真实数据集（>2M 条）会被拒绝。
+
+### 17.5 静态国家/城市参考目录（GeoIP 完整化）
+
+- 数据文件：`data/geoip_countries.json` 的 250 个代码均含 `name`、`name_zh`、`latitude`、`longitude`；`data/geoip_places.json` 为 Natural Earth 1:10m 人口地物策展的主要城市子集（`adm0cap=1 or worldcity=1 or scalerank<=3 or top-3 by pop_max per country`），排除南极科考站与源字段冲突记录 `ne_id=1159149391` 后 849 条、225 国、199 个首都。25 国/地区暂无城市点（`AI,AQ,BL,BQ,BV,CC,CX,GG,HM,IO,JE,MF,MS,NF,NR,NU,PM,PN,SH,SX,TF,TK,UM,VG,WF`），合法返回空 `cities=[]`，不编造。
+- 来源与许可证：Natural Earth Admin 0 Countries（质心）与 Populated Places（城市），公有领域；原始 1:10m GeoJSON 快照 SHA-256 `fd3fa867a320cbd5c5b6bb5bc550afeec2939fb2cef688e508007282a55ac42f`；中文名由产品既有显示映射补充（`XK` 科索沃）。详细字段、筛选、更新步骤与名称历史拼写说明见 `backend/app/domains/system/data/README.md`；DB-IP Lite 的 CC BY 4.0 署名仍保留。
+- `GET /system/geoip/countries`（viewer+）：200 `{country_count:250, countries_with_zh:250, place_count:849, countries_with_places:225, countries_without_places:[...], attribution, countries:[{country_code, country_name, country_name_zh, latitude, longitude, cities:[{country_code, name, name_ascii, region, latitude, longitude, capital, population}]}]}`；国家按代码、城市按首都/人口/名称稳定排序。每次返回独立副本。只读，无数据库/审计写入，不走在线更新，不新增设置与权限。
+- `GET /system/geoip/status` 的 `builtin.reference` 返回同一摘要（不含完整国家列表）；`GET /system/geoip/lookup` 的 `country_name_zh` 为加性字段（人工、升级、内置命中都补；`matched=false`/未知代码为空）。此为静态参考：**城市参考点不是 IP 城市定位**，不改变既有 `city/region/asn/as_org` 语义，不自动发现 IP 真正城市。前端国家/城市下拉可用该端点，空国家显示空态；后端本轮不改前端。
+- 读取稳健性：`geoip_places.json` 逐条校验代码、字符串、有限且不越界的经纬度、非负整数人口、布尔语义与 `schema=1`；文件缺失/损坏/任一非法条目则整份城市参考置空（告警、摘要零城市、接口不 500），不生成部分/伪造点；国家区间查询按原逻辑继续。不是运行时上游实时数据，不在请求中联网。
+- 测试：`test_geoip_reference.py` 6 项覆盖来源哈希/计数、结构/排序/冲突排除/无 `AQ`、缓存隔离、坏文件/缺文件、权限与查询中文名且不把参考城市写入 IP。改后内置库/API 36 项与参考 6 项实跑通过（开发机 Windows Python 3.14，`-B` 零 pyc）；未对其他地区/名称作官方现势性验证，坐标不是 IP 级实测位置。
+- 开发机性能复测（Windows Python 3.14，`-B`，单进程串行非隔离基准，不代表 SLA）：同机改前 20,000 次内置 `_dataset_lookup`（4 个 IPv4/IPv6 地址循环）386.1 ms / 19.30 µs 每次，改后 395.6 ms / 19.78 µs 每次，查询同量级；首次加载内置库另有 4,719.6 ms（历史基线 5,148 ms，受系统负载影响）。`get_reference_catalog` 首次（含加载 849 城与国家/中文映射）14.18 ms，200 次热调用均值 2.966 ms；仅开发期测量，不是生产容量承诺。
 
 ## 18. 系统内离线升级（T75 部署侧能力 + T74 后端 API）
 

@@ -5,7 +5,7 @@ import { useToastStore, type ToastItem, type ToastKind } from '@/stores/toast';
 
 const KIND_STYLE: Record<ToastKind, { border: string; icon: React.ReactNode; text: string }> = {
   success: { border: 'border-l-ok', icon: <CheckCircle2 size={16} className="text-ok" aria-hidden />, text: 'text-ink-1' },
-  error: { border: 'border-l-cinnabar-500', icon: <XCircle size={16} className="text-cinnabar-500" aria-hidden />, text: 'text-ink-1' },
+  error: { border: 'border-l-cinnabar-500', icon: <XCircle size={16} className="text-cinnabar-400" aria-hidden />, text: 'text-ink-1' },
   info: { border: 'border-l-cyan-500', icon: <Info size={16} className="text-cyan-400" aria-hidden />, text: 'text-ink-1' },
   warning: { border: 'border-l-gold-500', icon: <TriangleAlert size={16} className="text-gold-500" aria-hidden />, text: 'text-ink-1' },
 };

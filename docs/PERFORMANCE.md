@@ -25,7 +25,7 @@
 - 新增复合索引：
   - `alerts(first_seen,id)`、`iocs(last_seen,id)`、`recovered_files(first_seen,id)`
   - `flows(start_time,id)`、`dns_records(query_time,id)`、`tls_sessions(handshake_time,id)`、`log_entries(event_time,id)`
-- 保留既有单列/业务索引；T81 当时 `Base.metadata.tables` 为 60，未新增表，旧库无需重建表数据。**当前表数为 61**（2026-12-17 应用特征库新增 `app_signatures`，见 `CONTRACT_CHANGES.md` 与 `modules/signatures.md` §10；表数断言已同步 61）。
+- 保留既有单列/业务索引；T81 当时 `Base.metadata.tables` 为 60，未新增表，旧库无需重建表数据。**当前表数为 62**（2026-12-17 应用特征库新增 `app_signatures` 后为 61；2026-12-18 TTS 配置新增 `tts_config` 后为 62，见 `CONTRACT_CHANGES.md` 与 `TTS.md`；表数断言已同步 62）。
 - 迁移测试注入独立 `bind`，避免测试环境全局 engine 副作用。
 
 ### 2.2 仪表盘缓存与实时统计
@@ -38,7 +38,7 @@
 
 ### 2.3 检索与分页
 
-- 每个 scope 用 `SELECT model, count(*) OVER() FROM ... WHERE ... ORDER BY ... LIMIT ... OFFSET ...` 一次取得分页数据与过滤总数；首空页直接返回 0，仅越界 offset 回退到单独 COUNT。
+- 每个 scope 用**一条** SQL 取得分页数据与过滤总数：`SELECT model, (SELECT COUNT(*) FROM <model> WHERE <同一组过滤条件>) AS __scope_total FROM ... WHERE ... ORDER BY ... LIMIT ... OFFSET ...`（t6 起；过滤总数是不相关标量子查询，只计算一次，常见时间窗可仅索引扫描）。旧写法 `count(*) OVER()` 在 SQLite 上会先对窗口内全部匹配行（7M 级）建窗口再截断，已弃用，对比见 §9。首空页直接返回 0，仅越界 offset 回退到单独 COUNT。
 - `scope=all` 仍按每组独立查询，`degraded` 语义不变；LIKE 子串匹配和 `total` 聚合方式不变，不引入 FTS。
 - 时间过滤字段与索引对齐：flows `start_time`、dns `query_time`、tls `handshake_time`、files `first_seen`、logs `event_time`、alerts `first_seen`。
 
@@ -49,7 +49,7 @@
 
 ### 2.5 并发合并、响应压缩与后台检查（2026-12-17）
 
-- **快照 singleflight**：`dashboards/service.py:_singleflight` 在锁外合并同一缓存键的重叠重建请求：首个请求重建，其余等待并取得 `copy.deepcopy` 副本（互不污染）；leader 异常时等待方回退自行重建；单个等待上限 30s。顺序请求行为不变，realtime 仍绕过 TTL 缓存。
+- **快照 singleflight**：`dashboards/service.py:_singleflight` 在锁外合并同一缓存键的重叠重建请求：首个请求重建，其余等待并取得 `copy.deepcopy` 副本（互不污染）；leader 异常时等待方回退自行重建。等待上限由 `NDR_DASHBOARD_INFLIGHT_WAIT`（秒，默认 **120**，夹取 1–600，非法值回默认）配置——t6 起由固定 30s 放宽：真机 24h 长窗构建 >40s，旧上限会让等待方超时后各自重算，失去合并意义。顺序请求行为不变，realtime 仍绕过 TTL 缓存。
 - **响应压缩范围**：`ApiGZipMiddleware` 仅对 `/api/` 下的 JSON 响应启用 gzip，跳过 PCAP 下载、报告/备份下载路径（`/pcap`、`/reports/.../download`、`/backups/.../download`）以及非 API 静态资源，避免重复压缩大二进制流。
 - **地理弧线威胁优先**：`dashboards/service.py` 的 `/geo` 为弧线增加 `threat_level/alert_count/attack_types/alert_only`；威胁判定合并正向/反向告警对与两端点告警，仅告警无 Flow 的公网对也生成 `bytes=0/flows=0` 弧线，并按 威胁等级 → 严重级 → 流量 排序、截取 `MAX_GEO_ARCS`。
 - **新版本后台检查**：scheduler 任务 `online_upgrade_auto_check` 默认每 6 小时（初始延迟 20s）只读检查 Releases 并刷新进程内检查缓存，失败保留旧快照，绝不自动下载安装；前端轮询 `GET /system/upgrade/online/status` 展示更新提示。
@@ -96,7 +96,7 @@
 
 - `src/backend/tests/core/test_perf_indexes.py`：断言 60 张表不变的 T81 时点断言（当前新增 `app_signatures` 后已同步为 61 张），所有 perf 索引已声明，并模拟旧库删除索引后由迁移恢复。
 - `src/backend/tests/core/test_dashboard_cache_perf.py`：断言 `_db_stamp` 仅 1 条 UNION ALL（无 COUNT）、相对窗口缓存键一致而绝对窗口不一致、TTL 内缓存命中；realtime 不读 TTL 缓存但合并同键在途请求，并以 all-options key 隔离不同选项；威胁统计 SQL ≤2 条。
-- `src/backend/tests/search/test_search_performance.py`：断言单 scope 查询仅 1 条 SQL 且含 `count(*) OVER()`，`EXPLAIN QUERY PLAN` 显示使用时间索引而非全表扫描。
+- `src/backend/tests/search/test_search_performance.py`：断言单 scope 查询仅 1 条 SQL，包含相关标量子查询 `COUNT(*)` 与 `__scope_total`，且不再含 `COUNT(*) OVER`，`EXPLAIN QUERY PLAN` 显示使用时间索引而非全表扫描；`tests/search/test_search_facets_pushdown.py`（t6）断言 facets 单语句并与旧逐字段实现结果完全一致。
 
 预期对比（测试口径）：
 
@@ -105,7 +105,7 @@
 | `_db_stamp` SQL 条数 | 8 | 1 |
 | 相对窗口缓存命中 | 0（键含 now 边界） | TTL 内 builder 仅执行 1 次 |
 | `realtime_threat_stats` SQL 条数 | 6 | 2 |
-| 单 scope 搜索 SQL 条数 | 2（COUNT+SELECT） | 1（`count(*) OVER()`） |
+| 单 scope 搜索 SQL 条数 | 2（COUNT+SELECT） | 1（t3 `count(*) OVER()` → t6 改为不相关标量子查询，见 §9） |
 | 搜索时间过滤查询计划 | SCAN | `SEARCH flows USING INDEX ix_flows_start_time...` |
 | 表数量 | 60 | 60（T81 当时；当前 61，含 `app_signatures`） |
 
@@ -118,3 +118,171 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 - **告警统计只读标量列**：`/alerts/stats` 不再 `select(Alert)` 载入 evidence/tags 等大 JSON，仅投影聚合列；响应字段与语义不变。
 - **前端历史窗静默**：`ScreenLayout` 15s 软刷新跳过非 realtime 的 `screen` 查询，消除 24H overview 每 15s 重取；real-time 3s 轮询不变。
 - **验证边界**：本地回归（dashboard/cache/索引/告警统计/前端 typecheck+vitest+build）通过；真实主机耗时待 v1.0.12 升级后复验，不将本地合成数据结果视为生产 SLA。
+
+## 9. t17 大库长窗口快照与 7M 流量基准（2026-12-18）
+
+### 9.1 数据集与方法
+
+- 数据集：`src/scripts/bench_storage.py generate --fast-load` 生成的合成库 `output/bench/t6-storage/ndr.db`：**7,000,000 flows / 100,000 alerts / 2,000 assets**，seed 20261218，anchor `2026-12-17T18:00:00Z`，文件 4447.2 MB；flow `start_time` 实际跨度 `2026-12-16 12:01:09.983`–`2026-12-17 17:59:57.441`（UTC，约 30h）。
+- 环境：单台 Windows 开发机、Python 3.14.3、SQLite 3.50.4。合成数据的 IP 分布随机，不同 IP 对数量与真机（约 56 万对、695 万 24H flows）并不相同；**以下数字是同机同库的测量与前后对比，不是生产 SLA**，真机耗时须在升级后另行取证（只读）。
+- 工具：`src/scripts/bench_storage.py`（`run --cases … --case-timeout N`：超时用 SQLite interrupt 中断并记 `TIMEOUT>Ns`，不把超时/被吞掉的 degraded 结果当成功）；`output/bench/t6-storage/scan17.py`（sqlite3 直连扫描对照）；`output/bench/t6-storage/snap17_bench.py`（长窗口快照：冷请求占位 → 轮询构建完成 → 两次热请求；结果 `output/bench/t6-storage/snap17-results.json`）。
+
+### 9.2 根因（实测）
+
+- **traffic 24h**：旧同步路径走 `ix_flows_start_time` 取 12 列（id、src_ip、dst_ip、dst_port、protocol、app_protocol、direction、bytes_total、packets_total、start_time、src_asset_id、dst_asset_id）后在 Python 累加 → 约 680 万次随机回表。同一 24h 窗口（6,789,929 行）直接扫描对照：走索引逐行取 12 列 **474.41s**，`FROM flows NOT INDEXED` 全表顺序扫描 **27.78s（约 17×）**；`count(*)` 走索引 2.07s、全表 13.6s。原实现真机 45s 超时/60s 未完成，合成库 >7.5 分钟未完成被中止。
+- **geo 24h**：SQLite 默认计划选 `ix_flows_src_dst` 做 2-key 分组（真机 t6 实测 >250s）；强制 `INDEXED BY ix_flows_geo_cover` 覆盖索引聚合真机 t6 实测 14.78s（覆盖索引全扫 1.87s 为下限参照）。
+- **topology 24h**：5-key 分组约 66.6 万组；强制覆盖索引聚合真机 t6 实测 24.48s。合成库构建耗时 70.3s、峰值工作集约 1.34 GB，主要来自分组后的 Python 逐 IP 对累积（约 56 万对，每对 3 个 Counter + 首见字典）。快照把这段成本移出请求线程，但后台内存峰值在生产仍需观察。
+
+### 9.3 实现（默认开启，本地快照，无新依赖）
+
+- 新模块 `app/domains/dashboards/long_snapshots.py`：本地 JSON 快照 `<data_dir>/dashboard_snapshots/<sha1(key)>.json`（`key/payload/computed_at/duration_ms`）+ 进程内最多 64 条的热副本；`request_refresh` 每 key 同时只跑一个后台 daemon 线程，线程内使用独立 `SessionLocal()`，结束后必关闭。
+- 仅当端点属于 `traffic/geo/topology`、命名窗口 ≥ `NDR_DASHBOARD_SNAPSHOT_MIN_WINDOW`（默认 86400s）、`max(flows.id) ≥ NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS`（默认 100000，用最大 id 作规模的廉价近似而非 `count(*)`）、`NDR_DASHBOARD_CACHE_TTL>0` 且未被 `NDR_DASHBOARD_SNAPSHOT=0` 关闭时进入 `_cached_long`；小库、realtime、1h/6h、显式 `start/end`（custom）仍走原有同步路径，保持读己之写。
+- 状态机：快照新鲜（年龄 ≤ `NDR_DASHBOARD_SNAPSHOT_TTL`，默认 300s）→ 直接返回深拷贝且 `snapshot_age_ms`；过期 → 仍先返回旧快照并附 `snapshot_stale: true`，同时触发一次后台重建；无快照 → 启动重建并最多等待 `NDR_DASHBOARD_SNAPSHOT_WAIT`（默认 8s，夹取 0–60），仍未完成则返回 `degraded: true` + `computing: true` 的既有形状空占位；后台失败记录 `last_error` 并进入 `NDR_DASHBOARD_SNAPSHOT_ERROR_COOLDOWN`（默认 30s）冷却，期间该 key 不再启动重建；`_cached_long` 自身抛异常时 `_cached` 回退同步 builder。
+- 查询改造：geo/topology 分组聚合适配为参数化文本 SQL 并 `INDEXED BY ix_flows_geo_cover / ix_flows_topology_cover`（旧库缺索引时捕获 `OperationalError` 回退原 ORM 语句）；traffic 后台重建使用 `_TRAFFIC_FLOW_SQL`（`NOT INDEXED` 顺序扫描 12 列），同步/小库/custom 窗口仍用原 ORM 语句。agg 语义（top-N 并列、首见顺序、告警计数）与原实现一致。
+- 启动预热：`main.py` lifespan 调 `warm_long_window_snapshots()`，对满足门槛的 24h 快照在后台触发一次构建（不阻塞启动），避免升级后首访才冷启动；预热按 traffic→geo→topology **串行**进行（等上一个构建离开 `_BUILDING` 再启动下一个），避免启动时三个数百万行聚合并发抬高内存峰值与 I/O 争用。响应结构只新增 `snapshot_age_ms` / `snapshot_stale` / `computing`（仅在相应状态出现），未改既有键。
+
+### 9.4 合成库 7M 结果（2026-12-18 04:38–04:42，串行，独占本机）
+
+| 端点（24h，相对窗口） | 改造前 | 冷请求（无快照，等待上限 8s） | 后台重建 | 命中快照 warm / warm2 |
+|---|---|---|---|---|
+| traffic | 同步 >7.5 分钟被中止（真机 >45s 超时）；索引回表 474.41s 仅取数 | 8151.99 ms，返回 computing 占位 | 140.72 s（wall 141.37 s） | 1.18 ms / 0.43 ms |
+| geo | 真机默认计划 >250s；强制覆盖索引 14.78s（真机） | 8008.97 ms，返回 computing 占位 | 34.59 s（wall 34.63 s） | 4.98 ms / 4.94 ms |
+| topology | 真机覆盖索引分组 24.48s，之后还有同步 Python 逐对累积 | 8005.11 ms，返回 computing 占位 | 70.34 s（wall 70.84 s） | 5.58 ms / 5.33 ms |
+
+- 冷请求的 ~8s 是 `NDR_DASHBOARD_SNAPSHOT_WAIT` 默认上限，不是构建耗时；8s 后接口返回降级占位，后台继续构建，完成后下一次请求命中。
+- 快照大小：traffic 6.4 KB、geo 100.9 KB、topology 81.4 KB。快照落盘条目与热响应在去除滚动字段（start/end/generated_at/snapshot_age_ms/snapshot_stale/computing/bucket）后，SHA-256 前 16 位一致（snapshot_digest == warm_digest，3/3）。
+- 小库 smoke（30k flows）快照路径与同步 ORM 路径的结果 digest 一致（traffic 6c8e26d3d29ca5b0、geo b8a918f1e1e3e3e0、topology ef6ba77efbfbdb75），与改造前 smoke-after 基准的 digest 相同。
+- 回归测试：`src/backend/tests/core/test_dashboard_long_snapshots.py`（9 项：key 归一化/隔离、eligibility、占位形状、落盘/损坏文件/错 key、single-flight 与失败冷却、新鲜→过期→重建、覆盖索引 SQL 与坏索引回退、traffic NOT INDEXED 快照与同步结果汇总一致、关闭开关）及原有 dashboard/cache/索引回归全部通过。`tests/core/test_dashboard_query_pushdown.py` 中 topology 的 SQL 形状断言已按 t17 的参数化覆盖索引 SQL 调整（仍断言 1 条 flow GROUP BY + 1 条 alert GROUP BY）。
+
+### 9.5 未解边界
+
+- 关键字 `q` 搜索对 flows 的文本列是 `CAST(... AS TEXT) LIKE %...%` 全表匹配，无索引可用，7M 行仍很慢；不在本轮范围，未验证其耗时不得视为已修复。
+- 显式 `start/end`（custom 窗口）以及 1h/6h 仍同步构建：在大库上若落在大部分数据区间，仍可能慢；快照只覆盖命名 ≥24h 窗口。
+- 后台重建峰值内存（topology 合成库约 1.34 GB）未做流式改造；低内存主机需观察 OOM 风险。快照实现是单进程本地文件 + 进程内 single-flight，不跨 worker/多机协调（每个进程各自重建、最后写入者覆盖文件）；多进程部署与真正的 TSDB/Kafka 演进见 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
+- 本轮所有耗时均为本地合成库测量；真机 v1.0.12 的 700 万+ flows 表现需在升级后只读复验，不能由本地合成结果外推为生产 SLA。
+
+## 10. t18 并发读、后台写入与采集锁隔离（2026-12-18）
+
+### 10.1 真机现象与代码层面根因
+
+- **真机只读证据（v1.0.12；队长采集，本轮未重新登录真机）**：并发 24H 重查询期间出现 `database is locked`（`UPDATE flows SET metadata…` 应用识别失败）；同时采集健康为 `degraded`、`ready=false`、`reason=packets_stale`，`recent_packets=0`，`packets/bytes` 冻结在 702539/1002079868 超过 2 分钟，而任务仍 `running`、`runner_alive=true`；停止重查询后计数恢复（716734→727372，9.1s）。期间 DB 延迟 0.4→41ms，并伴随 ws-ticket 500（后者属 t19）。
+- **采集写入阻塞收包**：旧 `_run_live` 在收包循环内同步调用 `_process_task`，锁重试仅 4 次线性等待；锁持续时重试耗尽 → 本块失败甚至任务被标失败，或循环卡在数据库写里，`_live_record` 不再推进，健康探测因 `recent_packets=0` 误判为 `packets_stale`（runner 线程其实仍活着）。
+- **后台事件处理器跨阶段持有一个长事务**：`EventBus` 是单 daemon 线程顺序分发；旧 `orchestrator._handle_flow_event` 在同一个 `Session` 中先做 IDS 写入并 commit，再做应用识别写入。SQLite 单写者下，长读快照/其他写者竞争使 `busy_timeout` 到期时抛锁错；应用识别失败触发 `rollback` 并记录 `database is locked`。告警关联（`incidents.handle_alert_event` / `sweep_rules`）在单会话内逐条规则处理，一条规则失败或长事务会拖住后续规则（且原代码从标量查询取 `.id` 导致 AttributeError 被吞）。
+- **归因边界**：以上是对源码与真机日志的机制归因，未在真机抓 SQLite 锁等待栈；SQLite WAL 允许读写并发，并非“任何读都会阻塞写”，但只有一个写者，长读快照、checkpoint 与并发写者会使写事务等待 `busy_timeout`。因此本轮把「收包路径与数据库解耦」「后台每个阶段短事务 + 独立重试」作为低风险默认修复，未更换数据库。
+
+### 10.2 已落地改动（默认开启，无新表/新依赖/迁移）
+
+- **实时采集写队列**（`app/domains/capture/service.py`）：新增 `_LiveChunkWriter`（`queue.Queue` 有界内存队列 + daemon 线程 `ndr-capture-writer-{task_id}`）。`_run_live` 收包循环只做 BPF 过滤、`_live_record` 遥测与入队；数据库写全部在后台线程。后台遇到 `is_locked_error` 在同一块上无限重试（新会话；退避 `min(2.0, 0.25*2**(attempt-1))`，attempt 封顶 4），块内全部写入仍在一次 `_process_task` 事务内，锁错经嵌套 savepoint 向上抛出并整块回滚重试，不丢半块、不重复提交。非锁异常只记日志并丢该块（`dropped_chunks`）。队列满时 `submit` 立即返回、丢弃最旧未写块（`shed_chunks`，warning 日志），不会阻塞收包。任务收尾/失败路径的 `finalize_status`/`_fail_task`/`_load_task_config` 也用独立会话的 `_retry_on_lock`（6/4/6 次尝试）。
+- **配置**：`NDR_CAPTURE_WRITE_QUEUE_CHUNKS`（默认 512，夹取 1–8192）、`NDR_CAPTURE_WRITE_DRAIN_SECONDS`（默认 30，夹取 0–600）；`writer.finish()` 超时返回 False 时 daemon 线程继续在后台提交，`finally` 不会丢下尚未关闭的线程。表见 [DEPLOYMENT.md](DEPLOYMENT.md) §6，排障见 [OPERATIONS.md](OPERATIONS.md) §8.4。
+- **事件处理拆分**（`app/domains/detection/orchestrator.py`）：`_retry_on_lock`（仅锁错，最多 4 次尝试，线性退避 `0.25*(attempt+1)`）包裹独立的新会话步骤：`_flow_ids_once`、`_flow_apps_once`、`_dns_ids_once`、`_tls_ids_once`、`_file_av_once`。flow 的 IDS 告警先独立提交；应用识别在另一个短事务与重试周期中进行，失败只记日志，不再回滚已提交告警。所有步骤用完重试或非锁异常时记录异常并放弃该事件（总线无重放）。
+- **告警关联逐规则隔离**（`app/domains/incidents/service.py`）：`handle_alert_event`/`sweep_rules` 先取启用规则 ID 快照（修正 `int(rid)` 取值），随后每条规则用独立 `session_scope` 重读 Alert/规则、跳过已关联/误报/已禁用项、各自提交；单条规则失败只回滚自身，后续规则继续。`sweep` 的 `now` 在循环前统一取值。
+- **行为保持**：以上只围绕默认 SQLite 路径的锁争用与事务边界；不改变流程/告警数据契约，不引入 Redis/TSDB/Kafka 依赖。`app/core/events.py` 仍为单分发线程、队列满丢最旧的进程内 EventBus。
+
+### 10.3 测试与 7M 库写锁压测（本机 Windows / SQLite 3.50.4 / 合成库）
+
+- **定向回归**（cwd `src/backend`，`python -B -m pytest -o addopts="" …`）：新增 `tests/domains/test_capture_write_decoupling.py`（8）、`tests/domains/test_background_write_isolation.py`（5），连同 `tests/domains/test_analytics_lock_retry.py`（3）共 **16 passed**（35.68s）。覆盖：写线程在首块被阻塞时遥测仍累计 460 个包；注入 7 次锁错后三块按序提交且无重复/无丢块；队列满丢最旧（shed 2）但 submit 不阻塞；非锁错误只丢当前块；真实 `BEGIN IMMEDIATE` 持有 1.2s 期间后台重试并最终提交；flow IDS/应用识别/文件 AV 分别用全新会话重试；应用识别失败不影响 IDS 回滚；告警规则每条独立提交且失败不拖累后续（3 规则中 1 条失败仍提交余下规则）。
+- **更大定向集**：`tests/detection tests/incidents tests/soc/test_incidents.py tests/soc/test_correlation.py` → **107 passed**（205.32s）。修复测试竞态与重跑定稿后，`tests/capture tests/domains/test_capture.py tests/domains/test_capture_write_decoupling.py tests/domains/test_background_write_isolation.py tests/domains/test_analytics_lock_retry.py` → **331 passed, 2 warnings, EXIT=0**（230.33s，日志 `output/bench/t6-storage/t18-final-tests.log`）。此前该 capture 集曾为 312 passed / 3 failed，重跑为 315 passed（226.79s）。3 个失败中 2 个是表总数断言 61→62：队友 TTS 新表 `tts_config` 导致，属 backend-system/t11 范围（最终复跑已无该失败，本轮未改其模型/断言）；1 个“偶发”已定位为测试只等第 16 条 `flow.created` 就断言同批 dns/tls/file/status 已到，而 `_persist_flow` 先发布 `flow.created`、EventBus 异步顺序消费。已只改测试为等整批事件到齐（含对应 `capture.status completed`）再做精确计数断言，修复后单测连跑两次通过（27.25s / 26.30s），最终整集 331 通过；产品发布顺序未改（`flow.created` 需先携带 flow id）。
+- **7M 写锁压测**（`output/bench/t6-storage/stress18.py`，在 `ndr.db` 的副本 `t18-stress.db`（4,447,211,520 字节，7,000,000 flows）上；第一次结果已另存为 `stress18-run1-results.json`，对应 `stress18.log`，`stress18-results.json` 被第二次独立复跑覆盖）：一个独立 sqlite3 连接 `BEGIN IMMEDIATE` 持续持有写锁 **33.0s**，同时只读连接反复做全表计数扫描，使用真实 `_LiveChunkWriter` 与真实 `session_scope` 提交（每块仅做一个真实 ORM UPDATE：`packets_captured += len(packets)`、`flows_parsed += 1`，未跑完整报文解析器）。800 块×5 包，每 10ms 提交一块。第一次运行：
+
+| 指标 | 结果 |
+|---|---|
+| `submit` 延迟（800 块，锁持有期间） | p50 0.0536 ms / p99 0.1234 ms / max 0.6474 ms，总 8.378 s；提交结束时队列积压 799 块、已写入 0 |
+| 锁释放后最终写入 | committed 800、dropped 0、shed 0、lock_retries 1；`packets_final=4000`、`flows_final=800`、`drained=true`（`drain_elapsed_s=26.037`），`parity_ok=true` |
+| 并发只读（7 次全表 `COUNT(*)` 过滤扫描） | 4906.1–5787.4 ms，0 错误（`last_rows=751073`），不是 24H 聚合页查询 |
+| 全程墙钟 | 37.1 s；原始 `ndr.db` 未改动 |
+
+- **独立复跑（退出码 0）**：`python -B output/bench/t6-storage/stress18.py 1> output/bench/t6-storage/stress18-run2.out 2> output/bench/t6-storage/stress18-run2.err` → `EXIT=0`（stderr 仍含预期的重试 warning 文本），`task_id=2`。结果与第一次同量级：submit p50 0.0474 ms / p99 0.1238 ms / max 0.299 ms，总 8.387 s；committed 800 / dropped 0 / shed 0 / lock_retries 1；`packets_final=4000`、`flows_final=800`、`drained=true`、`drain_elapsed_s=26.705`、`parity_ok=true`；并发只读 8 次全表扫描 4385.9–5347.5 ms、0 错误；wall 39.3 s。两次均满足 4000 包 / 800 个 flow 计数的写入对账，原始 `ndr.db` 未改动。
+
+### 10.4 未验证边界与剩余风险
+
+- **未在真实主机升级复测**：上述是本机合成库 + 模拟持锁的验证，不是真机负载的 SLA。真机 v1.0.12 的 `packets_stale`/`database is locked` 是否消除，须在升级后以并发 24H 查询 + 实时采集 + `/health` `recent_packets`/`packets_captured` 只读复验；本轮不声称真机问题已验收。
+- **有界缓冲的代价**：队列满会丢最旧未写块（仅日志 + 内存计数，尚无 API 字段）；`finish()` 超时后后台 daemon 线程可能晚于任务 `completed/stopped` 状态继续写入，进程退出会丢内存中剩余块。队列不跨进程、不持久化，断电容错仍依赖已提交事务；未做磁盘 spool/outbox。
+- **重试不是无限保证**：采集写线程仅对锁错无限重试；非锁错误丢当前块。事件总线处理器最多 4 次尝试，耗尽后该事件丢失（只记日志；EventBus 本身无重放）；应用识别失败不再回滚 IDS 告警，但该 flow 的 metadata 可能暂缺。其他周期任务/审计/分析写者仍各自直接写 SQLite，本轮未统一为单写队列；多 worker/多实例对同一 SQLite 的竞争同样未验证。
+- **测试边界**：本轮未重跑全量 backend pytest（t17 时全量 5 失败分别属 https 证书与 ws 4401 用例，分别由 backend-system 与 t19 跟踪）；本轮最终通过的是上述定向集（capture 331 + detection/incidents/correlation 107），不等于全量后端。此前表总数 61→62 的外部失败属 TTS 表（t11），未改其模型或断言，最终复跑已无该失败。
+
+## 11. t19 WebSocket 一次性票据与首个握手（2026-12-18）
+
+### 11.1 现象与两个独立根因
+
+- **真机只读证据（v1.0.12；队长采集，本轮未直连真机）**：并发 24H 重查询造成 SQLite 写锁期间，实时地理页重取 ws-ticket 9 次失败、端点返回 HTTP 500，浏览器陷入重连循环。这与 t18 的锁争用叠加，但发生在另一条热路径：一次性票据签发。
+- **根因 A（票据签发写库）**：旧实现 `POST /api/v1/auth/ws-ticket` 在请求内 INSERT 新 `ws_tickets` 行并与审计写同一请求事务；数据库被其他写者锁住时，INSERT/commit 会等待 SQLite `busy_timeout=30s`，然后以 OperationalError 变成 HTTP 500。票据只需存活 30 秒且单次使用，无需为它等待持久写锁。
+- **根因 B（首个 WS 握手冷启动）**：全量回归中首个真实 uvicorn 原始 WS 升级在 5s 读超时内等不到 101。临时 ASGI 探针显示请求进入后约 5s 纯 CPU 才调用 receive/accept，进程 CPU 时间同期增加约 7s；对主线程采样得到 `_IncludedRouter.effective_candidates → _build_effective_context → from_api_route → _populate_api_route_state → get_dependant → create_model_field → pydantic __init__`。本机 FastAPI 0.162.0 在首次路径匹配时惰性构建各已包含路由的 effective context；旧 `app/main.py` 把 `/api/v1/ws` 注册在健康检查与全部业务路由**之后**，于是第一个 WS 请求替所有 REST 路由构建依赖/模型，阻塞事件循环 7–8s；后续请求走缓存所以变快。不是票据校验逻辑，也不是机器负载。
+- **根因 B 修复后的真实 uvicorn 探针（新库、warning 日志级别、原始 socket 握手四次）**：无 ticket → 101 于 **0.01s**；`?ticket=invalid-probe` → **0.00s**；随后无 ticket → **0.14s**；非法 ticket → **0.26s**，均先 101 再由应用关闭；脚本退出 0。（trace 级探针自身打印大量日志仍会放大首连到约 2.28s，不作为生产日志级别的时延。）
+
+### 11.2 已落地改动（无新依赖/新表/迁移，默认开启）
+
+- **路由前置**（`src/backend/app/main.py`）：把 WS 路由器在 `register_exception_handlers(app)` 之后、健康检查与域路由加载之前注册，移除列表尾部旧注册。鉴权、close 4401、订阅 scopes 与路径均未改变；先匹配到的仍是唯一 `/api/v1/ws` 路由。该改动只证明缩短首个 WS 路径，不声称其它 REST 首请求或全服务冷启动已整体优化。
+- **进程内票据存储**（`src/backend/app/core/ws_tickets.py`）：`OrderedDict[token_hash, _Entry]` 受 `threading.Lock` 保护，保存 payload 副本与单调时钟过期点；`issue_ticket` 仅生成随机票据并入内存，`consume_ticket` 在同一锁内原子 pop（重放/未知/非法/超长输入返回 None），TTL 30s；`NDR_WS_TICKET_MAX_ENTRIES` 默认 10000（夹取 1–200000，非法值回默认），满时先清除已过期项，再淘汰最久未消费的票据并累计 `evicted`，首次及每 1000 次淘汰写 warning。
+- **签发与审计分离**（`src/backend/app/domains/auth/service.py`）：`create_ws_ticket` 先写内存票据，再尽力写一条 `auth.ws_ticket` 审计；SQLite 连接在该函数内临时设 `PRAGMA busy_timeout=50ms`，finally 恢复先前值再 commit/close。正常无锁保留审计；锁等待或非锁异常时回滚并 warning（`ws ticket issued but audit ... skipped: database is busy` 等），仍返回 201 和票据。`consume_ws_ticket` 不再从数据库消费；沿用数据库 `WsTicket` 表只为模式兼容，不写新票据。
+- **握手校验不变**：消费内存票据后仍从数据库读取 User/API Token，核验 active、角色、`token_version`、API Token 状态与 access 到期，再建连和周期复核；只是票据写入离开数据库热路径，并非所有鉴权不再依赖数据库。
+- **健康诊断**：`GET /api/v1/health` 的 `components.websocket.server.ticket_store` 返回 `{backend:"memory", ttl_seconds:30, max_entries, outstanding, issued, consumed, expired, evicted}`，全部为非敏感进程内计数，无票据明文/摘要，重启归零。
+
+### 11.3 本机验证证据
+
+| 验证 | 结果 |
+|---|---|
+| 真实 uvicorn 原始握手探针（warning 级） | 见 §11.1：首次 101 0.01s，脚本退出 0；输出在 `output/bench/t6-storage/diag_ws_reorder_warn.out` |
+| 最终 WS 定向回归（`tests/core/test_ws.py`、`tests/core/test_ws_ticket_resilience.py`、`tests/security/test_ws_and_auth.py`、`tests/security/test_ws_server_upgrade.py`） | **27 passed, 2 warnings in 74.56s**，EXIT=0；此前首例超时的 `test_raw_upgrade_without_valid_ticket_closes_4401` 本轮该用例 call **1.44s**（未放宽断言/超时） |
+| 写锁下签发+握手（`test_ticket_issue_and_ws_handshake_survive_sqlite_write_lock`） | 另用独立 sqlite3 连接 `BEGIN IMMEDIATE` 持写锁：ws-ticket 返回 201，断言签发段 **<8.0s**，同期审计被跳过；锁释放前仍可用该票据连接、ping 得 pong；释放后新签发恢复写审计。单独运行 1 passed（21.51s，用例 call 13.42s 包含签发、WS 握手/ping 与清理，不是单次 POST 时延） |
+| 其他票据单测 | 8/8 通过：原子单次消费、返回 payload 拷贝、TTL/计数、容量淘汰与环境夹取、8 线程并发仅 1 胜者、非正 TTL 拒绝、正常审计落库且不存票据明文、异常后恢复池连接 busy_timeout |
+
+### 11.4 未验证边界与剩余风险
+
+- **未真机复验**：没有在生产主机升级后并发 24H 查询下实测 ws-ticket 201 时延与浏览器重连；上述为真实 uvicorn 的本机探针、SQLite 独立持锁用例与 TestClient 定向测试，不是生产 SLA。
+- **单进程限制**：票据、计数与淘汰都是进程内状态，只支持默认单 uvicorn worker；多 worker 时票据不能跨进程消费，多实例/Redis 共享票据**未实现**。重启/崩溃使未消费票据提前失效（30s TTL 内客户端重取）；容量不足或调小上限会淘汰旧票据并导致 4401，健康计数可辅助定位。
+- **审计可能缺失**：锁期间签发成功但审计被跳过，warning 与审计缺口是预期降级，不应据此重试签发刷接口；没有持久 ticket outbox，也不能用数据库里的旧 `ws_tickets` 行恢复。
+- **握手仍读库**：极端数据库/连接池不可用时，握手用户/API Token 校验与后续建连仍可能失败；本轮只移除了签发时的票据 INSERT 及其锁等待，不保证所有鉴权路径独立于数据库。
+- **冷启动边界**：仅基准化并修复首个 WS 路径；其它 REST 路由首次命中、整体应用启动、主机反代 TLS 延迟未测。探针 trace 日志级别不代表生产；升级后用 warning/info 级日志复测。
+- **测试范围**：最终通过的是上述 WS 定向 27 例（以及各任务定向集），本轮不等同全量 backend pytest；全量收尾由 t6 在相关改动稳定后运行。两个 warning 为既有的 Starlette/httpx 弃用提示与 logs/parser.py 原始字符串 SyntaxWarning，不是本任务改动。
+
+## 12. t6 合成库搜索基准与优化边界（2026-12-18）
+
+### 12.1 数据、方法与口径
+
+- 数据集与环境同 §9.1：`output/bench/t6-storage/ndr.db`，7,000,000 flows / 100,000 alerts / 2,000 assets，seed 20261218，anchor `2026-12-17T18:00:00Z`，文件 4447.2 MB；本机 Windows、Python 3.14.3、SQLite 3.50.4，单进程串行、`NDR_DASHBOARD_CACHE_TTL=0`、`NDR_CACHE_BACKEND=memory`、repeat=1。24h 窗口 `[2026-12-16T18:00:00Z, 2026-12-17T18:00:00Z)`（约 679 万行）。单样本、合成数据，不是生产 SLA，也不是真机复测。
+- 工具：`src/scripts/bench_storage.py run --db output/bench/t6-storage/ndr.db …`。`--legacy` 只把搜索实现切回旧 SQL（facets 为逐字段 6 条 GROUP BY；单 scope 的 total 为 `count(*) OVER ()`），其余路径相同。`--case-timeout` 用 SQLite interrupt 中断并丢弃部分结果，报告 `TIMEOUT>Ns` 与 `result_digest:null`；超时不记成功，也不把 SQL 语句计数当成功样本。被中断语句可能在 stderr 打 traceback，这是超时取证的一部分。
+
+### 12.2 已落地的低风险查询与缓存改动
+
+- `/search/facets`：flows 的 6 个分面字段由 6 条独立 GROUP BY 合并为一条 CTE + `UNION ALL` + `row_number()` top-10；仍逐字段返回相同的 top-10 与并列排序（count 降序、值文本升序）。
+- 单 scope 检索：`total` 由 `count(*) OVER()`（物化全部匹配行）改为同条件的不相关标量子查询，分页只取一页；排序、offset/limit 与 total 含义不变。多 scope（`scope=all`）仍每个 scope 各一条查询，共 7 条。
+- 仪表盘缓存：可选 Redis L2 快照缓存（默认 `memory`，fail-open，不增加默认依赖）；同一快照的并发等待上限由固定 30s 改为 `NDR_DASHBOARD_INFLIGHT_WAIT` 默认 120s。配置、降级矩阵与 TSDB/Kafka 评估见 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)；默认仍为 SQLite，无新表、无新默认依赖。
+- t17/t18/t19 同轮后续落地与验证：大库长窗口快照（§9）、读写/采集锁隔离（§10）、ws-ticket 内存化与首个 WS 握手（§11）。本节只主张 t6 搜索基线与上述查询/缓存改动的结果，不把后续任务当成本任务前后对比。
+
+### 12.3 smoke（30k flows / 300 alerts / 50 assets）前后对比
+
+| 用例 | legacy (ms) | 当前 (ms) | SQL/次 legacy→当前 | 结果 digest（相同） |
+|---|---:|---:|---|---|
+| traffic_24h | 1538.80 | 1480.32 | 2→2 | 6c8e26d3d29ca5b0 |
+| geo_24h | 5533.05 | 5287.54 | 5→5 | b8a918f1e1e3e3e0 |
+| topology_24h | 299.12 | 302.39 | 4→4 | ef6ba77efbfbdb75 |
+| alerts_stats_24h | 9.13 | 9.69 | 1→1 | d4e12302f035b8de |
+| search_facets_flows_24h | 1007.81 | 1010.63 | 6→1 | 40188eeef460ff73 |
+| search_facets_flows_q（TLS） | 4726.74 | 4653.41 | 6→1 | a9e08798f3a892e8 |
+| search_default_all_24h | 1023.79 | 57.93（-94.3%） | 7→7 | c7df9f1fb14e3af7 |
+| search_flows_page2 | 1120.22 | 9.09（-99.2%） | 1→1 | 83dff0c4c25e4394 |
+
+- 证据：`output/bench/t6-storage/smoke-before.json`（legacy）与 `smoke-after.json`（当前）；8/8 用例 digest 相同（`compare` 全部 equal）。小库上 facets 的墙钟差异是噪声，不能据此宣称分面加速；可确认的是 SQL 次数 6→1 与分面输出逐项一致。
+
+### 12.4 7M flows / 100k alerts 的 24h 前后结果（本轮 attempt 2 重测）
+
+| 用例 | legacy (ms) | 当前 (ms) | 当前 SQL/次 | 结果 |
+|---|---:|---:|---:|---|
+| search_flows_page2 | `TIMEOUT>300.0s`（median 300121.26） | 2583.70 | 1 | digest c93f7755e49efb1a |
+| search_default_all_24h | `TIMEOUT>180.0s`（median 182516.05） | 2533.53 | 7 | digest 29bf27809f56f4c0 |
+| search_facets_flows_24h | `TIMEOUT>420.0s`（median 420026.12） | `TIMEOUT>420.0s`（median 420187.52） | 未完成（0 成功样本） | 两边均无 digest，部分结果已丢弃 |
+
+- 证据文件（`output/bench/t6-storage/`）：`before-page2-a2.json`、`after-page2-a2.json`、`before-default-a2.json`、`after-default-a2.json`、`before-facets-a2.json`/`before-facets.json`、`after-facets-a2.json` 及同名 `.log`/`.err`。超时用例的 median 含中断返回延迟，应读作「至少超过超时阈值」，不能当作完整执行时间；以 180s/300s 阈值对比当前成功耗时，分别至少约 71×/116× 的吞吐差（单样本，仅此合成库）。
+- **分面未解决的边界**：当前实现已从 6 条 SQL 降为 1 条，但该 7M 随机高基数合成库上完整 24h 的 6 字段 top-10 仍在 420s 内未完成，旧实现同样超时，因此**大库完整分面没有可证实的墙钟收益**。`after-facets-a2.err` 的 traceback 显示被中断的正是新 CTE 单语句（SQL 计数 0 是因为超时不记成功样本），不是降级成功结果。本轮不把 facets 标为已修复；根因是大表多高基数维度 GROUP BY 的计算量，不是单纯语句往返次数。后续可选方向（未实现）是按数据量/端点降级为异步任务 + 结果缓存，或在再评估条件触发后引入列式/时序聚合，须另行验收。
+- **其他边界**：7M 的 `search_facets_flows_q`（含 `q` 的关键字 LIKE）未完整测；flows 文本列 LIKE 无可用索引，本轮未声称解决。`alerts_stats` 仅有小库 smoke；本轮未单独测 7M 告警统计。页面长窗口（traffic/geo/topology 24h）的同步旧路径在 7M 上 >7.5 分钟被中止，t17 快照改造后的结果见 §9（冷等待占位约 8s；后台构建 140.72/34.59/70.34s；warm traffic 1.18/0.43ms、geo 4.98/4.94ms、topology 5.58/5.33ms；快照/热响应 digest 3/3 一致）。
+- **前后结果一致性口径**：smoke 的 8 个用例 legacy/当前 digest 全部一致；7M 的 legacy 超时、没有 digest，故 7M 只能证明当前结果成功返回且有 digest，不能声称与旧实现逐字节比对。测试侧的等价断言由 `tests/search/test_search_facets_pushdown.py`、`tests/search/test_search_performance.py` 等覆盖（见本轮最终报告）。
+### 12.5 本轮回归验证
+
+- t6 定向回归（2026-12-18 07:19，cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short tests/search tests/soc/test_dashboards.py tests/core/test_dashboard_cache_perf.py tests/core/test_dashboard_query_pushdown.py tests/core/test_perf_improvements.py tests/core/test_perf_indexes.py tests/core/test_cache_store_redis.py tests/core/test_dashboard_long_snapshots.py`）：**73 passed, 2 warnings in 86.91s**，退出码 0；日志 `output/bench/t6-storage/t6-final-targeted.log`。2 个 warning 是既有的 Starlette/httpx 弃用提示与 `app/domains/logs/parser.py:905` 的 SyntaxWarning，不是失败。该集合包含 facets 逐项等价与单语句断言、搜索分页/性能、Redis 降级假模块、仪表盘缓存/索引与 t17 长窗口快照回归。
+- 全量 backend pytest（2026-12-18 07:21–08:07，`python -B -m pytest -q -p no:cacheprovider --no-header`，cwd `src/backend`，日志 `output/bench/t6-storage/full-t6-rerun.log`）：**退出码 1，2732.9s，2 个失败 / 其余通过**。2 个失败均在 `tests/distributed/test_distributed_api.py`，不属于 t6 搜索/缓存断言：
+  - `test_ingest_idempotency_checksum_gzip_limits_and_partial`：断言 `flow_row.meta == {"probe_flag": True}`，实际多了异步写入的 `app_identification`（HTTP 应用识别注解）。
+  - `test_ingest_flow_and_alert_dedupe`：断言合并后 `meta.extra == 1`，实际为 `probe_flag` + `app_identification`，`extra` 不在结果中；时序上异步应用识别以旧 metadata 快照回写，覆盖了随后合并的 `extra`。
+  - 归属证据与边界：两例在隔离单跑 `2 passed, 5 deselected`（28.31s，`distributed-triage.log`），整个 `test_distributed_api.py` 单跑 `7 passed`（37.33s，`distributed-api-triage.log`），仅在全量顺序/时序下暴露。应用识别实现与 `app_engine.py` 在本轮 t18 之前已存在于共享工作树，旧分布式测试仍作精确 metadata 断言；t18 的独立事务/重试改变时序，可能放大竞态，未做回退实验证明因果。本轮 t6 不修改其他域实现或测试，不把全量标为通过；该项需由检测/分布式归属方将应用识别改为不丢并发键的原子 metadata 更新，并同步异步注解的测试契约后复验。失败日志中的两个临时测试令牌已脱敏（未进入产品代码或文档）。
+- **授权后的原子修复与复验（2026-12-18 08:33）**：上述 2 个失败是真实的 metadata 丢键竞态，不是 flaky。经 Captain 在 t6 内显式授权收口，`app/domains/detection/service.py` 的 `identify_apps` 对持久化 ORM Flow 改用 SQLite `json_set(coalesce(metadata, json('{}')), '$.app_identification', json(...))` 单键更新，分布式 `app/domains/distributed/service.py` 的 `_merge_flow` 逐 incoming key 用 SQLite `json_set` 原子合并；两者不回写基于旧快照的整份 metadata。非 SQLite 方言与非持久化 Flow 仍走原 Python 合并回退路径，原子性只在 SQLite 持久化路径验证。旧的两例分布式 ingest 测试改为 `_wait_flow_app_identification`（最多 10s）等待异步应用识别完成，再断言 `probe_flag`/`extra` 与 `app_identification` 同时存在；新增 stale Session 双向回归：`tests/distributed/test_distributed_api.py::test_flow_metadata_merge_preserves_concurrently_committed_app_identification`（旧 probe 会话提交重复合并不得覆盖并发提交的 app 注解）与 `tests/detection/test_app_signatures.py::test_identify_apps_atomic_merge_preserves_concurrently_added_metadata`（旧识别会话提交注解不得覆盖并发提交的 `extra=1`）。
+- 修复后定向命令（cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short …`）：`tests/distributed` → **45 passed, 2 warnings in 275.13s**，退出码 0（`distributed-final-t6.log`）；`tests/detection tests/domains/test_background_write_isolation.py tests/domains/test_capture_write_decoupling.py tests/domains/test_analytics_lock_retry.py` → **86 passed, 2 warnings in 100.33s**，退出码 0（`detection-final-t6.log`）。四个原子回归节点聚焦首跑 3 passed / 1 failed（新反向用例误用 `Query.scalar_one()`），改 `.scalar()` 后新增反向节点单跑 **1 passed in 25.23s**；`atomic-meta-focused.log`、`atomic-meta-reverse.log`。2 个 warning 仍是既有 Starlette/httpx 弃用与 logs/parser 转义提示。
+- **全量口径边界**：修复后只做了上述 45+86 的定向复验，未再跑一遍 45 分钟全量 backend pytest；修复前全量的 2 个失败及其记录保留在上文，全量整体不宣称全绿。基准、锁隔离、ws-ticket 与本次 metadata 合并均未在真机复验；t6 对真机的原始证据仍来自 Captain 的只读采样。

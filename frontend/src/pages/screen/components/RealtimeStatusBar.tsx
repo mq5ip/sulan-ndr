@@ -36,7 +36,7 @@ const PHASE_TEXT: Record<RealtimeStatusPhase, string> = {
   live: 'text-ok',
   degraded: 'text-gold-500',
   stale: 'text-gold-500',
-  error: 'text-cinnabar-500',
+  error: 'text-cinnabar-400',
 };
 
 const PHASE_BORDER: Record<RealtimeStatusPhase, string> = {
@@ -137,7 +137,7 @@ export function RealtimeStatusBarView({
         ) : (
           <span className="tj-nums flex min-w-0 items-center gap-1.5 overflow-hidden text-ink-2" data-testid="screen-realtime-brief">
             {view.phase === 'error' ? (
-              <span className="text-cinnabar-500">实时状态接口不可用，正在重试</span>
+              <span className="text-cinnabar-400">实时状态接口不可用，正在重试</span>
             ) : (
               <>
                 <span className="truncate" data-testid="rt-brief-capture">{brief.capture}</span>

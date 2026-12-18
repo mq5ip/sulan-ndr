@@ -73,7 +73,7 @@ export function FilesTab() {
     {
       id: 'filename', header: '文件', width: 250,
       cell: (r) => (
-        <div className="min-w-0"><div className="flex items-center gap-1.5"><FileText size={14} className="shrink-0 text-cyan-500" /><span className="truncate font-medium text-ink-1" title={r.filename || ''}>{r.filename || '（未命名）'}</span></div><div className="truncate text-[11px] text-ink-3">#{r.id} · {r.source_protocol || '未知协议'} {r.direction || ''} · {r.mime_type || 'application/octet-stream'}</div></div>
+        <div className="min-w-0"><div className="flex items-center gap-1.5"><FileText size={14} className="shrink-0 text-cyan-400" /><span className="truncate font-medium text-ink-1" title={r.filename || ''}>{r.filename || '（未命名）'}</span></div><div className="truncate text-[11px] text-ink-3">#{r.id} · {r.source_protocol || '未知协议'} {r.direction || ''} · {r.mime_type || 'application/octet-stream'}</div></div>
       ),
     },
     { id: 'size', header: '大小', width: 90, cell: (r) => <span className="font-mono text-[12px] text-ink-2">{formatBytes(r.size_bytes ?? 0)}</span> },

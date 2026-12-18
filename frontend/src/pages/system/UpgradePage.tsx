@@ -1137,7 +1137,7 @@ export default function UpgradePage() {
                     <div className="flex flex-col gap-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <label htmlFor="upgrade-zip-input" className="text-small font-medium text-ink-1">
-                          升级包 ZIP <span className="text-cinnabar-500">*</span>
+                          升级包 ZIP <span className="text-cinnabar-400">*</span>
                         </label>
                         <span className="text-caption text-ink-3">
                           单个 ZIP ≤ {formatBytes(limits.max_zip_bytes)} · 解压后 ≤ {formatBytes(limits.max_uncompressed_bytes)} · 最多 {limits.max_entries} 个条目
@@ -1192,7 +1192,7 @@ export default function UpgradePage() {
                         )}
                       </div>
                       {fileError ? (
-                        <div data-testid="upgrade-file-error" role="alert" className="text-small text-cinnabar-500">
+                        <div data-testid="upgrade-file-error" role="alert" className="text-small text-cinnabar-400">
                           {fileError}
                         </div>
                       ) : null}
@@ -1225,7 +1225,7 @@ export default function UpgradePage() {
                           </code>
                         ) : null}
                         {!hashing && hashError ? (
-                          <div role="alert" className="text-small text-cinnabar-500" data-testid="upgrade-hash-error">
+                          <div role="alert" className="text-small text-cinnabar-400" data-testid="upgrade-hash-error">
                             无法在浏览器计算 SHA256：{hashError}。你仍可提交升级包，由服务端计算并校验。
                           </div>
                         ) : null}
@@ -1308,7 +1308,7 @@ export default function UpgradePage() {
 
                     <div className="flex min-w-0 flex-col gap-2" data-testid="upgrade-sha-status" aria-live="polite">
                       {shaError ? (
-                        <div role="alert" className="text-small text-cinnabar-500" data-testid="upgrade-sha-error">
+                        <div role="alert" className="text-small text-cinnabar-400" data-testid="upgrade-sha-error">
                           {shaError}
                         </div>
                       ) : null}
@@ -1331,7 +1331,7 @@ export default function UpgradePage() {
                         </p>
                       ) : null}
                       {shaBlocked ? (
-                        <div role="alert" className="text-small text-cinnabar-500" data-testid="upgrade-sha-mismatch-note">
+                        <div role="alert" className="text-small text-cinnabar-400" data-testid="upgrade-sha-mismatch-note">
                           浏览器计算的 SHA256 与提供的期望值不一致。请重新下载升级包或核对校验和文件；校验匹配前不会提交升级请求。
                         </div>
                       ) : null}
@@ -1610,7 +1610,7 @@ export default function UpgradePage() {
                     />
 
                     {job.error && job.status !== 'failed' && job.status !== 'rolled_back' ? (
-                      <div role="alert" className="text-small text-cinnabar-500">
+                      <div role="alert" className="text-small text-cinnabar-400">
                         {job.error}
                       </div>
                     ) : null}

@@ -25,7 +25,7 @@
 
 | 模块 | 能力说明 |
 |---|---|
-| 态势大屏 | 态势总览、网络拓扑、地理态势、攻击链四块 1920×1080 大屏，四套主题，实时统计推送 |
+| 态势大屏 | 态势总览、网络拓扑、地理态势、攻击链四块 1920×1080 大屏，四套主题与对比度校验；拓扑、地球与攻击链为可交互 3D 透视场景 |
 | 总览控制台 | KPI、趋势、严重级分布、Top 攻击源/告警类型、系统健康与最近 60 秒实时状态 |
 | 采集与解析 | 采集任务（live / replay / demo）、网口选择、PCAP 库、Flow / DNS / TLS / 还原文件检索 |
 | 多引擎检测 | IDS 规则、AV 特征、行为/流量异常、IOC 匹配、沙箱静态分析；规则管理、命中统计、特征库升级与回滚 |
@@ -33,11 +33,11 @@
 | 全流量回溯与取证 | 跨 Flow、DNS、TLS、文件、日志、告警、IOC 联合检索；按 flow/alert/incident/时间窗 + BPF 切片导出 PCAP |
 | 资产与情报 | 资产台账、导入导出、被动发现候选确认、风险评分；IOC 库、情报源订阅、威胁情报查询、沙箱静态分析 |
 | AI 研判 | OpenAI 兼容远程服务商与本地降级引擎；告警/事件/文件/IOC 研判、响应建议、AI 助手与日报/周报 |
-| 响应处置 | 国产防火墙与通用 REST/Webhook/SSH CLI 预设；策略、审批、执行、重试、回滚与动作日志 |
-| 通知播报 | 企业微信、飞书、钉钉、Webhook、邮件；路由、静默时段、限流去重、重试与浏览器本地语音播报 |
+| 响应处置 | 国产防火墙与通用 REST/Webhook/SSH CLI/NETCONF 预设；11 家能力矩阵、策略、审批、执行、重试、补偿回滚与审计（默认模拟，真实设备验证边界见下） |
+| 通知播报 | 企业微信、飞书、钉钉、Webhook、邮件；路由、静默时段、限流去重、重试；默认浏览器本地语音，可选 OpenAI 兼容/Azure 外部 TTS（API Key 仅写不回显） |
 | 日志接入 | Syslog UDP/TCP（5514）、HTTP 批量写入、文件回放；RFC3164 / RFC5424 / CEF / LEEF / JSON / key=value 归一化 |
 | 分布式探针 | 注册令牌、心跳与配置下发、批次幂等入库、离线队列断网续传、PCAP 上传、独立探针包与一键安装器 |
-| 系统管理 | 用户与角色（RBAC）、API 令牌（Scope）、审计日志、系统设置、GeoIP 库、主机监控、网络配置、系统内离线升级 |
+| 系统管理 | 用户与角色（RBAC）、API 令牌（Scope）、审计日志、系统设置、GeoIP 国家与城市参考数据、HTTPS 证书/PFX 导入校验与重启提示、主机监控、网络配置、系统内离线升级 |
 | 认证与安全 | 首登强制改密、图形验证码、TOTP 两步验证、JWT 刷新轮换与重放吊销、写操作审计 |
 
 ## 界面预览
@@ -85,7 +85,7 @@
 
 发布物包含：中心节点 x86_64 / aarch64 离线包、合并离线包 `offline-all`、独立探针 x86_64 / aarch64 包，以及 `SHA256SUMS`。请先校验 SHA-256，再按[部署说明](docs/DEPLOYMENT.md)安装。
 
-正式 Release 共 8 个资产：上述 5 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `1.0.12`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
+正式 Release 共 8 个资产：上述 5 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `1.0.13`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
 
 ```bash
 # 以合并离线包为例（版本号与校验值以 Releases 页面为准）
@@ -137,8 +137,8 @@ npm run dev
 | GitHub（镜像） | <https://github.com/mq5ip/sulan-ndr> | <https://github.com/mq5ip/sulan-ndr/releases> |
 
 - **官网 / 落地页（LP）**：<https://www.iop-plat.cn/>（综合运维管理平台，非 NDR 升级源，仅作展示与引流）
-- **版本号**：`VERSION`（当前 1.0.12）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
-- **v1.0.11 主要改进**：态势总览对异常数据形状与字段类型加固，路由页面和图表按需加载（首屏 JS 同口径实测 raw −77.32%、gzip9 −75.84%，不是 LCP/INP 承诺）；访问关系图改为可读的涉警/流量优先关系清单，增加内外部与探针分区、关系筛选/搜索和详情，并修复响应式及鼠标事件；后端将总览、拓扑、GeoIP 与攻击链热点查询改为 SQL 聚合或批量查询，保留响应契约与排序语义，同时修复采集任务恢复时已死 runner 的存活误判。验收范围为隔离演示与本机回归，详见对应 Release 说明。
+- **版本号**：`VERSION`（当前 1.0.13）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
+- **v1.0.13 主要改进**：四主题可读性、3D 访问关系图/3D 地球/3D 攻击链与总览渲染崩溃根因修复；大库长窗口快照、分页 SQL、写锁隔离与 WebSocket 票据稳定性优化（7M flows 合成台架，不是生产 SLA）；防火墙协议级验证矩阵、GeoIP 250 国/849 地点参考数据、HTTPS 证书导入校验、OpenAI 兼容/Azure TTS 配置（默认本地语音）与分布式探针版本/离线补传修复。**发布验证边界**：R1 真机防火墙 0/11（仅协议级）；R8 动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）；R2 探针仅为 WSL2 等价 Linux 验证（离线窗口 5/6 成流）；R9 未验证导入证书后的独立监听进程重启握手；R11 未验证真实 TTS 供应商或物理发声；v1.0.13 真机升级后复验以发布记录为准。详见对应 Release 说明及源码 docs。
 - **在线升级**：Gitee Releases 作为中心升级源，支持内置升级源检查、Ed25519 签名校验、管理员确认与失败回滚；管理员也可在控制台「系统升级」页上传离线 ZIP 完成系统内升级（SHA-256 校验 + 二次确认 + 失败自动回滚）。受信公钥位于 `backend/app/domains/system/trusted_release_key.pub`；签名缺失或无效时在线升级按 fail-closed 拒绝（页面显示不可用），离线升级不受影响。签名、密钥托管与发布步骤见 [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)。
 - **本仓库结构**：
 

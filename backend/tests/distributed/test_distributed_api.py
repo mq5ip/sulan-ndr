@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import time
 import uuid
 from datetime import timedelta
 
@@ -68,6 +69,21 @@ def _ingest(client, node, data_type, body, *, use_gzip=False):
         raw = gzip.compress(raw)
         headers["Content-Encoding"] = "gzip"
     return client.post(f"{PROBE}/ingest/{data_type}", content=raw, headers=headers)
+
+
+def _wait_flow_app_identification(db_session, flow_id, timeout=10.0):
+    """Wait for the async flow.created metadata annotation to be committed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        db_session.expire_all()
+        row = db_session.get(Flow, flow_id)
+        meta = dict(row.meta or {}) if row is not None else {}
+        ident = meta.get("app_identification")
+        if isinstance(ident, dict):
+            return meta, ident
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"app_identification was not committed within {timeout}s: {meta!r}")
+        time.sleep(0.05)
 
 
 def _flow_record(**over):
@@ -465,7 +481,13 @@ def test_ingest_idempotency_checksum_gzip_limits_and_partial(client, admin_heade
 
     flow_row = db_session.query(Flow).filter(Flow.probe_id == node["node_id"]).one()
     assert flow_row.flow_key == flow["flow_key"] and flow_row.app_protocol == "HTTP"
-    assert flow_row.meta == {"probe_flag": True}
+    # flow.created dispatches application identification asynchronously.  Its
+    # annotation is additive: wait for it, then verify the probe metadata was
+    # not replaced (and do not use exact equality that forbids new keys).
+    meta, ident = _wait_flow_app_identification(db_session, flow_row.id)
+    assert meta.get("probe_flag") is True
+    assert ident["engine"] == "app" and ident["status"] == "matched"
+    assert any(m["app_id"] == "app-0001" for m in ident["matches"])
     assert flow_row.http["method"] == "GET"
 
     # same batch_id again: duplicate response, nothing re-applied
@@ -578,7 +600,12 @@ def test_ingest_flow_and_alert_dedupe(client, admin_headers, db_session):
     assert res["status"] == "applied" and res["applied"] == 0 and res["duplicates"] == 1
     flow_row = db_session.query(Flow).filter(Flow.probe_id == node["node_id"]).one()
     assert flow_row.packets_fwd == 9 and flow_row.bytes_fwd == 900
-    assert flow_row.meta.get("extra") == 1 and flow_row.meta.get("probe_flag") is True
+    # The duplicate merge may race with delayed app identification.  Both the
+    # merged probe metadata and the annotation must survive in either order.
+    meta, ident = _wait_flow_app_identification(db_session, flow_row.id)
+    assert meta.get("extra") == 1
+    assert meta.get("probe_flag") is True
+    assert ident["engine"] == "app" and ident["status"] == "matched"
     # different flow key -> new flow
     f3 = _flow_record(flow_key="TCP:192.0.2.10:40001-198.51.100.20:8080")
     r = _ingest(client, node, "flows", _signed([f3], batch_id="fl-3", seq=3))
@@ -621,6 +648,52 @@ def test_ingest_flow_and_alert_dedupe(client, admin_headers, db_session):
     # center API sees the probe alerts
     r = client.get("/api/v1/alerts", params={"probe_id": node["node_id"]}, headers=admin_headers)
     assert r.status_code == 200 and r.json()["total"] >= 3
+
+
+def test_flow_metadata_merge_preserves_concurrently_committed_app_identification(client, admin_headers, db_session):
+    """Reverse race: a stale probe duplicate merge must not erase app metadata."""
+    from app.core import SessionLocal
+    from app.domains.detection import service as detection_service
+
+    tok = _make_token(client, admin_headers)
+    node = _enroll(client, tok["token"], name="probe-atomic-meta-1")
+    first = _flow_record()
+    r = _ingest(client, node, "flows", _signed([first], batch_id="atomic-1", seq=1))
+    assert r.status_code == 200 and r.json()["applied"] == 1, r.text
+    flow_id = db_session.query(Flow.id).filter(Flow.probe_id == node["node_id"]).scalar()
+
+    delayed = SessionLocal()
+    try:
+        stale = delayed.get(Flow, flow_id)
+        assert stale.meta == {"probe_flag": True}
+        # Independent app-identification writer commits after `delayed` loaded
+        # the old metadata snapshot, but before its duplicate merge commits.
+        with SessionLocal() as annotator:
+            annotating = annotator.get(Flow, flow_id)
+            result = detection_service.identify_apps(annotator, flow=annotating, dns_records=[], tls_sessions=[])
+            assert result["status"] == "matched" and result["matched_count"] >= 1
+            annotator.commit()
+
+        second = _flow_record(
+            start_time=to_iso(utcnow() + timedelta(seconds=20)), packets_fwd=9, bytes_fwd=900,
+            metadata={"extra": 1},
+        )
+        status, _ = service._apply_flow(delayed, node["node_id"], second, utcnow())
+        assert status == "duplicate"
+        delayed.commit()
+        delayed.expire_all()
+        persisted = delayed.get(Flow, flow_id)
+        assert persisted.meta["probe_flag"] is True
+        assert persisted.meta["extra"] == 1
+        assert persisted.meta["app_identification"]["engine"] == "app"
+        assert persisted.meta["app_identification"]["status"] == "matched"
+    finally:
+        delayed.close()
+
+    db_session.expire_all()
+    final_meta = db_session.get(Flow, flow_id).meta
+    assert final_meta["probe_flag"] is True and final_meta["extra"] == 1
+    assert "app_identification" in final_meta
 
 
 def test_ingest_dns_tls_files_logs_dedupe_and_links(client, admin_headers, db_session):

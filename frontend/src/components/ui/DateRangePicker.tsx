@@ -95,7 +95,7 @@ export function DateRangePicker({ start, end, onChange, disabled = false, classN
                   disabled={disabled}
                   onClick={() => pickQuick(r.key)}
                   className={cn(
-                    'tj-nums h-7 rounded-md border px-2 font-mono text-small transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45',
+                    'tj-nums h-7 rounded-md border px-2 font-mono text-small transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:cursor-not-allowed disabled:text-ink-3',
                     active
                       ? 'border-[color-mix(in_srgb,var(--tj-cyan-500)_60%,transparent)] bg-cyan-soft text-cyan-400'
                       : 'border-line-1 bg-bg-3 text-ink-3 hover:border-line-2 hover:text-ink-1',
@@ -119,7 +119,7 @@ export function DateRangePicker({ start, end, onChange, disabled = false, classN
                 const iso = fromLocalInput(ev.target.value);
                 if (iso) onChange({ start: iso, end });
               }}
-              className="h-7 rounded-md border border-line-2 bg-bg-3 px-2 font-mono text-small text-ink-1 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:shadow-focus focus:outline-none disabled:opacity-45"
+              className="h-7 rounded-md border border-line-2 bg-bg-3 px-2 font-mono text-small text-ink-1 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:shadow-focus focus:outline-none disabled:cursor-not-allowed disabled:text-ink-3"
             />
             <span className="text-small text-ink-4">至</span>
             <input
@@ -132,17 +132,17 @@ export function DateRangePicker({ start, end, onChange, disabled = false, classN
                 const iso = fromLocalInput(ev.target.value);
                 if (iso) onChange({ start, end: iso });
               }}
-              className="h-7 rounded-md border border-line-2 bg-bg-3 px-2 font-mono text-small text-ink-1 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:shadow-focus focus:outline-none disabled:opacity-45"
+              className="h-7 rounded-md border border-line-2 bg-bg-3 px-2 font-mono text-small text-ink-1 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:shadow-focus focus:outline-none disabled:cursor-not-allowed disabled:text-ink-3"
             />
           </div>
         ) : null}
       </div>
       {invalidOrder ? (
-        <p role="alert" className="text-small text-danger">
+        <p role="alert" className="text-small text-cinnabar-400">
           开始时间需早于结束时间
         </p>
       ) : tooLong ? (
-        <p role="alert" className="text-small text-danger">
+        <p role="alert" className="text-small text-cinnabar-400">
           时间跨度不能超过 90 天
         </p>
       ) : null}

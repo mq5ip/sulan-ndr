@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from app.core import event_bus, utcnow
+from app.core import SessionLocal, event_bus, utcnow
 from app.core.errors import AppError, ValidationAppError
 from app.domains.detection import app_engine, service as detection_service
 from app.domains.signatures import adapters, package_service
@@ -743,3 +743,54 @@ def test_flow_created_event_runs_app_identification(client, db_session, analyst_
     assert row.http["host"] == host  # analyzer metadata is kept
     # the annotation is not an alert-producing IDS rule
     assert ident["primary"]["evidence"]["http_hosts"] == [host]
+
+
+def test_identify_apps_atomic_merge_preserves_concurrently_added_metadata(client, db_session, analyst_headers):
+    """A delayed app annotation must not overwrite keys merged meanwhile.
+
+    Simulate a worker that loaded Flow.meta before probe metadata was merged,
+    then runs app identification only after the other writer has committed.
+    """
+    host = "atomic-app.example.test"
+    cr = client.post(BASE, json=_rule(app_id="atomic-custom-app", name="Atomic merge", host=host), headers=analyst_headers)
+    assert cr.status_code == 201, cr.text
+    flow = Flow(
+        flow_key="app-atomic-merge-flow-1", src_ip="192.0.2.10", src_port=51111,
+        dst_ip="192.0.2.20", dst_port=8080, protocol="TCP", app_protocol="HTTP",
+        direction="outbound", start_time=utcnow(), http={"host": host, "user_agent": "curl/8"},
+        meta={"probe_flag": True},
+    )
+    db_session.add(flow)
+    db_session.commit()
+    db_session.refresh(flow)
+    flow_id = flow.id
+
+    delayed = SessionLocal()
+    try:
+        stale_flow = delayed.get(Flow, flow_id)
+        assert stale_flow.meta == {"probe_flag": True}
+        # Another writer merges probe metadata after delayed loaded its snapshot.
+        with SessionLocal() as merger:
+            row = merger.get(Flow, flow_id)
+            merged = dict(row.meta or {})
+            merged["extra"] = 1
+            row.meta = merged
+            merger.commit()
+
+        result = detection_service.identify_apps(delayed, flow=stale_flow, dns_records=[], tls_sessions=[])
+        assert result["status"] == "matched" and result["primary"]["app_id"] == "atomic-custom-app"
+        # Expired annotation reloads the DB document, including the other key.
+        assert stale_flow.meta["extra"] == 1
+        delayed.commit()
+        delayed.expire_all()
+        persisted = delayed.get(Flow, flow_id)
+        assert persisted.meta["probe_flag"] is True
+        assert persisted.meta["extra"] == 1
+        assert persisted.meta["app_identification"]["primary"]["app_id"] == "atomic-custom-app"
+    finally:
+        delayed.close()
+
+    db_session.expire_all()
+    final = db_session.get(Flow, flow_id)
+    assert final.meta["probe_flag"] is True and final.meta["extra"] == 1
+    assert "app_identification" in final.meta

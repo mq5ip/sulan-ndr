@@ -385,7 +385,7 @@ export function InterfacesTab() {
       >
         {confirmed.expired ? (
           <div className="flex items-center justify-between gap-2 rounded-md border border-line-1 bg-bg-2 px-3 py-2 text-small">
-            <span className="text-danger">确认令牌已过期</span>
+            <span className="text-cinnabar-400">确认令牌已过期</span>
             <Button size="sm" variant="secondary" loading={confirmed.issuing} onClick={() => void confirmed.reissue()}>重新获取令牌</Button>
           </div>
         ) : confirmed.issuing ? (

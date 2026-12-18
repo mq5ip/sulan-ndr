@@ -33,6 +33,8 @@ import type { AlertRecord } from '@/types/ops';
 const ALERT_DEFAULTS = {
   q: '',
   severity: '',
+  // 大屏总览按告警类型下钻：保留在 URL 白名单内，才能由 useListQuery 回填并传给列表 API。
+  alert_type: '',
   status: '',
   source: '',
   engine: '',
@@ -102,9 +104,10 @@ const BULK_STATUS: Record<BulkAction, { status?: string; false_positive?: boolea
   close: { status: 'closed' },
 };
 
-function buildSearchParams(filters: typeof ALERT_DEFAULTS): Record<string, string> {
+export function buildAlertSearchParams(filters: typeof ALERT_DEFAULTS): Record<string, string> {
   const out: Record<string, string> = {};
   if (filters.severity) out.severity = filters.severity;
+  if (filters.alert_type) out.alert_type = filters.alert_type;
   if (filters.status) out.status = filters.status;
   if (filters.source) out.source = filters.source;
   if (filters.engine) out.engine = filters.engine;
@@ -135,7 +138,7 @@ export default function AlertsPage() {
   const [bulkNote, setBulkNote] = useState('');
 
   const apiParams = useMemo(() => {
-    const params: Record<string, string | number | boolean | null | undefined> = { ...LQ.query, ...buildSearchParams(LQ.filters) };
+    const params: Record<string, string | number | boolean | null | undefined> = { ...LQ.query, ...buildAlertSearchParams(LQ.filters) };
     delete params.range;
     params.q = qDebounced || undefined;
     return params;

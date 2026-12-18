@@ -9,7 +9,7 @@ from app.models import Base  # noqa: F401 - imports register every mapper
 
 def test_model_table_count_unchanged() -> None:
     """Adding perf indexes must not add or remove tables."""
-    assert len(Base.metadata.tables) == 61
+    assert len(Base.metadata.tables) == 62
 
 
 def test_flow_covering_indexes_support_geo_and_topology_queries() -> None:

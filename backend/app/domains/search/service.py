@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
-from sqlalchemy import String, case, cast, func, or_, select
+from sqlalchemy import String, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.core import (
@@ -635,17 +635,20 @@ def _run_scope(
 ) -> tuple[list[Any], int]:
     model = _MODELS[scope]
     conds = scope_conditions(scope, filters, start, end, tokens)
+    # Total via an uncorrelated scalar subquery instead of COUNT(*) OVER ().
+    # The window form makes SQLite evaluate a window over every matching row
+    # (6.97M flows for a 24h window) *before* LIMIT can stop; the scalar form is
+    # computed once (index-only for the common time-window case) while the page
+    # itself is read from the (time,id) index with LIMIT/OFFSET. Same value:
+    # the total of all filtered rows, independent of page.
+    total_sq = select(func.count()).select_from(model).where(*conds).scalar_subquery()
     stmt = (
-        select(model, func.count().over().label("__scope_total"))
+        select(model, total_sq.label("__scope_total"))
         .where(*conds)
         .order_by(*order_by_for(scope, sort))
         .limit(limit)
         .offset(offset)
     )
-    # A window count reports the full filtered total in the same statement as
-    # the page rows, halving wildcard-search scans (one instead of COUNT +
-    # SELECT). SQLite evaluates windows before LIMIT/OFFSET, so the value is
-    # the true total, not the page size. Fall back only for out-of-range pages.
     result = list(db.execute(stmt))
     if result:
         rows = [row[0] for row in result]
@@ -859,6 +862,67 @@ def _facet_value(value: Any) -> str:
     return str(value)
 
 
+def _facet_top_rows(
+    db: Session,
+    model: Any,
+    fields: Sequence[tuple[str, Any]],
+    conds: Sequence[Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Top-N per facet field from ONE SQL statement.
+
+    The original shape issued one GROUP BY per field: for flows that meant six
+    independent passes over the whole window (7M rows) plus six sorts. Here the
+    filtered facet columns are materialised once in a CTE (referenced once per
+    field, so SQLite/PostgreSQL materialise it instead of re-scanning the
+    table), every field aggregates over that copy in a UNION ALL arm, and
+    ROW_NUMBER() keeps the top FACET_LIMIT per field with the exact previous
+    ordering: count DESC, CAST(col AS TEXT) ASC.
+
+    Values are returned as their text form (cast in SQL); _facet_value renders
+    the same strings the previous code produced for every facet column
+    (strings and integer dst_port).
+    """
+    columns = [col for _, col in fields]
+    base = select(*columns).select_from(model).where(*conds).cte("facet_base")
+    arms = []
+    for idx, (_name, col) in enumerate(fields):
+        bcol = base.c[col.name]
+        btext = cast(bcol, String)
+        arms.append(
+            select(
+                literal(idx).label("dim"),
+                btext.label("value_text"),
+                func.count().label("n"),
+            )
+            .where(bcol.isnot(None), btext != "")
+            .group_by(btext)
+        )
+    counts = union_all(*arms).subquery("facet_counts")
+    ranked = (
+        select(
+            counts.c.dim,
+            counts.c.value_text,
+            counts.c.n,
+            func.row_number()
+            .over(
+                partition_by=counts.c.dim,
+                order_by=(counts.c.n.desc(), counts.c.value_text.asc()),
+            )
+            .label("rn"),
+        )
+        .subquery("facet_ranked")
+    )
+    stmt = (
+        select(ranked.c.dim, ranked.c.value_text, ranked.c.n)
+        .where(ranked.c.rn <= FACET_LIMIT)
+        .order_by(ranked.c.dim, ranked.c.rn)
+    )
+    out: dict[str, list[dict[str, Any]]] = {name: [] for name, _ in fields}
+    for dim, value, count in db.execute(stmt).all():
+        out[fields[int(dim)][0]].append({"value": _facet_value(value), "count": int(count)})
+    return out
+
+
 def search_facets(
     db: Session,
     scopes: Sequence[str],
@@ -876,22 +940,7 @@ def search_facets(
         try:
             model = _MODELS[scope]
             conds = scope_conditions(scope, filters, start, end, tokens)
-            result: dict[str, Any] = {}
-            for name, col in _facet_fields(scope):
-                col_text = cast(col, String)
-                stmt = (
-                    select(col, func.count())
-                    .select_from(model)
-                    .where(*conds, col.isnot(None), col_text != "")
-                    .group_by(col)
-                    .order_by(func.count().desc(), col_text.asc())
-                    .limit(FACET_LIMIT)
-                )
-                rows = db.execute(stmt).all()
-                result[name] = [
-                    {"value": _facet_value(value), "count": int(count)}
-                    for value, count in rows
-                ]
+            result = _facet_top_rows(db, model, _facet_fields(scope), conds)
             facets[scope] = result
         except Exception as exc:  # noqa: BLE001
             logger.exception("search facets %s failed", scope)

@@ -332,7 +332,7 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
             onClick={() => go(-1)}
             disabled={count <= 1}
             aria-label="上一个事件"
-            className="flex h-6 w-6 items-center justify-center rounded-sm border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 disabled:opacity-40 focus-visible:outline-none"
+            className="flex h-6 w-6 items-center justify-center rounded-sm border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 disabled:cursor-not-allowed focus-visible:outline-none"
           >
             <ChevronLeft size={13} aria-hidden />
           </button>
@@ -341,7 +341,7 @@ function IncidentCarousel({ incidents, loading }: { incidents: IncidentLite[]; l
             onClick={() => go(1)}
             disabled={count <= 1}
             aria-label="下一个事件"
-            className="flex h-6 w-6 items-center justify-center rounded-sm border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 disabled:opacity-40 focus-visible:outline-none"
+            className="flex h-6 w-6 items-center justify-center rounded-sm border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 disabled:cursor-not-allowed focus-visible:outline-none"
           >
             <ChevronRight size={13} aria-hidden />
           </button>
@@ -734,7 +734,7 @@ export default function OverviewPage() {
                       >
                         <span className={cn(
                           'flex h-5 w-5 shrink-0 items-center justify-center rounded-sm font-mono text-[11px]',
-                          i === 0 ? 'bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_22%,transparent)] text-cinnabar-500' : 'bg-bg-3 text-ink-3',
+                          i === 0 ? 'bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_22%,transparent)] text-cinnabar-400' : 'bg-bg-3 text-ink-3',
                         )}>
                           {i + 1}
                         </span>

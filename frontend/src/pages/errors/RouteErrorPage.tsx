@@ -27,7 +27,7 @@ export function RouteErrorPage() {
       <div className="w-full max-w-[560px] px-5 py-14">
         <div className="tj-glass rounded-lg border border-line-1 p-8 shadow-overlay">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-danger">
+            <div className="flex h-10 w-10 items-center justify-center rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-cinnabar-400">
               <TriangleAlert size={20} aria-hidden />
             </div>
             <div>

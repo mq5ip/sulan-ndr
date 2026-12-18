@@ -17,16 +17,18 @@ import os
 import threading
 import time
 from collections import Counter, defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Integer, and_, case, cast, func, literal, or_, select, union_all
+from sqlalchemy import Integer, and_, bindparam, case, cast, func, literal, or_, select, text, union_all
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core import (
     SEVERITY_RANK,
     AppError,
     ValidationAppError,
+    cache_store,
     ensure_utc,
     parse_datetime,
     to_iso,
@@ -40,6 +42,7 @@ from app.models.intel import Ioc
 from app.models.traffic import Flow, RecoveredFile
 
 from app.domains.incidents.chain import KILL_CHAIN_ORDER, phase_label
+from app.domains.dashboards import long_snapshots
 from app.domains.incidents.schemas import (
     alert_to_dict,
     edge_to_dict,
@@ -264,6 +267,22 @@ def cache_ttl() -> float:
         return 10.0
 
 
+def _inflight_wait_seconds() -> float:
+    """How long a follower waits for an in-flight leader before rebuilding.
+
+    Long-window snapshots on the 7M-flow host took >40s; the former fixed 30s
+    wait made every follower time out and start its own heavy scan. Default
+    120s (clamped 1..600), overridable with NDR_DASHBOARD_INFLIGHT_WAIT.
+    """
+    raw = os.environ.get("NDR_DASHBOARD_INFLIGHT_WAIT")
+    if raw is None:
+        return 120.0
+    try:
+        return min(600.0, max(1.0, float(raw)))
+    except (TypeError, ValueError):
+        return 120.0
+
+
 def clear_cache(prefix: str | None = None) -> None:
     with _CACHE_LOCK:
         if prefix is None:
@@ -271,6 +290,33 @@ def clear_cache(prefix: str | None = None) -> None:
         else:
             for key in [k for k in _CACHE if k.startswith(prefix)]:
                 _CACHE.pop(key, None)
+    # Optional shared L2 (Redis). No-op when NDR_CACHE_BACKEND is memory
+    # (default), fail-open otherwise: never raises.
+    try:
+        cache_store.clear_prefix(prefix)
+    except Exception:  # pragma: no cover - cache_store already swallows errors
+        pass
+    # Long-window snapshots (t17) live next to it; drop them on explicit
+    # invalidation too so tests / reset endpoints cannot see stale data.
+    try:
+        long_snapshots.clear(prefix)
+    except Exception:  # pragma: no cover
+        pass
+
+
+def _remember_local(key: str, value: Any, ttl: float) -> None:
+    """Insert into the in-process TTL dict, applying the bounded-size eviction."""
+    with _CACHE_LOCK:
+        now = time.monotonic()
+        if key not in _CACHE and len(_CACHE) >= _CACHE_MAX:
+            expired = [k for k, v in _CACHE.items() if v[0] <= now]
+            for k in expired:
+                _CACHE.pop(k, None)
+            if len(_CACHE) >= _CACHE_MAX:
+                oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[: len(_CACHE) - _CACHE_MAX + 1]
+                for k, _ in oldest:
+                    _CACHE.pop(k, None)
+        _CACHE[key] = (now + ttl, copy.deepcopy(value))
 
 
 def _singleflight(key: str, builder: Any) -> Any:
@@ -289,7 +335,7 @@ def _singleflight(key: str, builder: Any) -> Any:
         else:
             leader = False
     if not leader:
-        finished = slot["event"].wait(timeout=30.0)
+        finished = slot["event"].wait(timeout=_inflight_wait_seconds())
         if finished and not slot["error"]:
             return copy.deepcopy(slot["value"])
         return builder()
@@ -367,8 +413,187 @@ def _cache_key(endpoint: str, params: dict[str, Any], stamp: str) -> str:
     return endpoint + ":" + json.dumps(normalized, sort_keys=True, default=str) + ":" + stamp
 
 
+# ---------------------------------------------------------------------------
+# Long-window snapshots (t17)
+# ---------------------------------------------------------------------------
+# On hosts with millions of Flow rows a 24h traffic/geo/topology aggregate
+# takes tens of seconds to minutes.  For named windows of at least
+# NDR_DASHBOARD_SNAPSHOT_MIN_WINDOW (default 24h) over tables with at least
+# NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS (default 100k) flows these three endpoints
+# are served from a persisted snapshot (stale-while-revalidate) that is
+# rebuilt in a background thread.  Small databases and explicit start/end
+# ranges keep the synchronous path, and therefore immediate read-your-writes.
+
+SNAPSHOT_ENDPOINTS = ("traffic", "geo", "topology")
+
+# Forced covering-index aggregation for the two grouped Flow scans (t17).
+# The SQLite query planner otherwise picks ix_flows_src_dst for the geo
+# GROUP BY on the 7M-flow host (hundreds of thousands of random table
+# lookups, >250s).  SQLAlchemy with_hint() is a no-op on SQLite, so these
+# two statements are parameterised text SQL; callers fall back to the ORM
+# statement when an older database lacks the index.
+_GEO_FLOW_SQL = text(
+    "SELECT src_ip, dst_ip, COALESCE(SUM(bytes_total), 0), COUNT(id) "
+    "FROM flows INDEXED BY ix_flows_geo_cover "
+    "WHERE start_time >= :start AND start_time < :end "
+    "GROUP BY src_ip, dst_ip"
+).bindparams(
+    bindparam("start", type_=Flow.start_time.type),
+    bindparam("end", type_=Flow.start_time.type),
+)
+
+_TOPOLOGY_FLOW_SQL = text(
+    "SELECT src_ip, dst_ip, protocol, app_protocol, direction, "
+    "COALESCE(SUM(bytes_total), 0), COALESCE(SUM(packets_total), 0), COUNT(id), "
+    "COALESCE(SUM(alert_count), 0), MIN(start_time), MIN(id) "
+    "FROM flows INDEXED BY ix_flows_topology_cover "
+    "WHERE start_time >= :start AND start_time < :end "
+    "GROUP BY src_ip, dst_ip, protocol, app_protocol, direction"
+).bindparams(
+    bindparam("start", type_=Flow.start_time.type),
+    bindparam("end", type_=Flow.start_time.type),
+)
+
+# t17: on the 7M-flow host the 24h traffic read through ix_flows_start_time_id
+# did 6.8M random table lookups (~474s in the synthetic bench).  A sequential
+# full table scan of the same 12 columns is ~17x faster (~28s) because the
+# window covers most of the table.  Used only by the background snapshot
+# rebuild (session is not None); small/custom windows keep the indexed ORM
+# statement unchanged.
+_TRAFFIC_FLOW_SQL = text(
+    "SELECT id, src_ip, dst_ip, dst_port, protocol, app_protocol, direction, "
+    "bytes_total, packets_total, start_time, src_asset_id, dst_asset_id "
+    "FROM flows NOT INDEXED "
+    "WHERE start_time >= :start AND start_time < :end"
+).bindparams(
+    bindparam("start", type_=Flow.start_time.type),
+    bindparam("end", type_=Flow.start_time.type),
+)
+
+
+def _snapshot_key(endpoint: str, params: dict[str, Any]) -> str:
+    normalized = dict(params)
+    if normalized.get("window") in WINDOW_SECONDS:
+        normalized.pop("start", None)
+        normalized.pop("end", None)
+    return endpoint + ":" + json.dumps(normalized, sort_keys=True, default=str)
+
+
+def _snapshot_eligible(db: Session, endpoint: str, params: dict[str, Any]) -> bool:
+    """Only named >=24h windows on a large Flow table use the snapshot path."""
+    if endpoint not in SNAPSHOT_ENDPOINTS or not long_snapshots.snapshot_enabled():
+        return False
+    window = params.get("window")
+    if window not in WINDOW_SECONDS or window == REALTIME_WINDOW:
+        return False
+    if WINDOW_SECONDS[window] < long_snapshots.snapshot_min_window():
+        return False
+    try:
+        max_id = db.scalar(select(func.max(Flow.id)))
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return False
+    try:
+        return int(max_id or 0) >= long_snapshots.snapshot_min_flows()
+    except (TypeError, ValueError):
+        return False
+
+
+def _snapshot_placeholder(endpoint: str, win: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """Well-formed, empty payload served while the first snapshot is building."""
+    if endpoint == "traffic":
+        payload: dict[str, Any] = {
+            "kpi": {"flows": 0, "bytes": 0, "packets": 0, "avg_bytes_per_flow": 0.0},
+            "timeline": [
+                {"bucket": to_iso(b), "bytes": 0, "packets": 0, "flows": 0} for b in _buckets(win)
+            ],
+            "protocol_distribution": [],
+            "app_protocol_distribution": [],
+            "direction_distribution": [],
+            "top_conversations": [],
+            "top_assets": [],
+            "top_ports": [],
+            "degraded": True,
+        }
+    elif endpoint == "topology":
+        include_probes = bool(params.get("include_probes", True))
+        payload = {
+            "nodes": [],
+            "edges": [],
+            "meta": {
+                "max_nodes": int(params.get("limit") or DEFAULT_TOPOLOGY_NODES),
+                "truncated": False,
+                "scope": "assets+ip+probes" if include_probes else "assets+ip",
+                "include_probes": include_probes,
+                "node_count": 0,
+                "edge_count": 0,
+            },
+            "degraded": True,
+        }
+    else:
+        payload = {
+            "points": [],
+            "arcs": [],
+            "countries": [],
+            "internal_assets": {"with_location": 0, "total": 0},
+            "degraded": True,
+            "geo_source": "none",
+            "geoip": {"available": False, "source": None, "version": None, "record_count": 0},
+            "has_traffic": False,
+            "has_public_traffic": False,
+            "public_ip_count": 0,
+            "unmatched_public": 0,
+        }
+    payload.update(_window_meta(win))
+    payload["computing"] = True
+    return payload
+
+
+def _cached_long(endpoint: str, params: dict[str, Any], rebuild: Any, placeholder: Any) -> Any:
+    """Serve the latest long-window snapshot; refresh it in the background.
+
+    * fresh snapshot -> return it immediately;
+    * stale snapshot -> return it (snapshot_stale: true) and start one
+      background rebuild;
+    * no snapshot yet -> start the rebuild, wait at most
+      NDR_DASHBOARD_SNAPSHOT_WAIT seconds for it and otherwise return the
+      degraded computing placeholder.
+    """
+    key = _snapshot_key(endpoint, params)
+    ttl = long_snapshots.snapshot_ttl()
+    entry = long_snapshots.load(key)
+    if entry is not None:
+        age = max(0.0, time.time() - float(entry.get("computed_at") or 0.0))
+        payload = copy.deepcopy(entry["payload"])
+        payload["snapshot_age_ms"] = int(age * 1000)
+        if age > ttl:
+            payload["snapshot_stale"] = True
+            long_snapshots.request_refresh(key, rebuild, endpoint=endpoint)
+        return payload
+    event = long_snapshots.request_refresh(key, rebuild, endpoint=endpoint)
+    if event is not None:
+        event.wait(timeout=long_snapshots.snapshot_wait())
+    entry = long_snapshots.load(key)
+    if entry is not None:
+        payload = copy.deepcopy(entry["payload"])
+        age = max(0.0, time.time() - float(entry.get("computed_at") or 0.0))
+        payload["snapshot_age_ms"] = int(age * 1000)
+        return payload
+    return placeholder()
+
+
 def _cached(
-    db: Session, endpoint: str, params: dict[str, Any], builder: Any, *, realtime: bool = False
+    db: Session,
+    endpoint: str,
+    params: dict[str, Any],
+    builder: Any,
+    *,
+    realtime: bool = False,
+    rebuild: Any = None,
+    placeholder: Any = None,
 ) -> Any:
     if realtime:
         # Realtime snapshots must always be fresh: bypass the TTL cache entirely,
@@ -381,6 +606,14 @@ def _cached(
     ttl = cache_ttl()
     if ttl <= 0:
         return builder()
+    if rebuild is not None and placeholder is not None and _snapshot_eligible(db, endpoint, params):
+        # Long-window snapshot path (t17): serve the persisted snapshot now,
+        # rebuild in a background thread.  Any failure falls back to the
+        # synchronous builder below so the endpoint contract never changes.
+        try:
+            return _cached_long(endpoint, params, rebuild, placeholder)
+        except Exception:
+            logger.exception("long-window snapshot path failed; falling back to synchronous build")
     try:
         stamp = _db_stamp(db)
     except Exception:
@@ -391,17 +624,17 @@ def _cached(
         hit = _CACHE.get(key)
         if hit is not None and hit[0] > now:
             return copy.deepcopy(hit[1])
+    # Optional shared L2 snapshot cache (Redis, NDR_CACHE_BACKEND=redis).
+    # Default backend is memory -> get() returns None immediately. Any Redis
+    # problem is fail-open: fall through to the local build exactly as before.
+    shared = cache_store.get(key)
+    if shared is not None:
+        _remember_local(key, shared, ttl)
+        return copy.deepcopy(shared)
     value = _singleflight("cache:" + key, builder)
-    with _CACHE_LOCK:
-        if len(_CACHE) >= _CACHE_MAX:
-            expired = [k for k, v in _CACHE.items() if v[0] <= now]
-            for k in expired:
-                _CACHE.pop(k, None)
-            if len(_CACHE) >= _CACHE_MAX:
-                oldest = sorted(_CACHE.items(), key=lambda kv: kv[1][0])[: len(_CACHE) - _CACHE_MAX + 1]
-                for k, _ in oldest:
-                    _CACHE.pop(k, None)
-        _CACHE[key] = (now + ttl, copy.deepcopy(value))
+    _remember_local(key, value, ttl)
+    if ttl > 0:
+        cache_store.set(key, value, ttl)
     return value
 
 
@@ -738,29 +971,35 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
     win = resolve_window(window, start, end)
     params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
 
-    def build() -> dict[str, Any]:
+    def build(session: Session | None = None) -> dict[str, Any]:
+        dbs = session if session is not None else db
         start_dt, end_dt = win["start"], win["end"]
         flow_window = (Flow.start_time >= start_dt, Flow.start_time < end_dt)
         # A single streaming scan is intentional on SQLite: eight independent
         # GROUP BY queries each re-read the whole window and benchmark ~1.7x
         # slower than accumulating these dimensions in one Python pass.
         # Do not replace this with per-dimension SQL without re-benchmarking.
-        rows = db.execute(
-            select(
-                Flow.id,
-                Flow.src_ip,
-                Flow.dst_ip,
-                Flow.dst_port,
-                Flow.protocol,
-                Flow.app_protocol,
-                Flow.direction,
-                Flow.bytes_total,
-                Flow.packets_total,
-                Flow.start_time,
-                Flow.src_asset_id,
-                Flow.dst_asset_id,
-            ).where(*flow_window)
-        )
+        if session is not None:
+            # Background snapshot rebuild (t17): sequential scan beats the
+            # start_time index on large named windows (see _TRAFFIC_FLOW_SQL).
+            rows = dbs.execute(_TRAFFIC_FLOW_SQL, {"start": start_dt, "end": end_dt})
+        else:
+            rows = dbs.execute(
+                select(
+                    Flow.id,
+                    Flow.src_ip,
+                    Flow.dst_ip,
+                    Flow.dst_port,
+                    Flow.protocol,
+                    Flow.app_protocol,
+                    Flow.direction,
+                    Flow.bytes_total,
+                    Flow.packets_total,
+                    Flow.start_time,
+                    Flow.src_asset_id,
+                    Flow.dst_asset_id,
+                ).where(*flow_window)
+            )
         flows_n = 0
         total_bytes = 0
         total_packets = 0
@@ -802,7 +1041,10 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
                 asset_acc[r.dst_asset_id][1] += b
             for aid in seen_assets:
                 asset_acc[aid][2] += 1
-            idx = _bucket_index(r.start_time, win, n)
+            row_started = r.start_time
+            if isinstance(row_started, str):
+                row_started = datetime.fromisoformat(row_started)
+            idx = _bucket_index(row_started, win, n)
             if idx is not None:
                 bucket_bytes[idx] += b
                 bucket_packets[idx] += p
@@ -842,7 +1084,7 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         if asset_acc:
             asset_rows = {
                 r.id: r
-                for r in db.execute(
+                for r in dbs.execute(
                     select(Asset.id, Asset.ip, Asset.hostname).where(Asset.id.in_(list(asset_acc.keys())))
                 ).all()
             }
@@ -880,7 +1122,15 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         result.update(_window_meta(win))
         return result
 
-    return _cached(db, "traffic", params, build, realtime=bool(win.get("realtime")))
+    return _cached(
+        db,
+        "traffic",
+        params,
+        build,
+        realtime=bool(win.get("realtime")),
+        rebuild=build,
+        placeholder=lambda: _snapshot_placeholder("traffic", win, params),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1077,11 +1327,12 @@ def topology(
         "include_probes": bool(include_probes),
     }
 
-    def build() -> dict[str, Any]:
+    def build(session: Session | None = None) -> dict[str, Any]:
+        dbs = session if session is not None else db
         start_dt, end_dt = win["start"], win["end"]
         # Group protocol/app/direction in SQL. For each (src,dst) pair we only
         # need sums plus small label histograms, not every raw flow record.
-        grouped = db.execute(
+        grouped_stmt = (
             select(
                 Flow.src_ip,
                 Flow.dst_ip,
@@ -1095,7 +1346,14 @@ def topology(
                 func.min(Flow.start_time), func.min(Flow.id),
             ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
             .group_by(Flow.src_ip, Flow.dst_ip, Flow.protocol, Flow.app_protocol, Flow.direction)
-        ).all()
+        )
+        try:
+            # Covering index forced (t17): see _TOPOLOGY_FLOW_SQL.
+            grouped = dbs.execute(_TOPOLOGY_FLOW_SQL, {"start": start_dt, "end": end_dt}).all()
+        except OperationalError:
+            # Older database without the covering index: plain ORM statement.
+            dbs.rollback()
+            grouped = dbs.execute(grouped_stmt).all()
         ip_bytes: dict[str, int] = defaultdict(int)
         ip_flows: dict[str, int] = defaultdict(int)
         pairs: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1105,6 +1363,8 @@ def topology(
             b = int(b or 0)
             p = int(p or 0)
             fc = int(flow_count or 0)
+            if isinstance(first_seen, str):
+                first_seen = datetime.fromisoformat(first_seen)
             first_key = (first_seen.isoformat() if first_seen is not None else "", int(first_id or 0))
             ip_bytes[src_ip] += b
             ip_bytes[dst_ip] += b
@@ -1151,7 +1411,7 @@ def topology(
                 first = acc[dim + "_first"]
                 acc[dim] = Counter({key: acc[dim][key] for key in sorted(first, key=first.get)})
 
-        asset_rows = db.execute(
+        asset_rows = dbs.execute(
             select(
                 Asset.id, Asset.ip, Asset.hostname, Asset.device_type,
                 Asset.risk_score, Asset.risk_level, Asset.alert_count,
@@ -1166,7 +1426,7 @@ def topology(
         ip_alert_count: dict[str, int] = defaultdict(int)
         ip_max_sev: dict[str, str | None] = {}
         pair_sev: dict[tuple[str, str], str | None] = {}
-        for src_ip, dst_ip, severity, count in db.execute(
+        for src_ip, dst_ip, severity, count in dbs.execute(
             select(Alert.src_ip, Alert.dst_ip, Alert.severity, func.count(Alert.id)).where(
                 Alert.first_seen >= start_dt, Alert.first_seen < end_dt
             ).group_by(Alert.src_ip, Alert.dst_ip, Alert.severity)
@@ -1227,7 +1487,7 @@ def topology(
         probe_nodes: list[dict[str, Any]] = []
         if include_probes:
             try:
-                for p in db.scalars(select(ProbeNode).order_by(ProbeNode.name.asc())).all():
+                for p in dbs.scalars(select(ProbeNode).order_by(ProbeNode.name.asc())).all():
                     probe_nodes.append(
                         {
                             "id": f"probe:{p.node_id}",
@@ -1314,7 +1574,15 @@ def topology(
         result.update(_window_meta(win))
         return result
 
-    return _cached(db, "topology", params, build, realtime=bool(win.get("realtime")))
+    return _cached(
+        db,
+        "topology",
+        params,
+        build,
+        realtime=bool(win.get("realtime")),
+        rebuild=build,
+        placeholder=lambda: _snapshot_placeholder("topology", win, params),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1330,12 +1598,13 @@ def geo(
     win = resolve_window(window, start, end)
     params = {"window": win["window"], "start": win["start_iso"], "end": win["end_iso"]}
 
-    def build() -> dict[str, Any]:
+    def build(session: Session | None = None) -> dict[str, Any]:
+        dbs = session if session is not None else db
         start_dt, end_dt = win["start"], win["end"]
         # Aggregate in SQL instead of pulling every Flow/Alert row into Python:
         # the 7d/30d window can contain millions of flows and the page is on
         # the hot path of every screen refresh.
-        flow_rows = db.execute(
+        flow_rows_stmt = (
             select(
                 Flow.src_ip,
                 Flow.dst_ip,
@@ -1344,7 +1613,13 @@ def geo(
             )
             .where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
             .group_by(Flow.src_ip, Flow.dst_ip)
-        ).all()
+        )
+        try:
+            # Covering index forced (t17): see _GEO_FLOW_SQL.
+            flow_rows = dbs.execute(_GEO_FLOW_SQL, {"start": start_dt, "end": end_dt}).all()
+        except OperationalError:
+            dbs.rollback()
+            flow_rows = dbs.execute(flow_rows_stmt).all()
         ip_bytes: dict[str, int] = defaultdict(int)
         ip_flows: dict[str, int] = defaultdict(int)
         pair_bytes: dict[tuple[str, str], int] = defaultdict(int)
@@ -1363,7 +1638,7 @@ def geo(
                 pair_bytes[key] += b
                 pair_flows[key] += n
 
-        alert_rows = db.execute(
+        alert_rows = dbs.execute(
             select(
                 Alert.src_ip,
                 Alert.dst_ip,
@@ -1396,7 +1671,7 @@ def geo(
                     pair_types[key][alert_type] += cnt
 
         asset_internal: dict[str, bool] = {}
-        for ip, is_internal in db.execute(
+        for ip, is_internal in dbs.execute(
             select(Asset.ip, Asset.is_internal).where(Asset.status != "merged")
         ).all():
             if ip:
@@ -1657,7 +1932,15 @@ def geo(
         result.update(_window_meta(win))
         return result
 
-    return _cached(db, "geo", params, build, realtime=bool(win.get("realtime")))
+    return _cached(
+        db,
+        "geo",
+        params,
+        build,
+        realtime=bool(win.get("realtime")),
+        rebuild=build,
+        placeholder=lambda: _snapshot_placeholder("geo", win, params),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2043,5 +2326,71 @@ def realtime_status(db: Session, *, now: Any = None) -> dict[str, Any]:
         },
         "threats": {k: int(v) for k, v in threat_counts.items()},
         "latest_alert_at": to_iso(latest_alert_at) if latest_alert_at is not None else None,
-        "latest_flow_at": to_iso(latest_flow_at) if latest_flow_at is not None else None,
-    }
+         "latest_flow_at": to_iso(latest_flow_at) if latest_flow_at is not None else None,
+     }
+
+
+# ---------------------------------------------------------------------------
+# Startup warm-up (t17)
+# ---------------------------------------------------------------------------
+def warm_long_window_snapshots(windows: tuple[str, ...] = ("24h",)) -> bool:
+    """Warm long-window dashboard snapshots in the background at startup.
+
+    Cheap on small databases: a single MAX(flows.id) probe decides whether the
+    snapshot path is eligible at all (NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS).  The
+    warm thread never touches the request path; failures only log at debug
+    level and the endpoints keep working synchronously.
+    """
+    if not long_snapshots.snapshot_enabled() or cache_ttl() <= 0:
+        return False
+
+    def _probe() -> bool:
+        try:
+            from app.core.db import SessionLocal
+
+            with SessionLocal() as s:
+                max_id = s.scalar(select(func.max(Flow.id)))
+                return int(max_id or 0) >= long_snapshots.snapshot_min_flows()
+        except Exception:
+            logger.debug("dashboard snapshot warm probe failed", exc_info=True)
+            return False
+
+    def _warm_one(endpoint: str, window: str) -> None:
+        try:
+            from app.core.db import SessionLocal
+
+            with SessionLocal() as s:
+                if endpoint == "traffic":
+                    traffic(s, window=window)
+                elif endpoint == "geo":
+                    geo(s, window=window)
+                elif endpoint == "topology":
+                    topology(s, window=window)
+        except Exception:
+            logger.debug("dashboard snapshot warm %s failed", endpoint, exc_info=True)
+
+    def _run() -> None:
+        if not _probe():
+            return
+        # Warm strictly one endpoint at a time: three concurrent 7M-flow
+        # aggregates at boot would multiply memory peak and I/O contention
+        # (and could compete with capture writes on the real host).  After
+        # endpoint() returns (it waits at most snapshot_wait()), poll until
+        # its background build has left _BUILDING before starting the next.
+        for endpoint in SNAPSHOT_ENDPOINTS:
+            for window in windows:
+                _warm_one(endpoint, window)
+                prefix = endpoint + ":"
+                deadline = time.time() + 1800.0
+                while time.time() < deadline:
+                    building = long_snapshots.status().get("building") or []
+                    if not any(str(k).startswith(prefix) for k in building):
+                        break
+                    time.sleep(0.5)
+
+    try:
+        threading.Thread(target=_run, name="ndr-dash-warm", daemon=True).start()
+    except Exception:
+        logger.debug("dashboard snapshot warm thread start failed", exc_info=True)
+        return False
+    return True

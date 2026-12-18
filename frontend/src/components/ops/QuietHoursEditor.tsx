@@ -126,7 +126,7 @@ export default function QuietHoursEditor({
             disabled={disabled}
             onChange={(e) => patch({ start: e.target.value })}
             aria-invalid={Boolean(errors.start)}
-            className="tj-input h-9 w-full rounded-md border border-line-2 bg-bg-inset px-2.5 font-mono text-small text-ink-1 outline-none focus-visible:border-cyan-400 focus-visible:ring-2 focus-visible:ring-[color:var(--tj-focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+            className="tj-input h-9 w-full rounded-md border border-line-2 bg-bg-inset px-2.5 font-mono text-small text-ink-1 outline-none focus-visible:border-cyan-400 focus-visible:ring-2 focus-visible:ring-[color:var(--tj-focus-ring)] disabled:cursor-not-allowed disabled:bg-bg-3 disabled:text-ink-3"
           />
         </div>
 
@@ -141,7 +141,7 @@ export default function QuietHoursEditor({
             disabled={disabled}
             onChange={(e) => patch({ end: e.target.value })}
             aria-invalid={Boolean(errors.end)}
-            className="tj-input h-9 w-full rounded-md border border-line-2 bg-bg-inset px-2.5 font-mono text-small text-ink-1 outline-none focus-visible:border-cyan-400 focus-visible:ring-2 focus-visible:ring-[color:var(--tj-focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+            className="tj-input h-9 w-full rounded-md border border-line-2 bg-bg-inset px-2.5 font-mono text-small text-ink-1 outline-none focus-visible:border-cyan-400 focus-visible:ring-2 focus-visible:ring-[color:var(--tj-focus-ring)] disabled:cursor-not-allowed disabled:bg-bg-3 disabled:text-ink-3"
           />
         </div>
 
@@ -178,7 +178,7 @@ export default function QuietHoursEditor({
       </div>
 
       {invalid ? (
-        <div data-testid={`${testId}-errors`} role="alert" className="flex flex-col gap-1 rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_8%,transparent)] px-3 py-2 text-small text-cinnabar-500">
+        <div data-testid={`${testId}-errors`} role="alert" className="flex flex-col gap-1 rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_8%,transparent)] px-3 py-2 text-small text-cinnabar-400">
           {errors.start ? <div>开始时间：{errors.start}</div> : null}
           {errors.end ? <div>结束时间：{errors.end}</div> : null}
           {errors.timezone ? <div>时区：{errors.timezone}</div> : null}

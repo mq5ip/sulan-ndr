@@ -6,7 +6,8 @@ import { CompassMark } from '@/components/BrandMark';
 import { Button } from '@/components/ui/Button';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useAlertCenterData } from '@/hooks/useAlertsCenter';
-import { useWsStatus } from '@/realtime/hooks';
+import { useWsConnection, useWsStatus } from '@/realtime/hooks';
+import type { WsIssue, WsStatus } from '@/realtime/ws';
 import { cn } from '@/lib/cn';
 import { formatDate, formatTime } from '@/lib/format';
 import { APP_VERSION } from '@/lib/version';
@@ -76,9 +77,26 @@ const WS_FOOTER: Record<string, { label: string; dot: string; text: string }> = 
   connected: { label: '实时通道正常', dot: 'bg-ok', text: 'text-ok' },
   connecting: { label: '实时通道连接中', dot: 'bg-warn animate-dot-pulse', text: 'text-warn' },
   reconnecting: { label: '实时通道重连中', dot: 'bg-warn animate-dot-pulse', text: 'text-warn' },
-  disconnected: { label: '实时通道已断开', dot: 'bg-cinnabar-500 animate-dot-pulse', text: 'text-cinnabar-500' },
+  disconnected: { label: '实时通道已断开', dot: 'bg-cinnabar-500 animate-dot-pulse', text: 'text-cinnabar-400' },
   idle: { label: '实时通道离线', dot: 'bg-ink-4', text: 'text-ink-4' },
 };
+
+const WS_ISSUE_TEXT: Record<string, string> = {
+  ticket: '实时推送降级：无法获取连接票据，正在重试；轮询保持可用',
+  auth: '实时推送降级：登录状态失效，请重新登录；轮询保持可用',
+  connection: '实时推送降级：实时通道中断，正在重试；轮询保持可用',
+};
+
+/** 非 connected 时解释真实推送降级原因；轮询仍由各页查询策略维持。 */
+export function ScreenWsIssue({ status, issue }: { status: WsStatus; issue: WsIssue }) {
+  if (status === 'connected' || !issue) return null;
+  return (
+    <div data-testid="screen-ws-issue" role="alert" title="实时推送不可用时会自动指数退避重试，页面轮询仍保持数据更新"
+      className="tj-screen-ws-issue shrink-0 truncate text-[11px] text-warn">
+      {WS_ISSUE_TEXT[issue]}
+    </div>
+  );
+}
 
 /**
  * 态势大屏布局：弹性填满视口（100vw × 100dvh），随容器重排而非固定画布缩放。
@@ -97,6 +115,7 @@ export default function ScreenLayout() {
   const now = useNow(1000);
   const wsStatus = useWsStatus();
   const ws = WS_FOOTER[wsStatus] ?? WS_FOOTER.idle;
+  const wsConnection = useWsConnection();
   const [isFullscreen, toggleFullscreen] = useFullscreen();
 
   const queryClient = useQueryClient();
@@ -150,7 +169,10 @@ export default function ScreenLayout() {
       setSyncing(true);
       try {
         await queryClient.invalidateQueries({
-          predicate: (q) => shouldScreenSoftRefresh(q.queryKey, SCREEN_REFRESH_PREFIXES),
+          // 地理态势自行合并轮询与 WS 刷新（GeoPage 有最小刷新间隔与单飞去重）；
+          // 15s 通用软刷新不得绕过它的预算，否则 WS/软刷新/轮询叠加成刷新风暴。
+          predicate: (q) => shouldScreenSoftRefresh(q.queryKey, SCREEN_REFRESH_PREFIXES)
+            && !(q.queryKey[0] === 'screen' && q.queryKey[1] === 'geo'),
         });
       } finally {
         if (!cancelled) {
@@ -256,7 +278,7 @@ export default function ScreenLayout() {
                 title="告警总数（GET /alerts total）"
               >
                 <div className="text-[11px] tracking-[0.22em] text-ink-3">示警总数</div>
-                <div className="tj-nums font-mono text-[24px] font-semibold leading-tight text-cinnabar-500">
+                <div className="tj-nums font-mono text-[24px] font-semibold leading-tight text-cinnabar-400">
                   {alertTotal === null ? '—' : alertTotal.toLocaleString('zh-CN')}
                 </div>
               </div>
@@ -280,7 +302,7 @@ export default function ScreenLayout() {
                 }
                 data-testid="screen-tts-toggle"
                 className={cn(
-                  'tj-screen-tts relative flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-caption transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40',
+                  'tj-screen-tts relative flex h-9 items-center gap-1.5 rounded-md border px-2.5 text-caption transition-colors focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-4',
                   tts.enabled
                     ? 'border-[color-mix(in_srgb,var(--tj-cyan-500)_45%,transparent)] bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)] text-cyan-400'
                     : 'border-line-1 text-ink-3 hover:border-line-2 hover:text-ink-1',
@@ -338,6 +360,7 @@ export default function ScreenLayout() {
               <span className={cn('h-2 w-2 rounded-full', ws.dot)} aria-hidden />
               <span className={ws.text}>{ws.label}</span>
             </div>
+            <ScreenWsIssue status={wsStatus} issue={wsConnection.issue} />
             <ScreenRealtimeStatusBar />
             <div className="tj-screen-footer-ticker flex min-w-0 flex-1 items-center gap-3 overflow-hidden">
               <span className="flex shrink-0 items-center gap-1.5 text-cyan-400">

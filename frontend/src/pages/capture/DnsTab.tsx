@@ -53,7 +53,7 @@ export function DnsTab() {
 
   const columns = useMemo<DataTableColumn<CaptureDnsRecord>[]>(() => [
     { id: 'query_time', header: '查询时间', sortable: true, width: 150, cell: (r) => (<div className="text-[12px]"><div className="text-ink-2">{formatDateTime(r.query_time)}</div><div className="text-[11px] text-ink-3">{r.query_time ? formatRelativeTime(r.query_time) : ''}</div></div>) },
-    { id: 'query_name', header: '查询域名', width: 250, cell: (r) => (<div className="min-w-0"><div className="flex items-center gap-1.5"><Globe2 size={13} className="shrink-0 text-cyan-500" /><span className="truncate font-mono text-[12px] text-ink-1" title={r.query_name || ''}>{r.query_name || '—'}</span></div><div className="truncate text-[11px] text-ink-3">{r.src_ip || '—'}{r.src_port != null ? `:${r.src_port}` : ''} → {r.dst_ip || '—'}</div></div>) },
+    { id: 'query_name', header: '查询域名', width: 250, cell: (r) => (<div className="min-w-0"><div className="flex items-center gap-1.5"><Globe2 size={13} className="shrink-0 text-cyan-400" /><span className="truncate font-mono text-[12px] text-ink-1" title={r.query_name || ''}>{r.query_name || '—'}</span></div><div className="truncate text-[11px] text-ink-3">{r.src_ip || '—'}{r.src_port != null ? `:${r.src_port}` : ''} → {r.dst_ip || '—'}</div></div>) },
     { id: 'query_type', header: '类型', width: 76, cell: (r) => <Tag tone="outline">{r.query_type || '—'}</Tag> },
     { id: 'response_code', header: '响应码', width: 100, cell: (r) => <Tag tone={RCODE_TONE[r.response_code ?? ''] ?? 'neutral'}>{r.response_code || '—'}</Tag> },
     { id: 'answers', header: '应答 / TTL', width: 210, cell: (r) => {

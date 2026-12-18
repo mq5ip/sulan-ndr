@@ -40,7 +40,7 @@ function SidebarLinkInner({ route, icon: Icon, collapsed, active, locked, onNavi
         active
           ? 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_13%,transparent)] text-ink-1'
           : 'text-ink-2 hover:bg-bg-3 hover:text-ink-1',
-        locked && !active && 'text-ink-4 opacity-55 hover:opacity-80',
+        locked && !active && 'text-ink-4 hover:text-ink-3',
       )}
     >
       {active && (

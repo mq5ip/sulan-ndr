@@ -16,7 +16,9 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import write_audit
 from app.core.config import settings
+from app.core.db import is_locked_error
 from app.core.deps import ROLE_RANK, SCOPE_RESOURCES, authenticate_jwt, get_client_ip
+from app.core import ws_tickets as _ws_ticket_store
 from app.core.outbound import safe_csv_cell
 from app.core.errors import (
     AppError,
@@ -38,13 +40,12 @@ from app.core.security import (
     decode_token,
     generate_api_token,
     hash_password,
-    hash_token,
     validate_password_or_422,
     verify_password,
 )
 from app.core.settings_service import get_setting
 from app.core.time import ensure_utc, parse_datetime, to_iso, utcnow
-from app.models.auth import ApiToken, AuditLog, RefreshToken, User, WsTicket
+from app.models.auth import ApiToken, AuditLog, RefreshToken, User
 from app.models.enums import Role
 
 from .schemas import (
@@ -1368,6 +1369,69 @@ def export_audit_logs(db: Session, fmt: str, actor: User, request: Any = None, *
 # WebSocket one-time tickets (T30 F-08)
 # ---------------------------------------------------------------------------
 WS_TICKET_TTL_SECONDS = 30
+_WS_TICKET_AUDIT_BUSY_TIMEOUT_MS = 50
+
+
+def _audit_ws_ticket_best_effort(
+    db: Session,
+    request: Any,
+    *,
+    user: User,
+    auth_kind: str,
+    role: str,
+    expires_at: datetime,
+) -> None:
+    """Persist the ticket audit row without letting a write lock stall ws-ticket.
+
+    Ticket issuance is a hot reconnect path.  A SQLite writer (capture or a
+    long aggregation transaction) may hold the write lock for longer than the
+    30 second default busy_timeout; waiting that long caused HTTP 500 and a
+    browser reconnect loop.  The audit INSERT therefore runs with a short
+    busy_timeout on this request's pooled connection, which is restored before
+    the session is committed/closed.  Normal operation still persists the row;
+    under contention write_audit logs the failure and the ticket is returned.
+    """
+    conn = None
+    previous_timeout: int | None = None
+    audit_failed = False
+    try:
+        conn = db.connection()
+        if conn.dialect.name == "sqlite":
+            previous_timeout = int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar() or 0)
+            conn.exec_driver_sql(f"PRAGMA busy_timeout={int(_WS_TICKET_AUDIT_BUSY_TIMEOUT_MS)}")
+        _audit(
+            db, request, "auth.ws_ticket", "auth", user=user, outcome="success", status_code=201,
+            detail={"auth_kind": auth_kind, "role": role, "expires_at": to_iso(expires_at)},
+        )
+    except Exception as exc:
+        audit_failed = True
+        if is_locked_error(exc):
+            logger.warning("ws ticket issued but audit skipped: database is busy")
+        else:
+            logger.exception("ws ticket issued but audit failed")
+    finally:
+        if conn is not None and previous_timeout is not None:
+            try:
+                conn.exec_driver_sql(f"PRAGMA busy_timeout={int(previous_timeout)}")
+            except Exception:  # pragma: no cover - defensive restore
+                logger.warning("failed to restore sqlite busy_timeout after ws ticket audit")
+    if audit_failed:
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        return
+    try:
+        db.commit()
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover
+            pass
+        if is_locked_error(exc):
+            logger.warning("ws ticket issued but audit commit skipped: database is busy")
+        else:
+            logger.exception("ws ticket issued but audit commit failed")
 
 
 def create_ws_ticket(
@@ -1382,60 +1446,33 @@ def create_ws_ticket(
     access_exp: datetime | None,
     request: Any = None,
 ) -> tuple[str, datetime]:
-    """Issue a single-use, short-lived ticket bound to the caller's auth context."""
-    plain, _prefix, token_hash = generate_api_token(prefix="wst", secret_bytes=32)
-    now = utcnow()
-    expires_at = now + timedelta(seconds=WS_TICKET_TTL_SECONDS)
-    db.add(
-        WsTicket(
-            token_hash=token_hash,
-            user_id=user.id,
-            auth_kind=auth_kind,
-            role=role,
-            scopes=list(scopes or []),
-            api_token_id=api_token_id,
-            token_version=int(token_version or 0),
-            access_exp=ensure_utc(access_exp) if access_exp is not None else None,
-            expires_at=expires_at,
-        )
+    """Issue a one-time ticket from bounded process memory (t19).
+
+    The database is no longer written on the ticket issue path: SQLite lock
+    contention must not block browser reconnects for the 30s busy_timeout.
+    The audit row is still attempted with a short bounded wait.
+    """
+    plain, expires_at = _ws_ticket_store.issue_ticket(
+        user_id=user.id,
+        auth_kind=auth_kind,
+        role=role,
+        scopes=list(scopes or []),
+        api_token_id=api_token_id,
+        token_version=int(token_version or 0),
+        access_exp=access_exp,
+        ttl_seconds=WS_TICKET_TTL_SECONDS,
     )
-    db.flush()
-    _audit(
-        db, request, "auth.ws_ticket", "auth", user=user, outcome="success", status_code=201,
-        detail={"auth_kind": auth_kind, "role": role, "expires_at": to_iso(expires_at)},
+    _audit_ws_ticket_best_effort(
+        db, request, user=user, auth_kind=auth_kind, role=role, expires_at=expires_at
     )
-    db.commit()
     return plain, expires_at
 
 
 def consume_ws_ticket(db: Session, ticket: str) -> dict[str, Any] | None:
-    """Atomically consume a ticket (single use, TTL enforced)."""
-    if not ticket or len(ticket) > 256:
-        return None
-    now = utcnow()
-    token_hash = hash_token(ticket)
-    result = db.execute(
-        update(WsTicket)
-        .where(
-            WsTicket.token_hash == token_hash,
-            WsTicket.used_at.is_(None),
-            WsTicket.expires_at > now,
-        )
-        .values(used_at=now)
-    )
-    if int(result.rowcount or 0) != 1:
-        db.rollback()
-        return None
-    row = db.scalar(select(WsTicket).where(WsTicket.token_hash == token_hash))
-    db.commit()
-    if row is None:
-        return None
-    return {
-        "user_id": row.user_id,
-        "auth_kind": row.auth_kind,
-        "role": row.role,
-        "scopes": list(row.scopes or []),
-        "api_token_id": row.api_token_id,
-        "token_version": int(row.token_version or 0),
-        "access_exp": ensure_utc(row.access_exp) if row.access_exp is not None else None,
-    }
+    """Atomically pop a live in-memory ticket (single use, TTL enforced).
+
+    ``db`` is kept in the signature for callers on older versions; the
+    handshake path still uses its session to verify the User/ApiToken rows.
+    """
+    del db  # retained for signature compatibility; consumes no DB lock/write
+    return _ws_ticket_store.consume_ticket(ticket)

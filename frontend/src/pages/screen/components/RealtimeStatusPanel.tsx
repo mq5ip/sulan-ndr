@@ -31,7 +31,7 @@ const PHASE_TEXT: Record<RealtimeStatusPhase, string> = {
   live: 'text-ok',
   degraded: 'text-gold-500',
   stale: 'text-gold-500',
-  error: 'text-cinnabar-500',
+  error: 'text-cinnabar-400',
 };
 
 export interface RealtimeStatusPanelProps {
@@ -106,7 +106,7 @@ export function RealtimeStatusPanel({
     : captureReady
       ? 'text-ok'
       : 'text-gold-500';
-  const wsValueClass = !ws ? 'text-ink-3' : ws.available === true ? 'text-ok' : ws.available === false ? 'text-cinnabar-500' : 'text-ink-3';
+  const wsValueClass = !ws ? 'text-ink-3' : ws.available === true ? 'text-ok' : ws.available === false ? 'text-cinnabar-400' : 'text-ink-3';
 
   return (
     <div data-testid="realtime-status-panel" data-phase={view.phase} className="min-w-0 space-y-3">
@@ -162,7 +162,7 @@ export function RealtimeStatusPanel({
                 className="inline-flex max-w-full items-center gap-1 rounded-sm border border-[color-mix(in_srgb,var(--tj-gold-500)_35%,transparent)] bg-[color-mix(in_srgb,var(--tj-gold-500)_8%,transparent)] px-1.5 py-0.5 text-gold-500"
               >
                 <span className="break-words">{reason.label}</span>
-                <span className="whitespace-nowrap font-mono text-[10px] opacity-65">{reason.code}</span>
+                <span className="whitespace-nowrap font-mono text-[10px] text-ink-2">{reason.code}</span>
               </span>
             );
           })

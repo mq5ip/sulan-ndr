@@ -410,7 +410,7 @@ export function GeoipUpgradeSection() {
                 间隔范围 5 ~ 10080 分钟；开启后由后端调度器按间隔检查并更新数据集。
                 {configDirty ? <span className="ml-1 text-gold-300">有未保存的修改</span> : null}
               </div>
-              {configError ? <div role="alert" className="text-small text-danger">{configError}</div> : null}
+              {configError ? <div role="alert" className="text-small text-cinnabar-400">{configError}</div> : null}
             </div>
           </div>
 
@@ -520,7 +520,7 @@ export function GeoipUpgradeSection() {
                 ) : null}
                 {typeof upgradeResult.duration_ms === 'number' ? <span className="text-ink-3">耗时 {formatNumber(upgradeResult.duration_ms)} ms</span> : null}
               </div>
-              {upgradeResult.message ? <div className="mt-1 break-words text-small opacity-90">{upgradeResult.message}</div> : null}
+              {upgradeResult.message ? <div className="mt-1 break-words text-small text-ink-2">{upgradeResult.message}</div> : null}
             </Banner>
           ) : null}
           {rollbackResult ? (
@@ -531,7 +531,7 @@ export function GeoipUpgradeSection() {
                 <span>{formatNumber(rollbackResult.record_count)} 条记录</span>
                 {rollbackResult.source_name ? <span>来源：{rollbackResult.source_name}</span> : null}
               </div>
-              {rollbackResult.message ? <div className="mt-1 break-words text-small opacity-90">{rollbackResult.message}</div> : null}
+              {rollbackResult.message ? <div className="mt-1 break-words text-small text-ink-2">{rollbackResult.message}</div> : null}
             </Banner>
           ) : null}
 

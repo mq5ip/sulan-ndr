@@ -169,7 +169,7 @@ export default function AboutPage() {
             <ul className="mt-5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
               {CAPABILITIES.map((c) => (
                 <li key={c} className="flex items-start gap-1.5 text-small text-ink-2">
-                  <ShieldCheck size={13} className="mt-0.5 shrink-0 text-cyan-500" />
+                  <ShieldCheck size={13} className="mt-0.5 shrink-0 text-cyan-400" />
                   <span>{c}</span>
                 </li>
               ))}

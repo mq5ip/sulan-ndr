@@ -110,6 +110,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             logger.exception("startup hook failed")
             raise RuntimeError(f"启动钩子执行失败: {exc}") from exc
     _run_seed_hook()
+    # t17: warm the 24h traffic/geo/topology snapshots in the background (no-op
+    # for small databases; never blocks startup).
+    try:
+        from app.domains.dashboards.service import warm_long_window_snapshots
+
+        warm_long_window_snapshots()
+    except Exception:
+        logger.debug("dashboard snapshot warmup not started", exc_info=True)
     ws_info = websocket_runtime_info()
     if ws_info["available"]:
         logger.info("WebSocket server implementation: %s %s", ws_info["implementation"], ws_info["version"])
@@ -397,6 +405,14 @@ def create_app() -> FastAPI:
     _install_request_middleware(app)
     register_exception_handlers(app)
 
+    # FastAPI 0.162+ builds per-route effective contexts lazily on the first
+    # match and walks included routers in registration order.  Register the
+    # WebSocket route before the large HTTP domain routers so the first raw
+    # upgrade does not pay for compiling every REST route (observed 5-8s on
+    # a cold server, exceeding client handshake timeouts).  The path is
+    # distinct from all HTTP routes, so precedence is unchanged.
+    app.include_router(get_ws_router(), prefix="/api/v1")
+
     # Health/readiness under /api/v1 plus root-level aliases for infra probes.
     health_router = build_health_router()
     app.include_router(health_router, prefix="/api/v1")
@@ -405,9 +421,6 @@ def create_app() -> FastAPI:
     # Domain routers (auto-discovered, mounted at /api/v1).
     loaded = load_domain_routers(app)
     app.state.loaded_domains = loaded
-
-    # WebSocket hub.
-    app.include_router(get_ws_router(), prefix="/api/v1")
 
     # Production (docs disabled): /docs, /redoc and their trailing-slash forms
     # return the standard JSON 404 envelope instead of the SPA entry or a

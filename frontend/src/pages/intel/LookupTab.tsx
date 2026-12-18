@@ -17,7 +17,7 @@ const INDICATOR_TYPES = ['', 'ip', 'domain', 'url', 'md5', 'sha1', 'sha256', 'ja
 const TYPE_LABEL: Record<string, string> = { '': '自动识别', ip: 'IP 地址', domain: '域名', url: 'URL', md5: 'MD5', sha1: 'SHA1', sha256: 'SHA256', ja3: 'JA3 指纹', email: '邮箱' };
 
 const VERDICT_META: Record<string, { label: string; tone: 'cinnabar' | 'warn' | 'ok' | 'neutral'; text: string }> = {
-  malicious: { label: '恶意', tone: 'cinnabar', text: 'text-cinnabar-500' },
+  malicious: { label: '恶意', tone: 'cinnabar', text: 'text-cinnabar-400' },
   suspicious: { label: '可疑', tone: 'warn', text: 'text-warn' },
   benign: { label: '良性', tone: 'ok', text: 'text-ok' },
   unknown: { label: '未知', tone: 'neutral', text: 'text-ink-2' },
@@ -193,7 +193,7 @@ export function LookupTab() {
                     className={
                       'flex h-16 w-16 shrink-0 items-center justify-center rounded-full border ' +
                       (verdictMeta(result.verdict).tone === 'cinnabar'
-                        ? 'border-cinnabar-500 bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_14%,transparent)] text-cinnabar-500'
+                        ? 'border-cinnabar-500 bg-[color-mix(in_srgb,var(--tj-cinnabar-500)_14%,transparent)] text-cinnabar-400'
                         : verdictMeta(result.verdict).tone === 'warn'
                           ? 'border-warn bg-[color-mix(in_srgb,var(--tj-warn)_14%,transparent)] text-warn'
                           : verdictMeta(result.verdict).tone === 'ok'
@@ -317,7 +317,7 @@ export function LookupTab() {
                             {s.latency_ms != null ? <span className="font-mono text-caption text-ink-4">{s.latency_ms} ms</span> : null}
                           </div>
                           {s.description ? <p className="mt-1 text-small text-ink-2">{s.description}</p> : null}
-                          {s.error ? <p className="mt-1 text-caption text-cinnabar-500">{s.error}</p> : null}
+                          {s.error ? <p className="mt-1 text-caption text-cinnabar-400">{s.error}</p> : null}
                           {s.tags && s.tags.length > 0 ? (
                             <div className="mt-1 flex flex-wrap gap-1">
                               {s.tags.slice(0, 8).map((t, i) => (

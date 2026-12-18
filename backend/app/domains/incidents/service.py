@@ -1985,26 +1985,32 @@ def handle_alert_event(event: dict[str, Any]) -> None:
             alert = db.get(Alert, int(alert_id))
             if alert is None or alert.incident_id is not None or alert.false_positive:
                 return
-            rules = list(
-                db.execute(
-                    select(CorrelationRule)
+            rule_ids = [
+                int(rid)
+                for rid in db.execute(
+                    select(CorrelationRule.id)
                     .where(CorrelationRule.enabled.is_(True))
                     .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
                 ).scalars().all()
-            )
-            now = utcnow()
-            for rule in rules:
-                # refresh alert state: a previous rule may have linked it already
-                db.refresh(alert)
-                if alert.incident_id is not None:
-                    break
-                try:
+            ]
+        # t18: one short write transaction per rule.  Previously a rule that
+        # linked alerts kept the SQLite write lock until every later rule had
+        # finished, delaying live-capture flushes behind a long transaction.
+        for rule_id in rule_ids:
+            try:
+                with session_scope() as db:
+                    alert = db.get(Alert, int(alert_id))
+                    if alert is None or alert.incident_id is not None or alert.false_positive:
+                        return
+                    rule = db.get(CorrelationRule, rule_id)
+                    if rule is None or not rule.enabled:
+                        continue
                     if not rules_mod.evaluate_conditions(rule.conditions, alert):
                         continue
                     lookback = max(int(rule.window_seconds or 600), 60)
-                    _correlate_rule(db, rule, now=now, lookback_seconds=lookback, use_existing=True)
-                except Exception:  # pragma: no cover - one bad rule must not break others
-                    logger.exception("correlation rule %s failed for alert %s", rule.id, alert_id)
+                    _correlate_rule(db, rule, now=utcnow(), lookback_seconds=lookback, use_existing=True)
+            except Exception:  # pragma: no cover - one bad rule must not break others
+                logger.exception("correlation rule %s failed for alert %s", rule_id, alert_id)
     except Exception:  # pragma: no cover - background safety
         logger.exception("incident correlation handler failed")
 
@@ -2012,19 +2018,26 @@ def handle_alert_event(event: dict[str, Any]) -> None:
 def sweep_rules() -> None:
     try:
         with session_scope() as db:
-            rules = list(
-                db.execute(
-                    select(CorrelationRule)
+            rule_ids = [
+                int(rid)
+                for rid in db.execute(
+                    select(CorrelationRule.id)
                     .where(CorrelationRule.enabled.is_(True))
                     .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
                 ).scalars().all()
-            )
-            now = utcnow()
-            for rule in rules:
-                try:
+            ]
+        now = utcnow()
+        # t18: commit per rule instead of holding one write transaction across
+        # the whole sweep (the old loop wrote every rule in a single session).
+        for rule_id in rule_ids:
+            try:
+                with session_scope() as db:
+                    rule = db.get(CorrelationRule, rule_id)
+                    if rule is None or not rule.enabled:
+                        continue
                     _correlate_rule(db, rule, now=now, lookback_seconds=3600, use_existing=True)
-                except Exception:  # pragma: no cover
-                    logger.exception("scheduled correlation failed for rule %s", rule.id)
+            except Exception:  # pragma: no cover
+                logger.exception("scheduled correlation failed for rule %s", rule_id)
     except Exception:  # pragma: no cover
         logger.exception("scheduled correlation sweep failed")
 

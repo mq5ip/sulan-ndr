@@ -54,7 +54,7 @@ function MenuItem({ icon: Icon, label, onSelect, danger }: { icon: LucideIcon; l
       onSelect={onSelect}
       className={cn(
         'flex h-8 cursor-pointer select-none items-center gap-2 rounded-sm px-2.5 text-body outline-none transition-colors data-[highlighted]:bg-bg-3',
-        danger ? 'text-cinnabar-500 data-[highlighted]:bg-cinnabar-soft' : 'text-ink-2 data-[highlighted]:text-ink-1',
+        danger ? 'text-cinnabar-400 data-[highlighted]:bg-cinnabar-soft' : 'text-ink-2 data-[highlighted]:text-ink-1',
       )}
     >
       <Icon size={14} aria-hidden />
@@ -150,7 +150,7 @@ export function AppTopbar({ onOpenMobileNav }: AppTopbarProps) {
           <span
             className={cn(
               'hidden text-caption sm:inline',
-              wsStatus === 'connected' ? 'text-ok' : wsStatus === 'reconnecting' || wsStatus === 'connecting' ? 'text-warn' : wsStatus === 'disconnected' ? 'text-cinnabar-500' : 'text-ink-4',
+              wsStatus === 'connected' ? 'text-ok' : wsStatus === 'reconnecting' || wsStatus === 'connecting' ? 'text-warn' : wsStatus === 'disconnected' ? 'text-cinnabar-400' : 'text-ink-4',
             )}
           >
             {ws.label}

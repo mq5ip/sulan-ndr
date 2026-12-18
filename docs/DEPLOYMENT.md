@@ -160,6 +160,34 @@ systemd 单元模板要点：`User=ndr`、`Group=ndr`、Systemd 服务名 `sulan
 
 其他可调环境变量：`NDR_DOCKER_NETWORK=host`（Docker 切换 host compose）、`NDR_SYSLOG_PORT`（compose Syslog 端口映射，默认 5514）、`NDR_CAPTURE_INTERFACE`（采集网卡）、`NDR_RESPONSE_LIVE_ENABLED`（默认 `false`，防火墙联动 live 需显式开启并受审批/审计约束）、`NDR_HOST_OPS_ENABLED`（默认 `false`，主机运维操作开关）。修改 `ndr.env` 后执行 `ndrctl restart` 生效。
 
+**可选性能与缓存参数（t6 起；全部有默认值，默认即旧行为，单机离线部署无需新增任何依赖或服务）**：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `NDR_DASHBOARD_CACHE_TTL` | `10` | 非 realtime 仪表盘快照的进程内 TTL（秒），`0` 关闭缓存。 |
+| `NDR_DASHBOARD_INFLIGHT_WAIT` | `120` | 同一快照并发重建时等待 leader 的上限（秒，夹取 1–600，非法值回默认）。应不小于该部署最慢的长窗构建耗时；旧版本固定 30s。 |
+| `NDR_CACHE_BACKEND` | `memory` | `memory`（默认，进程内字典）或 `redis`（启用可选共享 L2）。默认路径不导入 `redis` 包。 |
+| `NDR_REDIS_URL` | `redis://127.0.0.1:6379/0` | 仅 `NDR_CACHE_BACKEND=redis` 时使用；可含口令，**不要**写入日志/工单/截图。诊断用 `cache_store.stats()` 对 userinfo 与错误文本做脱敏（`***@`）。 |
+| `NDR_REDIS_KEY_PREFIX` | `ndr:dash:` | 键命名空间；清理只删除本前缀下（可选子前缀）的键，不会碰共享 Redis 里的其它键。 |
+| `NDR_REDIS_TIMEOUT` | `0.2` | 连接/读写超时（秒，夹取 0.01–5.0）。 |
+| `NDR_REDIS_RETRY_SECONDS` | `30` | 失败熔断秒数（0–3600）：Redis 任一错误后在此期间不再尝试，回退本地 L1/重建；到期自动重连。 |
+| `NDR_REDIS_MAX_VALUE_BYTES` | `2000000` | 单个快照 JSON 的 UTF-8 字节上限（最小 1024），超限跳过写 L2。 |
+| `NDR_DASHBOARD_SNAPSHOT` | `1` | t17 大库长窗口快照总开关（`0/false/off/no` 关闭，回退同步构建，旧行为）。 |
+| `NDR_DASHBOARD_SNAPSHOT_TTL` | `300` | 快照“新鲜”秒数；过期后仍先返回旧快照（`snapshot_stale:true`）并在后台单飞重建。 |
+| `NDR_DASHBOARD_SNAPSHOT_WAIT` | `8` | 首次无快照时请求等待构建的上限（秒，夹取 0–60）；超时返回 `computing:true` 的降级占位，后台继续构建。 |
+| `NDR_DASHBOARD_SNAPSHOT_MIN_WINDOW` | `86400` | 启用快照的最小命名窗口秒数（默认仅 24h/7d 等 ≥24h 窗口；1h/6h/realtime 与自定义起止时间走同步路径）。 |
+| `NDR_DASHBOARD_SNAPSHOT_MIN_FLOWS` | `100000` | 表规模门槛，以 `max(flows.id)` 近似；小库走同步构建，保持读己之写。 |
+| `NDR_DASHBOARD_SNAPSHOT_ERROR_COOLDOWN` | `30` | 后台构建失败后的冷却秒数，期间不再为该键启动重建，避免失败热循环。 |
+| `NDR_CAPTURE_WRITE_QUEUE_CHUNKS` | `512` | t18 实时采集写队列容量（块，夹取 1–8192）。收包线程只在内存排队；队列满时丢弃最旧未写块并记 warning（会丢包计数），不阻塞收包。 |
+| `NDR_CAPTURE_WRITE_DRAIN_SECONDS` | `30` | t18 实时任务结束/失败时等待后台写入线程排空的上限秒数（夹取 0–600）。超时不会放弃写入：后台 daemon 线程继续提交，直到完成或进程退出。 |
+| `NDR_WS_TICKET_MAX_ENTRIES` | `10000` | t19 WebSocket 一次性票据的进程内条目上限（夹取 1–200000，非法值回默认）。满时先清过期项，再淘汰最久未消费的票据；仅记 warning 与计数。不要在运行中随意改小，否则会提前淘汰尚未过期的票据。 |
+
+Redis L2 的启用是**可选增强**：除设置 `NDR_CACHE_BACKEND=redis` 外，还需部署机已有 Redis 服务，并在离线 wheelhouse 中补入 `redis` Python 包（默认依赖清单未新增）。未安装包、服务不可达、命令报错或返回值损坏时均 fail-open：接口不会因此失败，只是退回与默认部署相同的本地缓存路径。启用与降级验证步骤、TSDB/Kafka 的评估结论见 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
+
+t18 的采集锁隔离参数 `NDR_CAPTURE_*` 仅调整进程内采集写队列的容量与收尾等待，不引入新服务、表或依赖。队列是有界内存缓冲而非持久化 MQ：数据库长时间不可用或队列过小时会丢弃最旧块，需结合日志与采集计数判断；排障见 [OPERATIONS.md](OPERATIONS.md) §8.4，机制与压测边界见 [PERFORMANCE.md](PERFORMANCE.md) §10。
+
+t19 起 WebSocket 一次性票据保存在**单进程内存**（不是数据库或 Redis），签发不再等待 SQLite 写锁；默认只支持一个 uvicorn worker，多 worker 不共享票据，重启会使未过期票据失效（客户端重取即可）。票据审计在锁争用时最多等待约 50ms 后跳过，不阻断签发；正常无锁时仍写审计。部署默认保持不变，排障与 `/health` 的 `ticket_store` 计数见 [OPERATIONS.md](OPERATIONS.md) §8.5，机制与边界见 [PERFORMANCE.md](PERFORMANCE.md) §11。
+
 ## 7. 升级与回滚
 
 ```bash

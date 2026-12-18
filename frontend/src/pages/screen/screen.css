@@ -407,3 +407,71 @@ html[data-reduce-motion='true'] .tj-ac-edge--flow {
   stroke-dasharray: none;
   opacity: 0.9;
 }
+
+/* ---------- 地理态势 3D：可旋转球体、方向箭头/飞线粒子与可滚动侧栏（需求6） ---------- */
+.tj-screen-grid.tj-geo-layout-grid {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  align-content: start;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--tj-cyan-500) 32%, transparent) transparent;
+}
+.tj-geo-map--3d {
+  cursor: grab;
+  min-height: 520px;
+  touch-action: none;
+  background-image:
+    radial-gradient(ellipse 52% 60% at 50% 46%, color-mix(in srgb, var(--tj-cyan-500) 13%, transparent), transparent 68%),
+    repeating-linear-gradient(0deg, transparent 0 37px, color-mix(in srgb, var(--tj-cyan-500) 3%, transparent) 37px 38px);
+}
+.tj-geo-map--3d.is-dragging-rotate { cursor: grabbing; }
+.tj-geo-map--3d.is-dragging-pan { cursor: move; }
+.tj-geo-map--3d .tj-geo-land {
+  fill: color-mix(in srgb, var(--tj-cyan-500) 11%, transparent);
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 42%, transparent);
+  stroke-width: 0.6;
+}
+.tj-geo-map--3d .tj-geo-graticule path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 11%, transparent);
+  stroke-width: 0.45;
+}
+.tj-geo-arc-group { outline: none; }
+.tj-geo-arc-group:focus-visible .tj-geo-arc--focus,
+.tj-geo-arc-group:focus-visible .tj-geo-arc {
+  opacity: 1;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tj-cyan-500) 88%, transparent));
+}
+.tj-geo-arc-arrow { transition: opacity 160ms ease; }
+.tj-geo-arc-group:hover .tj-geo-arc-arrow { opacity: 1; }
+.tj-geo-flow-dot { filter: drop-shadow(0 0 2px currentColor); pointer-events: none; }
+.tj-geo-detail-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--tj-cyan-500) 36%, transparent) transparent;
+}
+.tj-geo-detail-scroll::-webkit-scrollbar { width: 5px; }
+.tj-geo-detail-scroll::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tj-cyan-500) 36%, transparent);
+}
+.tj-geo-attack-detail .tj-screen-detail__body {
+  background: radial-gradient(ellipse 60% 50% at 50% 0%, color-mix(in srgb, var(--tj-cyan-500) 6%, transparent), transparent 70%);
+}
+.tj-geo-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+@media (max-width: 1279px) {
+  .tj-geo-page { overflow-y: auto; }
+  .tj-geo-map--3d { min-height: 500px; }
+}
+@media (max-width: 639px) {
+  .tj-geo-map--3d { min-height: 450px; }
+  .tj-geo-map--3d .tj-geo-label { font-size: 9px; }
+}
+@media (prefers-reduced-motion: reduce), (update: slow) {
+  .tj-geo-flow-dot { display: none; }
+}
+html[data-reduce-motion='true'] .tj-geo-flow-dot { display: none; }
+html[data-reduce-motion='true'] .tj-geo-arc-arrow { transition: none; }

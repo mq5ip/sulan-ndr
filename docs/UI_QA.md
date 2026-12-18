@@ -942,3 +942,269 @@
 ### 29.4 未验证边界
 - 本成员未重跑真实 Chromium 的真实鼠标命中/E2E；回归证明的是加载实际 CSS 后 jsdom 计算的 `pointer-events` 与源码规则隔离，真实浏览器中的元素命中、拖拽/滚轮/触摸仍需 t4/qa-browser 复验。
 - 本修复未修改 `TopologyGraph.tsx`；背景 rect 的 `pointer-events:none` 语义和 SVG 自身 `pointer-events:none` 由既有样式保留，边命中仍依靠 `.tj-topology-edge-hit { pointer-events:stroke }`。
+
+---
+## 30. 2026-12-18 访问关系图 3D 动态场景重构（需求 5 / t1）
+
+### 30.1 范围与交付
+- 仅修改/新增：`src/frontend/src/pages/screen/TopologyPage.tsx`、`src/frontend/src/pages/screen/TopologyPage.test.tsx`、`src/frontend/src/pages/screen/topology/TopologyGraph.tsx`、`src/frontend/src/pages/screen/topology/topology3d.ts`、`src/frontend/src/pages/screen/topology/topology3d.test.ts`、`src/frontend/src/pages/screen/topology/topology.css`，以及本节 `src/docs/UI_QA.md`。未改共享 `ScreenLayout`/`ViewportControls`/后端/依赖，未提交、未改版本号、未发布。
+- 既有右侧风险节点、Top 流量、关系/邻接/probe 归属/下钻清单、搜索与关系类型筛选逻辑保留；`TopologyPage.tsx` 只调整 3D 说明文案、图容器最小高度与手势提示。
+
+### 30.2 三维呈现、操作与滚动
+- **确定性透视相机（无新依赖）**：新增 `topology3d.ts` 的纯函数相机与投影。场景 1060×690、焦距 920；外部端点/内部资产/采集探针分别落在不同半径与高度的轨道，环内均匀分布、超出容量升到下一层环；每个节点由 `projectTopologyPoint` 做 yaw/pitch 透视投影，以投影深度写 `data-depth`、节点 z-index 和透视缩放，SVG 绘制落地光柱、轨道环与按 key 固定的二次贝塞尔连线。未引入 three.js/WebGL，3D 是 SVG/DOM 的实时透视投影，不是预录动画。
+- **方向/流量/涉警**：连线在目的节点前收束为方向箭头，`marker-end` 按 normal/risky/selected/active/dim 五种语义着色；线宽继续由真实流量产出 `strokeWidth`；涉警边继续有 glow + flow + stream 动效与非涉警 pulse，节点沿用 critical/high 风险属性、告警徽标与强调色。选中节点只保留一跳邻接关系高亮，其余变暗；选中/悬停关系有独立箭头/标签，选中关系显示流量与告警标签。变暗节点仍可点击切换选中（不通过 `pointer-events:none` 禁用）。
+- **旋转/缩放/平移/重置**：左键拖拽旋转（3px 阈值防误触）；Shift+拖拽或右键拖拽平移；方向键环绕（←/→ 偏航 12°、↑/↓ 俯仰 8°），Shift+方向键平移 36px；+/- 或既有 ViewportControls 按钮乘性缩放（0.5×–3.5×，步进 1.25），0/Escape/复位按钮重置 yaw/pitch/zoom/pan；节点、边命中、展开按钮与控件区 pointerdown 不触发相机拖拽。舞台有可见 focus 样式；原节点/关系 aria-label、aria-pressed、Enter/Space、双击下钻仍保留。
+- **不吞页面滚动**：滚轮默认是页面/网格纵向滚动——舞台 native `wheel` 监听在默认模式不调用 preventDefault、不改变相机；只有显式切换「滚轮缩放」（`topology-wheel-mode`，aria-pressed=true、文案切换）或 Ctrl/⌘+滚轮才 preventDefault 并缩放。根容器同时带共享滚轮缩放所需的 `data-zoom-pan-ignore` / `data-zoom-pan-wheel-ignore`，避免外层大屏把拓扑内滚轮劫持为整屏放大。
+- **滚动容器与响应式**：`.tj-screen-grid.tj-topology-layout-grid { overflow-y:auto; overscroll-behavior:contain; align-content:start }` 在全部宽度启用纵向滚动；拓扑图面板最小高提升到 620px（`sm` 680px、`xl` 保留 620px），图包装 min-height 480/520px，让固定满屏的 ScreenLayout 内也能纵向滚动到图下方与右侧详情。窄屏仍单列、行轨 max-content；已有四主题 token 继续驱动节点/轨道/箭头颜色；reduced-motion 关闭 pulse/beacon/transition，暂停时移除流线节点仅保留静态几何。
+- **实时契约**：刷新数据仅重算投影节点/连线，不重置相机（相同 `scopeKey` 保留旋转、俯仰、缩放、平移与展开层），切时间窗/含探针/网段等 scope 变化才复位相机与折叠。暂停/恢复、时间窗、搜索、关系类型筛选、含探针、四主题与既有 `data-testid` 均保持；新增 `topology-camera-readout`、`topology-wheel-mode` 增量钩子，`data-yaw`/`data-pitch`/`data-pan-x`/`data-pan-y`/`data-projection="perspective"`/`data-wheel-mode` 用于可测状态。
+
+### 30.3 新增/更新测试
+- 新增 `topology/topology3d.test.ts`（11 例）：初始相机与独立副本、yaw/pitch/pan 归一化夹紧与非法输入、zoom 边界与 1.25 步进、transform 字符串（平移/缩放不包含旋转）、三轨道不同半径/高度与超容量换环、索引防御、投影中心/透视近大远小/旋转俯仰变化/自适应 fit、65 点闭合轨道环、确定性贝塞尔与零长度防 NaN、标签锚点分离。
+- 更新 `TopologyPage.test.tsx`：图层/轨道断言改透视 3D（偏航/俯仰/深度/节点 style.left 变化而旋转不改 CSS transform）；方向键旋转、Shift+方向键平移、Escape/0 复位；普通滚轮不取消且不缩放、显式切换后滚轮缩放并取消、Ctrl+滚轮始终缩放、切回滚动后恢复；左键拖拽旋转而非平移；拖拽节点不移动相机；3px 抖动阈值；Shift/右键平移；pointercancel 收尾；实时刷新同 scope 保持 yaw/zoom/transform；暂停移除涉警 flow/glow 且恢复后重现；原有节点/关系选中、搜索、筛选、展开、空态、探针归属与错误态回归保留。
+- 加强原 pointer-events 用例：实际注入 CSS 读取 computed 值，验证滚动网格 `overflow-y:auto`、滚轮模式/缩放控件/展开按钮/边命中均命中可用；选中节点后变暗的其它节点 computed pointer-events 仍非 none 且能点击切换选中；防回归断言 3D 变暗节点规则不得含 pointer-events:none、滚轮按钮样式存在。既有 `topologyLayout`(16)、`topologyInsights`(12)、`topologyView`(13) 未改动。
+
+### 30.4 本成员实跑结果
+| 命令 | 结果 |
+| --- | --- |
+| `npx vitest run src/pages/screen/TopologyPage.test.tsx src/pages/screen/topology --reporter=dot`（workdir `src/frontend`，最终改动后） | exit 0；5 个文件 / 70 个用例全部通过，Duration 8.69s（仅既有 React Router Future Flag 警告） |
+| `npm test -- --reporter=dot`（workdir `src/frontend`，最终改动后复跑） | exit 0；99 个文件 / 764 个用例全部通过，Duration 34.95s（仅既有 React Router future flag 警告；其它页面的 act 警告属既有基线） |
+| `npm run build`（workdir `src/frontend`，最终改动后；含 `tsc --noEmit`） | exit 0；built in 12.77s；`TopologyPage-DtYvNdud.js` 60.81 kB / gzip 19.48 kB |
+| `npm run typecheck`（workdir `src/frontend`，最终改动后复跑） | exit 0（tsc --noEmit 无输出/无错误） |
+
+### 30.5 未验证边界（必须由独立浏览器验收/集成补证）
+- 上述交互均为 jsdom 中 React Testing Library 的合成 PointerEvent/MouseEvent/WheelEvent 与 mock dashboards/react-query；没有在真实 Chromium/Edge 里连真实登录态、后端与 WebSocket 操作。真实 pointer capture、命中测试、滚轮是否确实驱动网格滚动、触控板/触摸手感、标签在特定分辨率的遮挡和边距未做浏览器级证明；普通滚轮的 `dispatchEvent` 返回 true 只能证明监听在这一层没有 preventDefault，不等于真实页面滚动量已验收。
+- 未做 1920×1080、1440×900、390px 宽及四主题的真实截图/独立视觉走查；节点随透视缩放和轨道排布的拥挤程度、对比度、可读性、顶部读占据窄屏是否与控件重叠、右侧下钻是否可滚到，仍需 qa-browser/实机验证。
+- 未做帧率/内存性能测量或大节点规模压力测试；未验证 `prefers-reduced-motion` 与 `data-reduce-motion=true` 在真实浏览器动画行为（仅 CSS 规则/组件条件渲染）。
+- 全量绿灯是该工作树时点快照；此后其他成员如再改共享代码需集成阶段重新 typecheck/全量 vitest/build。未提交、未改版本、未发布；不得将本节当作真机发布通过结论。
+
+---
+
+## 31. 2026-12-18 态势总览 CanvasGradient.addColorStop 颜色根因修复（需求10 / t4）
+
+### 31.1 根因链与复现边界
+- `addColorStop` 的异常来自 ECharts 的 Canvas 渲染层：zrender `canvas/helper.js:getCanvasGradient` 把每个 `colorStops[i].color` 直接传给浏览器，未验证；其 `tool/color.js:parse` 只支持 legacy 命名色、#hex、逗号 rgb/rgba/hsl/hsla。`animation/Animator.js:Track` 对渐变 stop 先 `color.parse()`，再做关键帧插值。缺失/null stop 可产生题述 `The value provided ('undefined') could not be parsed as a color.`；非有限 offset 另有 non-finite 异常。
+- 现有 resolver 虽把 CSS 表达式交给隐藏探针 `getComputedStyle`，但按现代 CSS Color 4 输出 `color(srgb 0.184314 0.713726 0.85098 / 0.34)`。它在 Chromium 原生 canvas 可画，却不被 zrender `color.parse` 识别：独立 zrender 的真实动画探针用该 computed 值作渐变起止色收到约 103 条 `TypeError: Cannot read properties of undefined (reading '0')`（Track.step → interpolate1DArray）；直接向 ECharts 传原始 `color-mix(...)` 或缺失 color 的 stop 可复现 addColorStop 异常。另，缺失自定义属性但语法可解析的 `var(--missing)` 会被浏览器算成 currentColor（深色浅色主题为白/黑），旧 resolver 会缓存这个假颜色。
+- **诚实边界**：当前工作树用实际 `OverviewPage` + 实际 `buildTrafficTrendOption`、EChart/zrender、四套真实主题 token 在 Headless Chromium 的页面级夹具中（route 拦截 API 返回规范真实形状），修复前也未复现题述 `'undefined'` 的整页报错；观察到的是每次绘图的渐变 stop 为 `color(srgb ...)`。因此这里修的是已证实的颜色格式不兼容与渐变输入边界，不声称拿到了线上原始响应/堆栈或已逐字重现线上总览崩溃。
+- 错误文案定位应区分同步 React 渲染与异步 canvas：路由级 `pages/errors/RouteErrorPage.tsx`（errorElement）及 `PageErrorBoundary` 只接住其子树渲染/生命周期异常；zrender 动画帧中的 `addColorStop` 可仅作为 window `pageerror` 出现，不必然被 React boundary 捕获。本修复不改错误文案、不吞异常、不增加 try/catch；从输入源消除非法颜色。
+
+### 31.2 根因修复
+- `src/frontend/src/charts/cssColor.ts`：新增纯函数 `normalizeCanvasColor`，把 `color(srgb r g b / a)`（通道支持 0..1 与百分比、alpha clamp）规范成 zrender 可解析的 legacy `rgba(...)`；只放行已支持的 legacy 颜色，其余返回 null。`createCssColorResolver` 对语法非法表达式、缺失且无 fallback 的变量、未知计算值统一回退 `transparent`（只替换非法颜色，不改业务文案/数据/布局）；保留探针 `transition:none!important` 防主题切换读到中间色。
+- 共享 EChart 入口的 `resolveChartOption` 对 `linear`/`radial` 渐变的 `colorStops` 做局部输入防御：null/非对象 stop 补为透明并均分 offset，非有限 offset 按序均分，有限 offset clamp 到 [0,1]，缺失/错型/非法 stop.color 回退透明；stop.color 只解析一次，合法额外字段保留。用 WeakMap 保存净化后的克隆，支持共享对象、数组别名与循环引用；不修改调用方 option。全部图表都走共享 EChart（生产 `echarts.init` 仅 `charts/EChart.tsx` 一处），共享 resolver 同时覆盖柱状图、主机监控等标量 `var()/color-mix()` 颜色，无需各页自行 try/catch。
+- `src/frontend/src/charts/TrendChart.tsx`：保留既有空数组/坏行防御；非字符串/空串 `series.color` 回退主题色。共享 `withAlpha` 不再对 undefined 调 `.trim()`；非法/非有限 alpha、非法颜色安全回退；合法 6 位 #hex 仍输出 `rgba(r,g,b,a)`，CSS 表达式仍交给共享 resolver，最后仍由 EChart 渐变边界兜底。未改队友既有 EChart 生命周期/ResizeObserver 改动。
+
+### 31.3 回归测试与自动化验证
+- 新增 `src/frontend/src/charts/cssColor.test.ts`（16 例）：四主题真实 computed 色（xuanqing 47/182/217、haoyue 11/118/149、liujin 219/166/62、qinglan 62/198/168，alpha 34%/2%）转 legacy rgba；百分比/`none`/越界/非法输入；缺失 CSS 变量与 fallback；梯度 stop 缺字段、null/undefined/NaN/±Infinity/错型、offset 均分与 clamp、不修改入参、共享引用/循环、函数与 HTML 不误改；真实 `buildTrafficTrendOption` 经 resolver 后不再含原始 color-mix；`withAlpha` 正常与畸形输入。
+- 新增 `src/frontend/src/charts/cssColorEChart.test.tsx`（2 例）：mock echarts/core 记录 setOption，真实 EChart + StrictMode + 真实实时/24h traffic option。严格模式只保留一个活动实例；输出渐变仅 2 个渐隐 stop、合法 legacy 颜色且原 option 不变；更新 themeVersion 只 setOption 不 dispose；同一图表 rerender 切 24h 复用实例；向活动图表注入 NaN/Infinity/null stop 与 color-mix 的更新被规范为 offset [0,1/3,2/3,1] 且颜色合法。既有 arrayProps/EChart/theme/overviewTrafficOption/OverviewPage.robustness 套件保持通过。
+
+| 命令（workdir `src/frontend`） | 最终实跑结果 |
+| --- | --- |
+| `npm.cmd run typecheck` | exit 0，`tsc --noEmit` 无错误 |
+| `npm.cmd test -- --run src/charts/cssColor.test.ts src/charts/cssColorEChart.test.tsx src/charts/arrayProps.test.tsx src/charts/EChart.test.tsx src/charts/theme.test.ts src/pages/screen/overviewTrafficOption.test.ts src/pages/screen/OverviewPage.robustness.test.tsx` | 最终新增集成例单独复跑 1 文件/2 例通过；此前其余 6 文件/38 例通过（初次新增集成例的 mount 目标写法已修正后复跑） |
+| `npm.cmd test` | exit 0；101 个文件 / 782 个用例通过，68.50s；stderr 仅既有 React Router Future Flag warnings |
+| `npm.cmd run build` | exit 0；Vite built in 26.07s，tsc + 生产 bundle 成功（含更新后的 EChart/OverviewPage 分包） |
+
+### 31.4 真实 Chromium 页面级复验（非后端 E2E）
+- 环境：已装 Chrome Headless（Chromium 158）、已装 Python Playwright；临时 esbuild 入口（均已删除，不参与产品构建）挂真实 React `OverviewPage`、QueryClient/MemoryRouter、真实图表与样式 token/构建 CSS，`page.route` 以规范 overview/traffic JSON 按 window 应答；安装 `CanvasGradient.prototype.addColorStop` 记录包装（不是无效的 CanvasRenderingContext2D 方法），同时监听 pageerror 与 console.error。
+- 修复前 default：三画布尺寸约 217×238、679×282、679×170，实际记录的 stop 是 `color(srgb 0.184314 0.713726 0.85098 / 0.34|0.02)`。修复后 default：stop 仅 `rgba(47,182,217,0.34)` / `rgba(47,182,217,0.02)`，bad=0、pageerror=[]、console.error=[]；实时/历史真实数据形式无空态崩溃。
+- 串行变体均 exit 0、badCount=0、errors=[]：畸形 overview/traffic（null/错型容器与字段）；StrictMode default 与 malformed（开发态 API 各请求两次但无错误）；stress 连续 5 次主题（xuanqing→haoyue→liujin→qinglan→xuanqing）再真实点击 1H/6H/24H/7D/30D/实时。stress 观察到 312 次 addColorStop 全为合法 legacy rgba、3 画布仍在且活动图尺寸正常，请求按切换窗口对齐并最终回 realtime。
+- 临时探针（`output/t4-probe/`、`src/frontend/t4-zr-entry.ts`、`src/frontend/t4-overview-entry.tsx` 及 Python 缓存）用后清理，非正式交付；证据为实际命令输出与截图（截图亦为临时输出）。
+
+### 31.5 未验证边界
+- 页面级 Chromium 复验是固定规范/畸形 API 夹具的前端自治验证，不是连接运行中 NDR 后端、真实认证/WebSocket、真实数据库响应与实体机的发布验收；当前正常数据未直接复现题述 `'undefined'` 的整页异常，需在目标机升级后观察真实日志/窗口刷新行为。
+- 真实浏览器只实测本机已装 Chromium；未测 Firefox/Safari/旧 WebView、ECharts SSR、Canvas 原生 export。`transparent` 是非法 stop 的局部降级语义（该 stop 不再着色），未替用户改数据，也未保证它看起来与原本合法主题色一致。
+- 全量绿灯与 build 是当前工作树时点快照；并行队友仍可能调整共享文件，集成/发布前需独立复跑。未改版本、未提交、未发布。
+
+---
+## 32. 2026-12-18 3D 地理态势地球、攻击详情联动与实时稳定性（需求 6 / t2）
+
+### 32.1 范围与实现边界
+- 本任务前端改动：`pages/screen/GeoPage.tsx`、`worldMap.ts`、新增 `geoGlobe.ts` / `GeoAttackDetail.tsx` 及对应测试；`realtime/ws.ts` / `hooks.ts`、`app/RealtimeBridge.tsx`、`layouts/ScreenLayout.tsx` 及对应测试；`pages/screen/screen.css`（追加 GEO 3D/滚动样式）。文档仅追加本节。未改后端、接口契约、依赖、版本号，未提交、未发布。
+- 未新增 three.js/WebGL：新 `geoGlobe.ts` 用纯函数正交投影构建 3D 球体，陆地由 world-atlas 经纬度环逐帧裁剪重投影、经纬网采样可见段；运行真实数据但仍是 SVG/DOM 渲染。新 `GeoAttackDetail.tsx` 仅使用现有 captureApi.flows / alertsOpsApi.list / incidentsApi.list 按需补齐明细。
+
+### 32.2 球面交互、方向与区域定位
+- 地图 `geo-map` 保留 group/tabIndex 语义，增量 `data-projection="orthographic-3d"`、`data-lon`/`data-lat`、`data-zoom`、`data-motion`。左键拖拽旋转（3px 阈值，pointer capture/cancel）；Shift 或右键拖拽平移；滚轮/双指缩放（`passive:false`）；+/- 或 ViewportControls（`geo-viewport-*`）缩放，0/Escape/复位按钮复位。方向键旋转、Shift+方向键平移；控件、标记和边缘不会误触发手势。`geo-camera-readout` 显示球心经度/纬度/缩放；`data-reduce-motion` 或系统 reduced-motion 时停自动轮播与动态粒子，用户输入停轮播。
+- 攻击弧线使用经纬度三点球面插值（大圆）与弧高，正反面裁剪只画可见段。末端绘制实心方向箭头（`data-geo-direction-arrow`），箭头沿终点切线；可减少动态时弧上显示 `animateMotion` 流动粒子 `.tj-geo-flow-dot`。线宽由真实 flows/严重度加权，正常/可疑/恶意的色与图例保留；轮播聚焦加 halo/终点 ping。悬停/聚焦/键盘可操作，箭头为 `aria-hidden`、弧标题说明源→目的及流量/会话/告警。
+- 国家/地区排行点击按该国家首个（流量最大）点位经纬度调用 `focusGlobeLocation` 定位并选中，相机缩放至少 2×，不再依赖旧静态投影坐标。国家名用既有 `countryNameZh`/数据名映射中文；`displayCountryName` 的未知/内部/XX 处理保持，城市显示原文不翻译。
+
+### 32.3 点位、攻击弧与实时流详情联动
+- 点位/选中卡展示 IP、威胁/国家或内部/未知徽章、中文国家、原始城市、经纬度（4 位小数，仅非内网有效值；否则 —）、ASN/组织、流量/会话/告警/攻击类型，并保留“检索该 IP 的全流量”。未知 GeoIP 公网点仍可列/选中且不会伪造坐标。
+- 点击弧线或实时攻击流条目（Enter/Space 可达）打开 `geo-attack-detail` ScreenDetailDialog（aria-modal、Esc/遮罩关闭、焦点返回），同时锁定/聚焦该弧并停轮播。聚合区用已有 GeoArc/GeoPoint 展示源/目的、中文国名+原文城市、经纬度、流量、会话、告警、攻击类型；不会在缺失字段时编造。
+- 详情内按当前时间窗、当前流向请求 `/capture/flows`（最多 5 条，取协议、应用协议、源/目的端口、时间、字节），并对源目的/反向告警和事件各查一次后按 id 去重（每条最多 5）。`geoDetailWindowRange` 为 30d 明细显式限定 30×24h，避免明细接口退化为默认 24h（既有聚合的 30d 约定不变）。Flow 缺失/未知显示 —；请求中/失败可重试/空态明确写“当前时间窗未返回”，不把空结果说成无攻击。底部提供处置入口：源/目的全流量检索、告警中心、事件工作台；事件提供打开事件攻击链 `/events/{id}?tab=attack-chain` 与大屏攻击链 `/screen/attack-chain?incident={id}`。实时的单条地理弧接口本身不含端口/协议/时间/事件 ID，所以这些必须由点击后的真实关联查询补齐。
+
+### 32.4 列表滚动、固定高度与不吞滚动
+- 实时攻击流不再只显示前 6 条：全部当前窗口弧线放在固定高度滚动区（约 286px 面板、内部 min-h-0 flex-1 overflow-y-auto），国家/地区排行独立 flex/min-height～max-height 滚动，未知位置 194px 固定面板滚动。三栏均设置 `tj-geo-scroll`（overflow-y:auto、overscroll-behavior:contain）与 `data-zoom-pan-ignore`/`data-zoom-pan-wheel-ignore`，外层 ScreenLayout 不再把列表滚轮劫持为整屏缩放。
+- 全页/主网格及窄屏响应式：`.tj-screen-grid.tj-geo-layout-grid` 可纵向滚动；地图最小高 520px，窄屏降低但仍可滚到右栏；四主题继续使用 `--tj-*` token。地图的滚轮捕获仅在地图自身，右栏滚动区不拦截；地图内滚轮缩放不会造成整屏缩放。
+
+### 32.5 刷新风暴与 WS 降级的根因修复
+- **Geo 查询合并**：不再用通用 `useScreenLive` 的整前缀失效；直接订阅 WS 类型，只在 realtime 下、距上次实际请求至少 10 秒（`MIN_GEO_REFRESH_MS`）才失效当前 exact `['screen','geo',win]` active 查询。短时间多个事件共享一个 timer；同窗口的刷新不清相机/展开/选中，不会为每条 stats/alert 重复请求。`refetchInterval` 仍尊重 realtime/暂停/页面隐藏/错误退避，但给基础间隔设 10 秒下限，避免轮询与 WS 叠加。ScreenLayout 的 15 秒软刷新明确跳过 Geo。切时间窗会清选中/锁定/详情/轮播并 reset 相机，并重新走该窗口查询。
+- **重连去重**：`RealtimeClient.start()` 在 connected/connecting/reconnecting、socket 或票据在途、退避 timer 存在时幂等返回；`scheduleReconnect` 只保留一个 timer、不重置退避；旧 socket 的重复 onclose 不另起请求；stop 使在途票据序列失效。ticket 请求仍单飞，401 仅刷新后重试一次。
+- **错误可解释**：连接快照增量 ` {status, issue} `（issue: ticket/auth/connection/null），新增 `useWsConnection`；ticket 503/网络/畸形响应、认证刷新失败或无令牌、已连后断开分别进入 ticket/auth/connection 状态并退避重试，`getConnectionSnapshot` 引用稳定。ScreenLayout 底栏新增 `ScreenWsIssue`：非 connected 且 issue 非空显示 `screen-ws-issue`（role=alert，title 说明自动退避且页面轮询保持更新）；原 WS 状态标签保留。
+- **桥接失效合并**：`RealtimeBridge` 用可单测的 `createRealtimeInvalidationScheduler`：alert.* / broadcast.* 在 350ms 窗口只各触发一次对应 key，重连回调在 500ms 窗口只触发一次全量活跃查询失效（不叠加成多次），并统一 `refetchType:'active'`，不再刷新无活跃观察者的缓存；卸载清 timer/回调并 stop。这样即使多次重连或一串事件也只产生有界请求。注意这是限流/单飞请求风暴修复，不是宣称后端或网络事件本身消失。
+
+### 32.6 新增/更新测试与本成员实跑证据
+- `pages/screen/geoGlobe.test.ts`（6 例）：正交球初始朝中国、背面美国不可见；旋转归一化/纬度夹紧；缩放滚轮边界/平移/复位/聚焦；陆地裁剪与经纬网路径全为有限 SVG 指令并随相机改变；大圆弧可见/背面隐藏/方向切线。`GeoPage.runtime.test.tsx`（11 例）：真实 GeoPage + 路由/QueryClient，mock 地理聚合与三详情 API；3D 投影/方向箭头/粒子、键鼠旋转缩放复位、国家点击区域定位、原文城市/中文国/经纬度/ASN、未知 —、点弧三 API 当前+反向与去重/空错态/重试/关闭、实时流全部条目点击详情、刷新保相机、切窗复位路由、31 秒内持续 WS 事件查询次数有界、CSS 滚动/ignore 规则、GeoIP 缺失空态。既有 `GeoPage.test.ts` 的导出文案 5 例保持。
+- 相邻既有纯函数 `geoArcs.test.ts` / `geoState.test.ts` / `realtime.test.ts` / `useScreenLiveWindow.test.tsx` 回归保持。新增 `GeoAttackDetail.window.test.ts`（2 例：30d 详情显式 30×24h 边界、实时 60 秒保持）；`realtime/ws.test.ts`（5 例：ticket 503 退避与幂等、401 刷新失败/无令牌 auth、连接断开单飞与重连回调一次、stop 丢弃在途票据、4401 刷新失败退避）；`app/RealtimeBridge.test.tsx`（5 例：事件 350ms 合并、多次重连 500ms 合并且不与事件叠加、dispose、组件认证/卸载、未认证 stop）；`layouts/ScreenLayout.wsIssue.test.tsx`（2 例：ticket 文案/role/title/轮询说明、auth/connection 与 connected/null 不误报）。
+
+| 命令（workdir `src/frontend`，最终改动后） | 本成员实跑结果 |
+| --- | --- |
+| `npm.cmd run typecheck` | exit 0（tsc --noEmit 无错误；修完测试 mock 签名后复跑） |
+| `npx vitest run src/pages/screen/geoGlobe.test.ts src/pages/screen/GeoPage.test.ts src/pages/screen/GeoPage.runtime.test.tsx src/pages/screen/geoArcs.test.ts src/pages/screen/geoState.test.ts src/pages/screen/realtime.test.ts src/pages/screen/useScreenLiveWindow.test.tsx src/realtime/ws.test.ts src/app/RealtimeBridge.test.tsx src/layouts/ScreenLayout.wsIssue.test.tsx --reporter=dot` | exit 0；10 个文件 / 69 个用例通过 |
+| `npx vitest run src/pages/screen/GeoAttackDetail.window.test.ts src/pages/screen/GeoPage.runtime.test.tsx --reporter=dot`（最终明细时间窗改动后复跑） | exit 0；2 个文件 / 13 个用例通过（其余 8 个定向文件在合并时已通过） |
+| `npm.cmd test -- --reporter=dot`（最终明细时间窗改动后复跑） | exit 0；107 个文件 / 813 个用例全部通过，Duration 74.79s；stderr 为工作树既有的 React Router Future Flag/act 警告 |
+| `npm.cmd run build`（最终明细时间窗改动后复跑） | exit 0；Vite 24.62s，tsc+生产 bundle 成功；GeoPage 分包约 118.03 kB / gzip 43.93 kB（包含离线世界地图几何，非声称性能测量） |
+
+### 32.7 未验证边界（不可当作真机验收）
+- 未做真实 Chromium/Edge 的页面级或 E2E 验证；当前仅 jsdom + React Testing Library 的合成 Pointer/Wheel/Keyboard 事件与 mock API/WebSocket。真实滚轮在固定高度列表中是否顺畅（需确认不被 `.tj-screen-root`/ScreenLayout 捕获）、地图 pointer capture、触摸板双指、球面陆地大量路径点的帧率/CPU/内存、真实投影在 1920×1080/1440×900/390px 与四主题的可读性/对比度/标签遮挡均未用截图或性能采样证明。高纬陆地/极区裁剪与流动粒子观感尤其需要独立浏览器走查。
+- 详情 API 使用路由测试 mock 验证调用方向与 UI；未连接运行中的后端验证 `/capture/flows`、`/alerts`、`/incidents` 的真实返回字段、权限、时区/时间窗边界与大数据耗时。GeoArc 本身没有 port/protocol/time/incident_id，点击后查询若当前窗口无对应记录会显示 —/空态，这是接口事实，不是补造字段。
+- WS 稳定性测试用 FakeSocket/fake timers 验证单飞、退避、快照与合并调度；未对真实网络断连、刷新并发/过期、代理超时、WebSocket 服务端限流与后端高并发查询压力做实测。`fetchWsTicket` 仍沿用既有 fetch 行为（无新增 AbortController 超时）；若请求永久 pending，旧连接/票据状态会等待实际网络层结算。
+- 全量 107/813 与 build 是本任务结束时的共享工作树快照，包含队友并行改动；集成/发布前仍需独立复跑与浏览器验收。未提交、未改版本、未发布；本节不构成需求 6 的独立验收通过结论。
+
+---
+## 33. 2026-12-18 四主题可读性与对比度修复（需求 4 / t5）
+
+### 33.1 范围与结论
+- 本任务只改前端样式/组件/测试与本节文档：四主题设计令牌、Tailwind 主题别名、共享控件与页面内文字/图标语义色、禁用/低强调态；不改接口、布局结构、业务文案、依赖、版本号，不提交、不发布、不读凭据。共享工作树包含队友改动，本节只声明本成员实际修复与验证的内容，不代替独立验收。
+- 修复前检查台实测：四主题分别有 47 / 60 / 32 / 34 个文字节点对比度低于 4.5:1，最低仅 1.52 / 1.37 / 1.59 / 1.62；禁用态用透明度整体淡出、深朱红直接作正文/危险按钮前景、Tailwind 默认调色板泄漏均会削弱主题语义。修复后对最终构建 CSS 复测：四主题各 150 个文字节点全部达标，最低分别 4.83 / 5.12 / 4.70 / 5.42，pageErrors=0。
+
+### 33.2 根因与修复
+- **中性文字等级在表面色上不足**：`text-3` 在部分 `bg-3/bg-4` 失落 AA，`text-4`（时间、辅助说明、SQL 行号、空值等真实正文）在四主题所有底色都不足。重新校准四套主题的 text-3/text-4，保留一级到四级对比度递减；在 `bg-0…bg-4` 上四主题 text-3 均 ≥5:1，text-4 均 ≥4.65:1（最终字面令牌见 `src/frontend/src/styles/tokens.css`，由实跑测试逐主题读取校验）。
+- **强调色两种角色混用**：饱和 `cyan-500/gold-500/cinnabar-500` 用于实心背景、图表线/柱；软色底上的前景改用 400 档，暗底提亮、浅底皓月压深；`gold-500` 同时作为正文色单独保证浅底及软色底可读；`ok/warn/simulated/sev-high/sev-low/sev-info` 全部重新校准。`sev-critical` 使用亮朱 `cinnabar-400`，`sev-medium` 使用 `gold-400`；`danger` 仍别名 `cinnabar-500` 仅作填充语义，不再直接用它写正文。
+- **实心按钮前景错误**：主按钮按压态原先把深色 `ink-1` 放到更暗的 `cyan-700`，四主题不达标；危险按钮在 `cinnabar-600/500` 上使用 `ink-1`，多主题不达标。现主按钮按压态保留 `on-accent`；危险按钮使用 `bg-cinnabar-500 text-on-accent hover:bg-cinnabar-400`；轮廓危险按钮文字用 `cinnabar-400`。`on-accent/on-gold/on-ok` 按实际强调底逐一验证。
+- **禁用/弱化不能靠整体透明度**：Button/IconButton、Input/Textarea/Select、Checkbox/Switch/Radio/Slider、Tabs、DateRangePicker 及页面的关键禁用/辅助文字，不再使用会连带降低已校准前景色的 `opacity-45/50` 或等价低透明度，而降级到已通过对比度的中性/语义文字色；Banner 关闭键、帮助/延迟文字等也移除低透明度。剩余透明度只用于网格/光晕/装饰线段/图标等非正文装饰，不把这些装饰当成文字验证。
+- **Tailwind 扩展默认调色板泄漏与缺映射**：`extend.colors.cyan/gold/cinnabar` 合并默认色板曾令 `text-cyan-300` 编译成固定 `rgb(103 232 249)`、未知变量；`gold-300`、`cinnabar-300/400` 等没有稳定令牌规则。现明确映射 `cyan-200/300 → var(--tj-cyan-400)`、`gold-300/400 → var(--tj-gold-400)`、`cinnabar-300/400 → var(--tj-cinnabar-400)`；源码内不再用 `text-cyan-500`、`text-cinnabar-500`、`text-danger` 作前景。构建产物 `index-dVDFa-JJ.css` 实查上述别名分组均为 `var(--tj-*)`，不含旧 disabled opacity 规则或 `text-danger` 前景规则。
+- **图表同源验证**：`charts/theme.ts` 的轴、图例、标题、空态及系列色均引用 `--tj-*`，无裸十六进制；提升 text-3 后真实 ECharts 轴/图例随四主题更新。八系列色保持区分度，其中仅皓月 `--tj-chart-7` 由 `#c66a1c` 加深到 `#bf6517`，避免浅色抬升表面非文本图形对比度不足；默认色板逐主题、逐 `bg-0…bg-4` 均 ≥3:1。共享 `TrendChart` 自定义系列色与颜色防御沿用 t4 的根因修复，不重复认领 t4 的 EChart/cssColor 改动。
+
+#### 33.2.1 本任务直接改写的四主题关键令牌（其余语义色同文件；测试不复制预期色值）
+| 主题 | text-3 | text-4 | cyan-400 | cyan-700 | gold-500 | gold-400 | cinnabar-400 | cinnabar-500 | cinnabar-600 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 玄青 xuanqing | `#93a2b3` | `#8b9cb3` | `#55cdeb` | `#1d89a9` | `#d7b56a` | `#f1daa6` | `#ffa28f` | `#e0503c` | `#d54739` |
+| 皓月 haoyue | `#4f5f72` | `#536478` | `#09617a` | `#07546b` | `#704d12` | `#754f0f` | `#9e321f` | `#c23b2b` | `#a62e20` |
+| 鎏金 liujin | `#a89a82` | `#a2937e` | `#f3ca73` | `#a67824` | `#f2d691` | `#f8e7ba` | `#fca98e` | `#d9573c` | `#b9422c` |
+| 青岚 qinglan | `#99b4ad` | `#8eb0a7` | `#6fdfc4` | `#1f917a` | `#d9c480` | `#ecdda1` | `#ffb29f` | `#e0604c` | `#c24a36` |
+
+### 33.3 共享颜色工具与新增回归
+- 新增 `src/frontend/src/styles/themeContrast.test.ts`（10 例），直接解析生产 `tokens.css`、递归解别名并按实际 alpha 合成，不复制色板常量；覆盖四主题中性层级、语义前景、软色底前景、实心强调底 on-*、八系列图形色、图表/主题配置引用同一 token、Tailwind 颜色叶子全为有效 var 映射、共享控件及源码禁用透明度扫描。最终单独复跑 10/10 通过。
+- 相关前端全量保持通过，包含 t4 `cssColor/EChart`、t1 概览韧性及队友图表、Geo 实时、拓扑等用例。命令与最终实跑结果如下（workdir `src/frontend`）：
+
+| 命令 | 最终结果 |
+| --- | --- |
+| `npm.cmd run typecheck` | exit 0，`tsc --noEmit` 无错误（含新增测试） |
+| `npm.cmd test -- src/styles/themeContrast.test.ts` | exit 0，1 文件 / 10 例通过 |
+| `npm.cmd test -- src/components/ui src/components/domain src/components/ops/QuietHoursEditor.test.tsx src/pages/screen/OverviewPage.robustness.test.tsx src/pages/screen/AttackChainPage.mitre.test.tsx src/charts` | exit 0，11 文件 / 55 例通过 |
+| `npm.cmd test` | exit 0，108 文件 / 823 例全部通过，76.92s；stderr 仅既有 React Router Future Flag 警告 |
+| `npm.cmd run build` | exit 0，Vite 28.99s；最终 CSS `dist/assets/index-dVDFa-JJ.css`（105637 bytes），主入口 `index--q6lyXHp.js`，产品源码与令牌已进入构建 |
+
+### 33.4 真实 Chromium 计算值、交互与前后证据
+- 环境：已安装 Chrome Headless + Playwright，Windows；夹具与脚本留存 `output/t5-contrast/`，不参与产品构建。普通文字/控件检查台挂真实共享 UI 组件、完整设计令牌与编译后的 Tailwind CSS；对照基线使用修改前保存的 `before-tokens.css` / `before-dist.css`。真实 ECharts 检查台用实际 EChart、真实主题常量、折线+渐变面积+柱图及 store 主题切换，读取活动实例 `getOption()`。
+- **普通文字/控件前后对照**：`output/t5-contrast/audit.py` 对修复前/最终 CSS 各主题运行成功。下表为真实计算样式与祖先背景合成后的文字对比度（每主题 150 个检查节点；before 对被组透明度淡出的估算仅代表检查台基线）：
+
+| 主题 | 修复前失败数 | 修复前最低 | 最终失败数 | 最终最低 |
+| --- | --- | --- | --- | --- |
+| xuanqing | 47 | 1.52 | 0 | 4.83 |
+| haoyue | 60 | 1.37 | 0 | 5.12 |
+| liujin | 32 | 1.59 | 0 | 4.70 |
+| qinglan | 34 | 1.62 | 0 | 5.42 |
+
+证据：`output/t5-contrast/evidence/{before,after}-audit.json`、`{before,after}-{xuanqing,haoyue,liujin,qinglan}.png`。检查台覆盖四级正文/辅助说明、SVG fill、占位符、禁用输入/选项/按钮/页签、各类 Banner/Tag/Badge/SeverityBadge、CodeBlock、DataTable、Modal/Tooltip 等。最终四主题 pageErrors=0。
+- **最终令牌计算对比度**：普通底色 `bg-0…bg-4` 上，四主题 text-3 对比度范围为 7.52–5.06 / 5.81–5.04 / 7.25–5.10 / 8.69–5.05，text-4 为 7.00–4.71 / 5.40–4.68 / 6.68–4.70 / 8.17–4.75（最弱都在各自 `bg-4`，顺序 xuanqing/haoyue/liujin/qinglan）。真实软色底上最弱前景：cyan-400/cyan-soft 4.66、gold-500/gold-soft 4.95、gold-400/gold-soft 4.74、cinnabar-400/cinnabar-soft 4.70、ok/cyan-soft 4.61。强调实心底：主按钮默认 7.90 / 5.20 / 8.33 / 8.98，悬停 10.15 / 6.99 / 11.80 / 11.88，按压 4.67 / 8.44 / 4.66 / 4.91；危险按钮默认 4.83 / 5.31 / 4.70 / 5.42、悬停 9.70 / 7.17 / 9.79 / 11.05（顺序均 xuanqing/haoyue/liujin/qinglan）。
+- **真实按钮交互最终态**：`audit_interactions.py` 用真实 Playwright hover、mouse.down/up、focus 测量四主题 × 五变体（primary/secondary/ghost/danger/outline-danger）× 三态共 60 个启用态，全部 ≥4.66；结果 `output/t5-contrast/evidence/after-interactions.json`。轮廓危险按钮 hover 的软色背景为半透明，按首个不透明祖先背景合成后为 8.23 / 5.71 / 8.70 / 8.75。禁用态由检查台静态计算值单独覆盖，不能把此交互结果外推到禁用按钮。
+- **真实 ECharts 前后与切主题**：`audit_charts.py` 修复前/最终各主题实际 canvas=1、errors=0、连续真实 setTheme 后重新读取 option。轴与图例文本颜色同源，修改前→最终：xuanqing `rgb(110,129,153)→rgb(147,162,179)`、haoyue `rgb(92,111,134)→rgb(79,95,114)`、liujin `rgb(155,139,112)→rgb(168,154,130)`、qinglan `rgb(109,147,137)→rgb(153,180,173)`，与当次 CSS text-3 完全一致；最终轴/图例在卡片 `bg-1` 上分别 7.13 / 6.20 / 6.97 / 8.11。折线 cyan-500 四主题分别为 `rgb(47,182,217)` / `rgb(11,118,149)` / `rgb(219,166,62)` / `rgb(62,198,168)`，柱 gold-500 随主题为 `rgb(215,181,106)` / `rgb(112,77,18)` / `rgb(242,214,145)` / `rgb(217,196,128)`；无停留在默认玄青色的陈旧配色。说明：修复前轴/图例在卡片主底色上并非全部低于 4.5，不能把普通辅助文字失败数套到坐标轴上；本项证实共享变量、对比度余量及切换刷新，以及实际绘制兼容。证据：`output/t5-contrast/evidence/{before,after}-charts.json`、`{before,after}-chart-<theme>.png`。
+
+### 33.5 未验证边界
+- 这是组件检查台与真实图表/真实交互的浏览器取证，不是登录运行中 NDR、连真实 API/WebSocket 的全页逐路由 E2E；未对全产品每个页面、每种组合背景/字号缩放逐一截图或计算。页面级广泛覆盖来自令牌语义、源码全量类扫描、共享组件和全量单测；独立验收仍应在目标实机四主题巡览关键业务页。
+- 仅在本机 Windows 的安装版 Chromium/Chrome Headless 实测；未测 Firefox/Safari/旧 WebView、系统高对比度强制色、打印模式。未完成所有响应式断点/字号缩放布局与图表多系列、多类型逐个视觉回归；八系列色及语义/软色组合由最终令牌计算测试保证，实际 ECharts 截图仅折线+渐变面积+柱图这一组合。禁用/占位符/表格/提示等由检查台实际计算，补充说明该检查台不是后端生产数据页面；基线交互未测，交互实跑只覆盖最终态启用 Button。
+- 全量 108/823、typecheck、build 是本任务结束时的共享工作树快照，包含队友并行改动；构建 `dist` 为共享产物，最终 CSS 名称/大小仅供证据定位，不是版本发布或提交声明。TTS、四主题以外的功能及所有页面数据正确性不在本节范围；未提交、未改版本、未发布。
+
+---
+## 34. 2026-12-18 攻击链 3D 路径与大屏调查下钻（需求 7 / t3）
+
+### 34.1 范围、实现与结果
+- 本任务只改攻击链大屏及其新模块/样式/测试与本节文档，不提交、不改版本、不发布、不读凭据。无新增依赖，沿用纯函数透视投影 + SVG/DOM 的 3D 实现；共享工作树包含队友并行修改，以下仅声明本成员实施的变更和实跑证据，不作为独立验收结论。
+- `pages/screen/attackChain3d.ts`：把节点按 Kill Chain 阶段分列，每列在带纵深的环上布局，未知阶段有防御性回退、节点键去重、排序稳定；提供相机旋转/俯仰夹紧、缩放/平移/复位、阶段门环、脊柱、路径矩形裁切、带方向的贝塞尔路径及中点。`AttackChainGraph3D.tsx` 用投影坐标和深度排序绘制动态路径；默认相机 `yaw -18° / pitch 22°`，视口数据属性及读屏标签可观测。
+- 箭头和关系：每条合法边有方向箭头和透明加宽命中区（键盘 Enter/Space 可操作）；选中节点只亮起关联边，其余降为 dim；选中边显示独立详情浮层，可定位起点/终点或关闭，且相邻边不再错误保持 selected。无效端点、自环、空数据均防御。高风险样式由相邻节点的实际 `risk_score` 决定，未捏造风险分。
+- 动态与降低动效：活动路径带虚线流转和沿路径移动的粒子（SVG animateMotion）；提供独立的“暂停动效/恢复动效”控制，系统 `prefers-reduced-motion` 或用户减少动效生效时停止动态粒子和 pulse，并禁用该暂停按钮且显式提示。暂停只影响动效，不改变选中关系或视角。
+
+### 34.2 相机、滚轮与页面滚动契约
+- 根数据标识保持 `attack-chain-graph`（role=group、tabIndex=0）、`attack-chain-viewport`、`attack-chain-canvas`、`attack-chain-node`（含 `data-node-key`）、`attack-chain-edge`、`attack-chain-edge-hit` 与既有 ViewportControls 前缀。新增 `attack-chain-camera-readout`、`attack-chain-motion-state`、`attack-chain-edge-group`、`attack-chain-edge-detail`、`attack-chain-edge-source/target/close`、`attack-chain-motion-toggle`、`attack-chain-wheel-mode` 便于回归。
+- 左键拖拽（阈值 3 px）旋转；Shift+左键或右键拖拽平移；箭头旋转、Shift+箭头平移、+/-/=缩放、0/Escape 复位；控件内的键盘事件不重复触发画布快捷键。从控件/节点/边/浮层按下不启动拖拽。pointercancel 清除手势。
+- 滚轮默认“滚轮翻页”，不 preventDefault、不缩放，由页面消费纵向滚动；显式切到“滚轮缩放”或 Ctrl/Meta+滚轮才阻止默认行为并缩放。根带 `data-zoom-pan-ignore` 与 wheel-ignore，拖动监听只排除自身可交互元素（已修复根属性导致拖拽永远失效的问题）。`.tj-screen-grid.tj-attack-chain-grid` 可纵向滚动，3D 舞台有稳定最小高度；样式继承四主题变量，新增 CSS 包含 reduced-motion 与窄视口规则。
+- 同一事件范围（`scopeKey = incidentId|win`）数据刷新只更新节点/边，不清除相机；切换事件/时间窗才复位视角、滚轮模式、动效暂停与选中边。选中节点不重置镜头，选中边也不改动页面选中节点；页面阶段筛选保留。
+
+### 34.3 调查与处置下钻
+- `attackChainDrilldown.ts` 只使用节点真实返回的对象和证据，不猜测 ID 或 IP：ref_type/ref_id 映射告警 `/alerts/ID`、事件 `/events/ID?tab=attack-chain`、资产 `/assets/ID`、IOC 情报检索；evidence 中 incident_id(s)/alert_id(s)/asset_id(s) 接受正安全整数或数组（拒绝 0、负数、小数、超范围、前导零字符串），去重后生成链接；从标签及已知 IP 字段提取合法 IPv4/IPv6，生成当前全流量检索 `/search?q=ip:…`。键顺序和去重稳定。
+- 页面节点证据区加入“调查与处置（N）” `attack-chain-drilldown`，逐条渲染真实上下文链接（`attack-chain-drill-link` 与 data-kind），并保留四个流程入口：告警中心、事件工作台、资产中心、全流量检索（`attack-chain-workbench-link`）。无对象/IP 时显示空态，不生成假链接。
+- 既有节点证据、原关联对象与时间/证据字段保留。选中节点后，范围测试验证自动选中第一节点可定位告警 #5、事件 #31、资产 #6、IP 全流量；点击另一节点切换证据为资产 #8 与同一真实 IP 的检索，镜头 yaw 不变。没有编造告警/事件详情接口字段或新增后端接口。
+
+### 34.4 本成员新增/更新测试与实跑
+- `attackChain3d.test.ts`（6 例）：空节点、阶段/排序/去重、纵深环、阶段门环/轴、路径裁切、贝塞尔方向和中点、相机归一与 dirty。
+- `attackChainDrilldown.test.ts`（6 例）：各类 ref、正安全整数与非法/重复 evidence、IP/IPv6 提取、编码路由、无上下文空集、四工作台入口。
+- `AttackChainGraph3D.test.tsx`（10 例）：投影/箭头/ARIA；选节点与选边；详情/端点/关闭/键盘；阶段过滤；滚轮默认不拦截/显式或 Ctrl/Meta 缩放；指针旋转/平移/阈值/取消；命中节点与边不拖拽；键盘；同 scope 保相机、scope 变更复位；减少动效与暂停/恢复；空/无效边/自环。过程中发现并修复上述拖拽守卫及选边高亮两处缺陷，修复后整文件复跑通过。
+- `AttackChainPage.integration.test.tsx`（2 例）：真实页面 + QueryClient/MemoryRouter，mock 事件列表/链/时间线，验证 3D 路径挂载、自动选节点、证据链接 href、四流程入口；点击另一节点切证据且不改变相机。既有 `AttackChainPage.mitre.test.tsx`（5 例）保持通过。
+- 命令均在 `src/frontend` 执行；以下是最终改动后的本成员实跑结果，不是预填或跨任务合计。
+
+| 命令（workdir `src/frontend`） | 实跑结果 |
+| --- | --- |
+| `npm run typecheck` | exit 0，tsc --noEmit 无错误 |
+| `npx vitest run src/pages/screen/AttackChainPage.integration.test.tsx src/pages/screen/AttackChainGraph3D.test.tsx src/pages/screen/attackChain3d.test.ts src/pages/screen/attackChainDrilldown.test.ts src/pages/screen/AttackChainPage.mitre.test.tsx --reporter=dot` | exit 0，5 个文件 / 29 个用例通过，7.06s；stderr 仅新增页用例的 React Router Future Flag 提示 |
+| `npm test -- --reporter=dot` | exit 0，112 个文件 / 847 个用例通过，76.32s；stderr 为共享工作树既有的 Router Future Flag/act 等警告 |
+| `npm run build` | exit 0，Vite 构建成功，25.08s；共享 dist 中 AttackChainPage 分包 52.54 kB / gzip 16.30 kB（产物名含哈希，仅定位当次构建，不作性能或发布声明） |
+
+### 34.5 本成员改动的文件
+- 更新：`src/frontend/src/pages/screen/AttackChainPage.tsx`（接入 3D 图并删旧 2D 布局/GraphView、加入真实下钻）、`src/docs/UI_QA.md`（本节；保留队友并发追加的 §33）。
+- 新增：`src/frontend/src/pages/screen/AttackChainGraph3D.tsx`、`attackChain3d.ts`、`attackChainDrilldown.ts`、`attackChain3d.css`、`attackChain3d.test.ts`、`attackChainDrilldown.test.ts`、`AttackChainGraph3D.test.tsx`、`AttackChainPage.integration.test.tsx`（均位于上述 pages/screen 目录）。无新增依赖、无提交、无版本/发布变更。
+
+### 34.6 未验证边界与后续独立验收
+- 未做真实 Chromium/Edge 登录页面、E2E、截图或性能采样。当前为 jsdom/React Testing Library 的合成 Pointer/Wheel/Keyboard 事件与 mock API；真实浏览器中的 pointer capture、触摸板手势、滚轮翻页手感、卡片重叠/标签截断、多节点大图的帧率/CPU/内存、3D 清晰度、四主题与 1920×1080/1440×900/移动宽度视觉可读性仍须独立走查。动画用 SVG animateMotion，jsdom 只核对节点存在/移除和 ARIA，不证明真实运动轨迹或浏览器合成性能。
+- `scopeKey` 的页面集成当前覆盖节点选择保持 yaw；组件测试覆盖同 scope 保留和 scope 改变复位。没有连接运行中后端检查真实攻击链字段的多样形态、权限/401/重试、真实路由落地后告警/事件/资产页面是否消费深链参数；链接仅依据返回的 ref/evidence 构造。缺失或非正安全整数的 evidence ID 会被忽略，若真实后端使用其他字段形态需提供真实响应再评估。
+- 全量 112/847 与 build 是共享工作树结束时的快照，含队友并行改动，后续集成需独立复跑；不构成需求 7 或发布验收通过结论。
+
+### 34.7 跨大屏调查入口补齐（同一 t3 最终增量，追加覆盖 34.1/34.5 的早期范围与文件清单）
+- 仅补做既有大屏页面的下钻接线，未改后端或新增依赖。总览原有告警明细、事件明细、资产详情、告警分类/严重级/来源、四流程入口保留；发现总览“告警类型”已导航到 `/alerts?alert_type=…`，但告警中心的 URL 白名单缺少该键导致筛选丢失。现 `pages/alerts/AlertsPage.tsx` 将 `alert_type` 纳入 URL 默认过滤器并传给列表 API，兼容既有筛选流程；告警中心其余查询与布局未改。
+- `pages/screen/TopologyPage.tsx`：节点详情新增“检索相关告警 / 检索相关事件 / 按 IP 检索资产”，关系详情新增“按 IP 查告警 / 按 IP 查事件”；分别导航到 `/alerts?q=IP`、`/events?q=IP`、`/assets?q=IP`。这些是服务端全文检索入口，不冒充按 ID 精确关联；既有按真实 asset ID 的资产档案、涉警关系与全流量检索保留。`drillSearchTarget` 统一对查询值编码。
+- `pages/screen/GeoPage.tsx`：选中点位详情新增“相关告警 / 相关事件 / 相关资产”三个查询入口（同上 q 路由），保留原有全流量检索、GeoIP 中文国名/城市原文/坐标与 ASN 信息；弧线/实时攻击流仍打开既有 GeoAttackDetail 查当前时间窗的 flow/alert/incident 实际记录。
+- 攻击链仍只使用返回的 ref/evidence ID 生成精确告警、事件、资产与 IOC 深链，IP 走全流量检索；本次没有编造总览/拓扑/地理未返回的 incident/alert ID。总览原有深链未重写，告警中心/事件工作台/资产中心是常规工作台页，不是大屏右栏。
+
+#### 增量测试与最终实跑
+- 更新 `TopologyPage.test.tsx`：新增 2 例，对真实路由断言节点三种入口、关系两种入口的路径与 URL 编码；更新 `GeoPage.runtime.test.tsx`：新增 1 例，断言点位三种入口的路径与编码；新增 `pages/alerts/AlertsPage.deepLink.test.ts`：1 例断言告警类型/严重级/状态能进入列表参数且 `alert_type` 不再被丢弃。
+- workdir `src/frontend`：`npm run typecheck` exit 0；`npx vitest run src/pages/screen/TopologyPage.test.tsx src/pages/screen/GeoPage.runtime.test.tsx src/pages/alerts/AlertsPage.deepLink.test.ts --reporter=dot` exit 0，3 文件 / 33 例通过（14.23s）；`npm test -- --reporter=dot` exit 0，113 文件 / 851 例通过（71.84s）；`npm run build` exit 0（22.84s，共享 dist 的 TopologyPage 58.95 kB、GeoPage 118.58 kB、AlertsPage 16.10 kB、AttackChainPage 52.54 kB，仅本机构建定位，不代表生产性能）。
+- 同一 t3 的最终范围更新为：修改 `AttackChainPage.tsx`、`TopologyPage.tsx`、`GeoPage.tsx`、`pages/alerts/AlertsPage.tsx`、`src/docs/UI_QA.md`；新增 §34.5 所列 8 个攻击链 3D 文件及上述 `AlertsPage.deepLink.test.ts`；另在自建 `TopologyPage.test.tsx`、`GeoPage.runtime.test.tsx` 追加用例。未改版本、未提交、未发布。
+- 边界：仍为 jsdom/合成事件的 mock 测试而非真实浏览器 E2E；未登录真实后端确认告警/事件工作台完整页面对 q 参数的服务端结果，也未验证查询结果确实只含目标对象（这里只声明全文检索入口）。`alert_type` 的增量有纯参数测试，未做完整 AlertsPage 渲染与四主题/多视口走查；独立验收需携带真实特征类型数据、告警/事件/资产与全流量查询结果确认语义和落地效果。
+
+## 35. 2026-12-18 TTS 服务配置与语音播报回退前端（需求 11 / t12）
+
+### 35.1 范围与实现
+- 范围：仅前端配置、播报路由与回退、测试和本节 UI_QA；未修改后端契约、版本、发布或部署。默认仍使用浏览器本地语音，外部 TTS 是管理员可选启用项；未启用时不发外部合成请求。
+- 新增 `src/frontend/src/api/ops/tts.ts`（读取/保存/恢复配置、可用性、探测、合成、测试的类型化客户端）、`src/frontend/src/lib/ttsService.ts`（草稿/校验/请求体/凭据与降级说明纯函数）、`src/frontend/src/lib/ttsOutput.ts`（音频、浏览器朗读、文字回退与取消输出）和 `src/frontend/src/components/ops/TtsServiceSettings.tsx`（外部 TTS 设置/状态/探测/测试）。
+- `src/frontend/src/pages/notifications/BroadcastsTab.tsx` 的“语音播报设置”改为“本地语音 / 外部 TTS 服务”两页签；本地页保留既有音色、语速、音量、自动播报与试听偏好，外部配置只在切到外部页签后读取。
+- 外部配置支持 OpenAI 兼容与 Azure Speech 的既有契约字段（HTTPS 服务地址、模型/音色、语速、超时、音频格式、回退策略）；扩展参数仅 OpenAI，可空或为 JSON 对象，限 24 项及允许的标量值，拒绝保留的合成参数与密钥类字段。切换供应商清理不适用的额外参数和内存中的输入密钥，不沿用另一种供应商的模型或格式。可用性读取失败不当作外部服务就绪，队列界面明确标注暂时沿用本地语音。
+
+### 35.2 凭据只写不读与错误显示
+- API Key 仅保留在新组件受控的密码输入和提交中的局部状态；公开配置查询、成功保存/恢复/卸载后清空输入，不用 localStorage/sessionStorage 或查询缓存保存明文。服务端只回 `api_key_configured`/`credential_status` 类状态，界面仅显示“已配置/未配置/已保存，写入新值将替换”等，不回显掩码值或密钥。编辑其他字段留空密钥时省略 `api_key`，同供应商同地址沿用服务端已有凭据；切换供应商或改地址要求重新输入。
+- 客户端按契约校验后再提交；422 等错误保留可编辑草稿并按字段提示，不把写失败显示成已保存。管理员才可保存/重置/测试；无权限时只读可用性/状态。复位调用重置接口回服务端本地默认并清空草稿和输入。
+- 连通探测与合成测试是两个明确的显式操作：前者只探测可用性与安全出站原因，不冒充合成；后者调用实际测试合成并报告字节数/音频格式，随后由真实浏览器尝试播放音频并说明是否请求播放。没有真实凭据或真实服务可达性时不得宣称连通、合成成功或扬声器已发声。
+
+### 35.3 播报路由、取消与诚实回退
+- 开启自动语音且未静音时，服务端可用性表明外部 TTS 已就绪才发送当前播报文本；响应只认 `mode=external`、`synthesized=true`、`fallback=false` 且音频类型/非空合法 base64 等完整条件，才创建音频数据 URL 播放。不合法音频响应报明确错误，不伪造已播报。
+- `mode=text` 或外部不可用降级为文字提示：展示服务端原因，不创建音频/不朗读，不自动标记已播报；由用户手动标记，且不记录自动语音时长。`mode=local` 且带有效本地指令时用浏览器朗读服务端返回的本地指令文本，并按既有本地偏好调整语速、音调和音量；外部已配置但回退本地时显示服务端原因，只有朗读正常结束才确认播报。
+- 手动再次播报、停止、关闭设置、静音或卸载会先停止上一段音频/朗读并使旧请求失效；合成请求晚到不会播放或重复确认。正常结束仅确认一次，保留有限的正时长。浏览器阻止自动播放、音频无法解码、语音不可用等均有独立失败提示，不把“请求播放”当作“已成功播出”。
+
+### 35.4 回归测试与最终实跑
+- 新增 `src/frontend/src/lib/ttsService.test.ts`（41 例）：默认与公开草稿、脱敏状态、供应商字段/格式/URL/额外参数/凭据校验、地址与供应商变更凭据要求、脏状态、降级/就绪说明、合成成功判定与原因映射。
+- 新增 `src/frontend/src/lib/ttsOutput.test.ts`（27 例）：合法音频 URL、伪造/不完整响应、音频错误/同步异常/取消乱序、浏览器朗读的回退/完成/错误与停止。
+- 新增 `src/frontend/src/components/ops/TtsServiceSettings.test.tsx`（7 例）：本地默认不请求外部配置、外部页加载脱敏状态、各供应商/字段校验、保存/复位与密钥仅写、失败保留草稿、管理员/只读权限及测试/探测显式反馈。
+- 新增 `src/frontend/src/pages/notifications/BroadcastsTab.tts.test.tsx`（5 例，真实广播页 + QueryClient 的集成测试）：静默不合成；开启后外部音频仅合成一次并随正常结束确认一次；文字回退只告警、不确认/不自动重播，手动确认无自动时长；本地回退按指令与紧急倍率朗读；挂起合成晚到失效、停止与再次播报隔离；模态打开默认本地、外部页签懒加载且切回卸载密码输入。测试使用非真实测试字符串，没有访问真实 TTS 服务。
+- 命令均在本任务 `src/frontend` 工作目录执行；下表是当前工作树的实跑结果，不把其他成员的全量数字或前次中间失败计入通过。
+
+| 命令 | 本成员实跑结果 |
+| --- | --- |
+| `npm.cmd run typecheck` | exit 0，`tsc --noEmit` 无错误（最终版本） |
+| `npm.cmd test -- src/lib/tts.test.ts src/lib/ttsService.test.ts src/lib/ttsOutput.test.ts src/components/ops/TtsServiceSettings.test.tsx src/pages/notifications/BroadcastsTab.tts.test.tsx` | exit 0，5 个文件 / 90 例通过，8.34s |
+| `npm.cmd test` | exit 0，117 个文件 / 931 例通过，68.94s；stderr 仅共享工作树既有的 React Router Future Flag 等提示 |
+| `npm.cmd run build` | exit 0，Vite 24.45s；最终样式产物 `dist/assets/index-dVDFa-JJ.css` 105637 字节，主入口 `index-7yqNN_sa.js`。为共享 dist 的当前构建，不构成发布声明 |
+| `$env:PYTHONDONTWRITEBYTECODE="1"; python output/t12-browser/audit.py` | exit 0，真实 Chrome 无头流程 17/17 检查通过，pageErrors/consoleErrors 均为空；用最终生产 CSS 与当前实际组件打包 |
+
+### 35.5 真实浏览器取证与未验证边界
+- 入口为 `output/t12-browser/harness.tsx` 构建后挂载的真实 `BroadcastsTab`/Toaster/共享 UI，在 Windows 已安装 Chrome 1440×1180 下由 Playwright 真实鼠标键盘操作 Radix 模态/页签/表单。浏览器侧只注入夹具网络响应：非真实已配置的公开状态、用于测试的合成静音 WAV、合成成功/探测失败原因等，无真实密钥、真实上游、生产历史或真实采集音频。该夹具用于验证前端展示与请求边界，不是后端/供应商的真实联调。
+- 最终证据 `output/t12-browser/evidence/browser-evidence.json` 及同目录五张截图（`01-local-default.png`、`02-external-masked.png`、`03-external-saved.png`、`04-probe-failed.png`、`05-test-result.png`）；已查看最终测试结果截图，真实暗色主题模态中已配置/保存状态、空密码框、探测原因与测试文案可读。浏览器夹具的外部可用性已配置，因此本地页显示“已选择外部 TTS 服务、本页签只配置本地回退偏好”的提示；没有任何外部配置时的本地默认提示由 jsdom 组件/页面集成测试覆盖，不混称同一夹具。
+- 实测：初始打开为 active 本地页签且不 GET 配置；静音/仅打开设置不合成；切外部才读取配置，密码框为空且状态已配置，输入的非真实测试串只存在密码控件且页面文本、DOM、本地/会话存储、React Query 缓存中均不出现；显式保存只发一次 PATCH，字段仅为公开配置及输入密钥，随后输入清空、显示已保存脱敏状态；真实点击探测显示失败原因与 `outbound_blocked`，不显示成功；真实点击测试仅呈现“已请求浏览器播放音频”、供应商/格式/合成字节数与发声条件，无自动合成或自动确认。
+- 未验证边界：未登录真实后端或访问真实外部 TTS/Azure 服务；真实网络出站、服务端加密存储/审计、配额、延迟与跨域音频来源依赖后端与真实供应商联调；无头夹具的合法 WAV 只验证音频加载/播放 API 请求链，不保证物理扬声器实际发声，也未验证不同操作系统/浏览器的语音列表、自动播放策略、可解码格式或实际音质。未做 Azure 实时服务、完整生产路由 E2E、多浏览器/移动视口或真实用户会话长时间压力；全量与构建是含并发队友改动的快照，需独立验收。无提交、无版本变更、无发布、无凭据读取。

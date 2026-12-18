@@ -168,7 +168,7 @@ function SandboxDetail({ id }: { id: number }) {
                 <ul className="space-y-1 text-small text-ink-2">
                   {avMatches.map((m, i) => (
                     <li key={i} className="flex items-start gap-2">
-                      <ShieldAlert size={13} className="mt-0.5 shrink-0 text-cinnabar-500" />
+                      <ShieldAlert size={13} className="mt-0.5 shrink-0 text-cinnabar-400" />
                       <span className="min-w-0 break-words">{typeof m === 'string' ? m : (m as { name?: string; signature_id?: string }).name || (m as { signature_id?: string }).signature_id || JSON.stringify(m)}</span>
                     </li>
                   ))}

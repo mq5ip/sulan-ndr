@@ -337,7 +337,7 @@ export function ProvidersTab() {
               {r.last_status ? <Tag tone={STATUS_TONE[r.last_status] ?? 'neutral'} title={r.last_status}>{STATUS_LABEL[r.last_status] ?? r.last_status}</Tag> : <Tag tone="neutral">未检测</Tag>}
               {r.last_checked_at ? <span className="text-ink-3" title={formatDateTime(r.last_checked_at)}>{formatRelativeTime(r.last_checked_at)}</span> : null}
             </div>
-            {r.last_error ? <div className="tj-truncate mt-0.5 text-cinnabar-500" title={r.last_error}>{r.last_error}</div> : null}
+            {r.last_error ? <div className="tj-truncate mt-0.5 text-cinnabar-400" title={r.last_error}>{r.last_error}</div> : null}
             {tr ? <div className={'tj-truncate mt-0.5 ' + (tr.ok ? 'text-ok' : 'text-warn')} title={tr.message}>{'测试：' + (tr.message || (tr.ok ? '通过' : '未通过'))}</div> : null}
           </div>
         );

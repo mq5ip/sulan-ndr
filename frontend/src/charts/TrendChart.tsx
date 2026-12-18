@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import type { TjChartOption } from './EChart';
 import { EChart, type EChartClickParams } from './EChart';
 import { asArray } from '@/lib/arrays';
+import { normalizeCanvasColor } from './cssColor';
 import {
   CHART_COLORS,
   CHART_FONT_MONO,
@@ -110,7 +111,7 @@ export function TrendChart({
     const showLegend = defs.length > 1;
     const fmt = (v: number) => (valueFormatter ? valueFormatter(v) : formatChartNumber(v));
     const seriesOpts = defs.map((d, i) => {
-      const color = d.color ?? CHART_COLORS[i % CHART_COLORS.length];
+      const color = typeof d.color === 'string' && d.color.trim() ? d.color.trim() : CHART_COLORS[i % CHART_COLORS.length];
       const isBar = d.type === 'bar';
       const area = d.area ?? !isBar;
       const values = rows.map((row) => toNumber(row[d.key]));
@@ -196,16 +197,27 @@ export function TrendChart({
 
 /** 给颜色加透明度：十六进制转 rgba，CSS 变量/color-mix 转 color-mix（由 EChart 解析） */
 export function withAlpha(hex: string, alpha: number): string {
-  const m = /^#([0-9a-fA-F]{6})$/.exec(hex.trim());
-  if (!m) {
-    if (alpha >= 1) return hex;
-    return `color-mix(in srgb, ${hex} ${Math.round(alpha * 100)}%, transparent)`;
+  const color = typeof hex === 'string' ? hex.trim() : '';
+  // 缺失/非法 alpha 不应拼出 rgba(...,NaN) / undefined；默认完全不透明，有限值收敛到 [0,1]。
+  const a = typeof alpha === 'number' && Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+  if (!color) return 'transparent';
+  const expression = /(?:var\(|color-mix\()/i.test(color);
+  if (!expression) {
+    const m = /^#([0-9a-fA-F]{6})$/.exec(color);
+    if (m) {
+      const n = parseInt(m[1], 16);
+      const r = (n >> 16) & 255;
+      const g = (n >> 8) & 255;
+      const b = n & 255;
+      return `rgba(${r},${g},${b},${a})`;
+    }
+    const normalized = normalizeCanvasColor(color);
+    if (!normalized) return 'transparent';
+    if (a >= 1) return normalized;
+    return `color-mix(in srgb, ${normalized} ${Math.round(a * 100)}%, transparent)`;
   }
-  const n = parseInt(m[1], 16);
-  const r = (n >> 16) & 255;
-  const g = (n >> 8) & 255;
-  const b = n & 255;
-  return `rgba(${r},${g},${b},${alpha})`;
+  if (a >= 1) return color;
+  return `color-mix(in srgb, ${color} ${Math.round(a * 100)}%, transparent)`;
 }
 
 // 供调用方构造 tooltip 时的辅助（保留导出，避免重复常量）

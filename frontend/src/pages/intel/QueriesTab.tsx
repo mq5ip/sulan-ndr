@@ -101,7 +101,7 @@ export function QueriesTab() {
     { id: 'status', header: '状态', width: '96px', cell: (r) => <Tag tone={STATUS_TONE[r.status ?? ''] ?? 'neutral'}>{STATUS_LABEL[r.status ?? ''] ?? r.status ?? '未知'}</Tag> },
     { id: 'duration', header: '耗时', width: '88px', align: 'right', accessor: 'duration_ms', sortable: true, cell: (r) => (r.duration_ms != null ? <span className="font-mono text-caption text-ink-2">{r.duration_ms} ms</span> : <Dash />) },
     { id: 'request_id', header: '请求 ID', width: '180px', cell: (r) => (r.request_id ? <span className="tj-truncate block font-mono text-caption text-ink-3" title={r.request_id}>{r.request_id}</span> : <Dash />) },
-    { id: 'error', header: '错误信息', cell: (r) => (r.error ? <span className="tj-truncate block text-caption text-cinnabar-500" title={r.error}>{r.error}</span> : <Dash />) },
+    { id: 'error', header: '错误信息', cell: (r) => (r.error ? <span className="tj-truncate block text-caption text-cinnabar-400" title={r.error}>{r.error}</span> : <Dash />) },
   ];
 
   return (

@@ -396,7 +396,7 @@ expect_eq "发布目录 wheelhouse/$ARCH 含 36 个 wheel（30 pure + 6 native�
   expect_contains "mock 日志记录 dnf 安装依赖" "$(cat "$MOCK_LOG")" "dnf"
   expect_file "真实 SQLite 数据库已由 migrate.py 初始化" "$DATA/ndr.db"
   dbn="$("$REAL_PY" -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("select count(*) from sqlite_master where type=\"table\" and name not like \"sqlite_%\"").fetchone()[0])' "$DATA/ndr.db" 2>/dev/null)"
-  expect_eq "数据库表数量（模型 61 张）" "61" "$dbn"
+  expect_eq "数据库表数量（模型 62 张）" "62" "$dbn"
   health="$(curl -k -sS --max-time 3 "https://127.0.0.1:$PORT/api/v1/health" 2>/dev/null)"
   expect_contains "mock /health 返回 ok 与版本" "$health" '"status":"ok"'
   expect_contains "mock /health 版本与 VERSION 一致" "$health" "\"version\":\"$VER\""
@@ -601,7 +601,7 @@ out="$(run_migrate)"; rc=$?
 expect_rc "全新库 migrate exit 0" 0 "$rc" "$out"
 ml="$(last_json_line "$out")"
 expect_eq "全新库 migrate ok" "True" "$(printf '%s' "$ml" | json_field ok)"
-expect_eq "全新库 migrate tables_total=61" "61" "$(printf '%s' "$ml" | json_field tables_total)"
+expect_eq "全新库 migrate tables_total=62" "62" "$(printf '%s' "$ml" | json_field tables_total)"
 "$REAL_PY" - "$MDB/ndr.db" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])

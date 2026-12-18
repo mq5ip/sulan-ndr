@@ -214,7 +214,7 @@ export default function HostMonitorPage() {
   } else if (error) {
     statusLabel = data ? '刷新异常 · 保留上次数据' : '采集异常';
     statusDotClass = 'bg-cinnabar-500';
-    statusTextClass = 'text-cinnabar-500';
+    statusTextClass = 'text-cinnabar-400';
     statusPulsing = false;
   } else if (isLoading && !data) {
     statusLabel = '首次采集中…';
@@ -796,7 +796,7 @@ export default function HostMonitorPage() {
                             <span className={errCount > 0 ? 'text-warn' : undefined}>
                               错误 {formatNumber(iface.err)}
                             </span>
-                            <span className={dropCount > 0 ? 'text-cinnabar-500' : undefined}>
+                            <span className={dropCount > 0 ? 'text-cinnabar-400' : undefined}>
                               丢弃 {formatNumber(iface.drop)}
                             </span>
                           </div>
@@ -971,7 +971,7 @@ export default function HostMonitorPage() {
                               <td
                                 className={cn(
                                   'px-3 py-2 text-right font-mono text-small',
-                                  cLevel === 'danger' ? 'text-cinnabar-500' : cLevel === 'warn' ? 'text-warn' : 'text-ink-2',
+                                  cLevel === 'danger' ? 'text-cinnabar-400' : cLevel === 'warn' ? 'text-warn' : 'text-ink-2',
                                 )}
                               >
                                 {formatPercent(proc.cpu_percent, 1)}
@@ -979,7 +979,7 @@ export default function HostMonitorPage() {
                               <td
                                 className={cn(
                                   'px-3 py-2 text-right font-mono text-small',
-                                  mLevel === 'danger' ? 'text-cinnabar-500' : mLevel === 'warn' ? 'text-warn' : 'text-ink-2',
+                                  mLevel === 'danger' ? 'text-cinnabar-400' : mLevel === 'warn' ? 'text-warn' : 'text-ink-2',
                                 )}
                               >
                                 {formatPercent(proc.memory_percent, 1)}
@@ -1047,7 +1047,7 @@ export default function HostMonitorPage() {
                                   <span
                                     className={cn(
                                       'shrink-0 font-mono',
-                                      critical ? 'text-cinnabar-500' : high ? 'text-warn' : 'text-ink-1',
+                                      critical ? 'text-cinnabar-400' : high ? 'text-warn' : 'text-ink-1',
                                     )}
                                   >
                                     {temp.current_c == null ? '—' : `${Number(temp.current_c).toFixed(1)} °C`}

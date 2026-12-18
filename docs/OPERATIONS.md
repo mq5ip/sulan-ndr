@@ -213,7 +213,7 @@ sudo firewall-cmd --list-ports
 ## 8. 日志、健康与监控
 
 - 应用结构化 JSON 日志输出到 journald：`journalctl -u sulan-ndr -n 200 --no-pager`；Docker：`docker logs --tail 200 sulan-ndr-center`；部署脚本日志文件路径以安装输出为准。
-- 健康端点：`/api/v1/health`（`components.database`、`scheduler`、`event_bus`、`capture`、`websocket{connections, server{available,status,implementation,version}}`），`/api/v1/ready`，`/api/v1/version`。可作为外部探活：`curl -k -fsS https://127.0.0.1:9443/api/v1/health`；`websocket.server` 报告实时推送依赖是否可用（T43 起发布包内置 `websockets 15.0.1`）。
+- 健康端点：`/api/v1/health`（`components.database`、`scheduler`、`event_bus`、`capture`、`websocket{connections, server{available,status,implementation,version,ticket_store}}`），`/api/v1/ready`，`/api/v1/version`。可作为外部探活：`curl -k -fsS https://127.0.0.1:9443/api/v1/health`；`websocket.server` 报告实时推送依赖是否可用（T43 起发布包内置 `websockets 15.0.1`）。
 - 体检：`ndrctl doctor` 检查系统/架构/venv/清单/版本一致性/证书/密钥/权限/健康/磁盘/wheelhouse。
 - 磁盘关注点：`<data_dir>` 体积（PCAP、还原文件、日志、报告）、`backups/` 增长、SQLite WAL 文件；空间不足会导致抓包/日志入库失败，按保留策略调整或清理。
 - 审计：管理员在控制台「系统 / 审计日志」或 `GET /api/v1/audit-logs`（导出 CSV/JSON 时已做公式注入防护）。
@@ -273,6 +273,23 @@ sudo firewall-cmd --list-ports
    也可用 `POST /api/v1/logs/parse/preview` 先验证日志格式能否被解析（不写库）。
 5. 验证完成后：如为测试源，请在控制台停用/删除（`DELETE /api/v1/logs/sources/{id}` 会同时删除该源的日志条目）；正式源保持 `enabled=true` 即可随服务启动自动监听。
 
+### 8.4 采集与后台写入的锁隔离（t18）
+
+- 实时采集收包线程不再执行数据库写入：过滤后的块进入进程内有界队列，由 `ndr-capture-writer-{task_id}` 后台线程写入。数据库被重查询/其他写者占用时，收包遥测（`recent_packets` 等）继续前进，`/api/v1/health` 的 `reason` 不应再因写入重试而变成 `packets_stale`；若仍出现，先确认网卡是否真有流量，再看下面的日志。
+- 日志关键词：`live capture writer hit database lock; retrying in background (task=…, attempt=…, queued_chunks=…)` 表示后台在退避重试同一块（整块事务回滚重试，不会提交半块）；`live capture write backlog full … shedding oldest chunks` 表示队列满，最旧未写块已被丢弃（仅日志/内存计数，当前没有 API 字段）；`live capture writer still draining … keep committing in the background` 表示结束等待超过上限，写入线程仍在后台继续提交，任务状态可能已先行变为 completed/stopped。`live capture flush failed … dropping n packets` 为非锁错误的丢块。
+- 可调项：`NDR_CAPTURE_WRITE_QUEUE_CHUNKS`（默认 512，1–8192）与 `NDR_CAPTURE_WRITE_DRAIN_SECONDS`（默认 30，0–600）。数据库长期不可用时调大队列只能延缓丢块，不能替代恢复数据库；不要通过不断重启服务“清队列”（会丢内存中未写块）。默认值无需修改。
+- 后台事件：flow 的 IDS 告警、应用识别、DNS/TLS 检测、文件 AV 各自用新短事务并对锁错最多尝试 4 次；告警关联每条规则独立提交。某条规则/应用识别失败只影响该步，不再回滚已提交的检测结果；重试耗尽的该事件会被记录日志后丢弃（EventBus 无重放）。排障时以日志中的 `flow event app identification failed` / `flow event detection failed` / 规则 ID 为线索，结合页面数据复核。
+- 边界：队列是内存缓冲，不是持久 MQ；进程崩溃会丢未写块，队列满会按策略丢最旧块。仍有其他后台写者直接竞争 SQLite 单写者；多 worker/多实例与真机高负载未验证，升级后请复验 `/health` 的采集 `recent_packets`/`packets_captured` 与并发 24H 查询。实现与压测见 [PERFORMANCE.md](PERFORMANCE.md) §10，参数见 [DEPLOYMENT.md](DEPLOYMENT.md) §6。
+
+### 8.5 WebSocket 票据与首个握手（t19）
+
+- 一次性 ws-ticket 已移到**进程内有界内存**（TTL 30s、单次原子消费），签发不插入数据库，也不再等待 SQLite 的 30s `busy_timeout`。`POST /api/v1/auth/ws-ticket` 在写锁期间仍应快速返回 201；握手、实时订阅与 4401 吊销检查语义不变，握手仍会读数据库校验用户/API Token。
+- 票据存储只支持默认单 worker：不要给同一数据目录启动多个会接收请求的 uvicorn worker，也不要期待重启/换 worker 后旧票据仍可用（重取即可）。容量由 `NDR_WS_TICKET_MAX_ENTRIES` 控制（默认 10000，1–200000）；满时先清过期再淘汰最久票据，warning 关键词 `ws ticket store at capacity`。
+- `GET /api/v1/health` 的 `components.websocket.server.ticket_store` 提供非敏感计数：`backend=memory`、`ttl_seconds`、`max_entries`、`outstanding`、`issued`、`consumed`、`expired`、`evicted`；不包含任何票据明文或摘要。计数是每进程内存值，重启归零。
+- 审计是尽力而为：正常仍写入 `auth.ws_ticket`；数据库被锁时该请求的连接临时使用 50ms `busy_timeout`，随后恢复，警告 `ws ticket issued but audit skipped: database is busy` 或 `ws ticket issued but audit commit skipped: database is busy` 表示**票据已成功签发，仅本次审计缺失**，不要因此判定签发失败；排障时以审计缺口与写锁源为准。
+- 首个 WS 握手长时间无 101 的根因：FastAPI 0.162 惰性构建路由上下文，旧代码把 `/api/v1/ws` 注册在全部 REST 路由之后，首个 WS 匹配会触发所有路由的依赖/Pydantic 模型构建。t19 已把 WS 路由移到健康与业务路由之前，无 ticket 原始升级应先快速收到 101 再按 4401 关闭；不是降低鉴权或放宽超时。该修复只针对首个 WS 路径，未宣称其它 REST 首请求或整体服务冷启动延迟已改善。
+- 仍应在升级后用并发 24H 查询下实测 ws-ticket 201 延迟、无 ticket 原始握手的 101→4401 时序以及浏览器重连；本轮只有本机真实 uvicorn 探针与定向测试，没有真机复验。机制与证据见 [PERFORMANCE.md](PERFORMANCE.md) §11，参数见 [DEPLOYMENT.md](DEPLOYMENT.md) §6。
+
 ## 9. 检测、特征库与升级源
 
 - 内置 IDS/AV 规则库首次启动引导；规则/特征在控制台「检测引擎与规则」维护，内置规则仅可调启用/严重级别/置信度。
@@ -308,7 +325,8 @@ sudo ./install-probe.sh status
 - 探针每 30 秒心跳；中心 90 秒无心跳标 `offline`，恢复后自动回 `online` 并补传；本地 SQLite 队列断网续传、批次 `batch_id`+校验和幂等，超队列上限丢最旧并计入 `dropped_count`。
 - 中心节点页可下发 `reload_config` / `sync_now` / `restart_capture` 等命令；`upgrade` 命令只回执版本，实际升级由新探针包安装器完成；健康判定与积压见 `GET /api/v1/distributed/nodes/{node_id}`。日志：`journalctl -u sulan-probe -f`。
 - 中心只读部署信息接口 `GET /api/v1/distributed/probe-deploy-info`（viewer+）返回包名、安装命令模板与要求，不包含令牌/密钥。
- - 验证边界：安装器通过 `deploy/tests/verify_probe_install.sh` 在本地 mock HTTPS 中心、mock systemd/useradd/chmod 与 sysroot 下验证（**T75 最终包仍为 145 项断言通过**，含 ZIP 安全解压、独立 `install-probe.sh --bundle ZIP --dry-run` 与安装/升级后 `app/LICENSE` 校验）；**T55 曾在旧实验主机 openEuler 24.03 x86_64 真实 systemd 完成单探针安装（`--ca-cert`）/注册/心跳/ens192 live 采集上报/`uninstall --purge` 清理**（期间修复用户创建先于 chown、unit `ExecStart=/bin/sh .../run_probe.sh run`、`StartLimit*` 移到 `[Unit]`、`run_probe.sh` 设置 `NDR_DATA_DIR`）；该旧主机已由用户取消，T64/T66/T75 未再在旧主机安装 ZIP 版探针。**真实 aarch64、多探针并发与断网续传仍未实机验证**。首次上线请按 `deploy/probe/README.md` 在目标主机确认服务、日志、中心在线与抓包计数。
+ - 验证边界：安装器通过 `deploy/tests/verify_probe_install.sh` 在本地 mock HTTPS 中心、mock systemd/useradd/chmod 与 sysroot 下验证（**T75 最终包仍为 145 项断言通过**，含 ZIP 安全解压、独立 `install-probe.sh --bundle ZIP --dry-run` 与安装/升级后 `app/LICENSE` 校验）；**T55 曾在旧实验主机 openEuler 24.03 x86_64 真实 systemd 完成单探针安装（`--ca-cert`）/注册/心跳/ens192 live 采集上报/`uninstall --purge` 清理**（期间修复用户创建先于 chown、unit `ExecStart=/bin/sh .../run_probe.sh run`、`StartLimit*` 移到 `[Unit]`、`run_probe.sh` 设置 `NDR_DATA_DIR`）；该旧主机已由用户取消，T64/T66/T75 未再在旧主机安装 ZIP 版探针。**当时真实 aarch64、多探针并发与断网续传未验证；T8 WSL2 等价环境记录见下条**。首次上线请按 `deploy/probe/README.md` 在目标主机确认服务、日志、中心在线与抓包计数。
+ - **T8（2026-12-18）WSL2 等价 Linux 真实验收（源码临时构建 1.0.12，未发布、未改版本）**：WSL2 Debian 12.15 x86_64 + Python 3.11.2，systemd 可用但整体 degraded 仅因 `kmod-static-nodes.service` 失败；用临时 ZIP 与本地自签 HTTPS 中心完成真实一键安装（`--ca-cert`、`--interface lo`），服务 active/enabled，中心节点 wsl-lab/probe-82bb57c7 online、version=1.0.12。受控环回 TCP 报文确实经该 probe_id 入库；PATCH 后 config_version=2，ping/reload_config/stop_capture/start_capture 命令回执 success，停止采集窗口内端口 47822 为 0 条，恢复后端口 47823 5 条完成流全部入库。终止中心而保持服务运行的断链窗口内，服务持续抓包并把 flows/pcap 留在持久队列、失败批 attempts 增长；重启同一中心/DB 后自动补传，5 条标记流入库且 offline_marked_records_still_pending=0。**生成 6 条连接却仅观察到 5 条完整成流，缺失 1 条根因未确认，不能宣称无损采集**；恢复后成功心跳的遥测 `last_error` 仍为上次 `Connection refused`。同版本重复安装（无令牌）复用原 node_id、保留 config_version=2 与数据并 active；未验证跨版本升级/失败回滚；`uninstall --purge` 后独立断言 exit 0，程序/数据目录和 unit 不存在、sulan-probe 用户不存在、服务 inactive/not-found。这些结果不外推到生产网卡、aarch64、多探针或公网证书。
 
 ## 11. 日常安全巡检清单
 
@@ -318,6 +336,7 @@ sudo ./install-probe.sh status
 - [ ] `response.live_enabled`、`host.ops_enabled` 与相应环境变量保持 `false`，除非已完成书面变更评审与演练。
 - [ ] `NDR_TRUSTED_PROXIES` 仅包含实际代理地址；反向代理已设置安全头并覆盖客户端 XFF。
 - [ ] 备份任务成功、归档可读、异地副本存在；`.secret` 与数据库同一备份点。
+- [ ] 部署为单个 uvicorn worker（WS 票据/EventBus 为进程内状态）；`GET /api/v1/health` 的 `websocket.server.ticket_store.backend=memory`、容量与 `outstanding` 正常。
 - [ ] 磁盘余量与数据保留设置匹配；`/audit-logs` 有异常登录/高危操作可追溯。
 - [ ] 特征库版本与最近升级结果正常；探针在线、队列积压与 `dropped_count` 正常。
 - [ ] 通知渠道/上报目标为受控地址（出站 SSRF 防护禁止私网/回环/元数据与重定向）。
@@ -336,6 +355,8 @@ sudo ./install-probe.sh status
 | 登录 401 `invalid_credentials` | 用户名或口令错误、账号锁定中或已停用（统一提示以防枚举）；等待锁定窗口（默认 15 分钟）或由管理员解锁/重置 |
 | 登录后 403 `password_change_required` | 首次登录必须改密；改密前仅少数认证端点可用，WS 票据也会被拒 |
 | WebSocket 连接被关闭 4401 | 票据缺失/过期/重复使用或账号需改密/被停用；先用 `POST /api/v1/auth/ws-ticket` 取新票据（30s 一次性） |
+| `POST /auth/ws-ticket` 返回 500 或浏览器重连卡住 | t19 起签发已不再写 SQLite，写锁期间不应再超时；确认版本、是否另有旧 worker、是否多 worker 导致内存票据不共享。健康里的 `ticket_store` 可看 issued/consumed/evicted/outstanding；若日志为 `ws ticket issued but audit ... skipped: database is busy`，票据本身已签发，应查写锁源而不是重试刷接口 |
+| 首个 WebSocket 握手等不到 101 / 超时 | t19 已把 WS 路由前置以避开 FastAPI 惰性路由上下文冷构建；检查是否运行旧版本或反向代理是否延迟 Upgrade。无效票据的预期行为是先 101 再立即以 4401 关闭 |
 | 页面/API 经反向代理报 HSTS/CSP 或 WS 失败 | 检查代理是否保留安全头、WS Upgrade 头与 `X-Forwarded-Proto https`，并确认 `--forwarded-allow-ips`/`NDR_TRUSTED_PROXIES` 只信本机代理 |
 | `ndrctl doctor` 报证书 30 天内过期 | 按 §7.1 替换证书后 `ndrctl restart` |
 | Syslog 日志源收不到数据 | 先确认已创建并启用 syslog 源（**默认不监听 5514**，见 §8.3；`ss -lunpt | grep 5514` 可确认监听），再检查 5514/udp+tcp 防火墙与端口占用、源状态是否为 running、`GET /api/v1/logs/stats`；端口被占用时改源端口或停用冲突进程 |

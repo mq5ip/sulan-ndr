@@ -137,7 +137,7 @@ export function IocChip({ type, value, to, onClick, copyable = true, size = 'sm'
         to={safeTo}
         title={text || undefined}
         onClick={(e) => e.stopPropagation()}
-        className="max-w-[220px] truncate font-mono text-cyan-400 hover:text-cyan-500"
+        className="max-w-[220px] truncate font-mono text-cyan-400 hover:text-cyan-400"
       >
         {display}
       </Link>
@@ -149,7 +149,7 @@ export function IocChip({ type, value, to, onClick, copyable = true, size = 'sm'
           e.stopPropagation();
           onClick();
         }}
-        className="max-w-[220px] truncate font-mono text-cyan-400 hover:text-cyan-500"
+        className="max-w-[220px] truncate font-mono text-cyan-400 hover:text-cyan-400"
       >
         {display}
       </button>

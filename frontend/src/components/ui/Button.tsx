@@ -7,11 +7,11 @@ export type ButtonSize = 'sm' | 'md' | 'lg';
 
 const VARIANT: Record<ButtonVariant, string> = {
   primary:
-    'bg-cyan-500 text-on-accent hover:bg-cyan-400 active:bg-cyan-700 active:text-ink-1 disabled:hover:bg-cyan-500',
+    'bg-cyan-500 text-on-accent hover:bg-cyan-400 active:bg-cyan-700 active:text-on-accent',
   secondary: 'border border-line-2 bg-bg-3 text-ink-1 hover:border-[color-mix(in_srgb,var(--tj-cyan-500)_60%,transparent)] hover:bg-bg-4',
   ghost: 'text-ink-2 hover:bg-bg-3 hover:text-ink-1',
-  danger: 'bg-cinnabar-600 text-ink-1 hover:bg-cinnabar-500',
-  'outline-danger': 'border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_50%,transparent)] text-cinnabar-500 hover:border-cinnabar-500 hover:bg-cinnabar-soft',
+  danger: 'bg-cinnabar-500 text-on-accent hover:bg-cinnabar-400',
+  'outline-danger': 'border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_50%,transparent)] text-cinnabar-400 hover:border-cinnabar-500 hover:bg-cinnabar-soft',
 };
 
 const SIZE: Record<ButtonSize, string> = {
@@ -40,7 +40,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       className={cn(
-        'inline-flex select-none items-center justify-center whitespace-nowrap rounded-md font-medium transition-colors duration-150 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45',
+        'inline-flex select-none items-center justify-center whitespace-nowrap rounded-md font-medium transition-colors duration-150 focus-visible:outline-none disabled:cursor-not-allowed disabled:border-line-2 disabled:bg-bg-3 disabled:text-ink-3 disabled:hover:border-line-2 disabled:hover:bg-bg-3 disabled:hover:text-ink-3',
         VARIANT[variant],
         SIZE[size],
         className,
@@ -74,7 +74,7 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
       title={label}
       disabled={disabled || loading}
       className={cn(
-        'inline-flex shrink-0 items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-45',
+        'inline-flex shrink-0 items-center justify-center rounded-md transition-colors duration-150 focus-visible:outline-none disabled:cursor-not-allowed disabled:border-line-2 disabled:bg-bg-3 disabled:text-ink-3 disabled:hover:border-line-2 disabled:hover:bg-bg-3 disabled:hover:text-ink-3',
         variant === 'ghost' ? 'text-ink-2 hover:bg-bg-3 hover:text-ink-1' : 'border border-line-2 bg-bg-3 text-ink-1 hover:border-[color-mix(in_srgb,var(--tj-cyan-500)_60%,transparent)] hover:bg-bg-4',
         size === 'sm' ? 'h-7 w-7' : 'h-8 w-8',
         className,

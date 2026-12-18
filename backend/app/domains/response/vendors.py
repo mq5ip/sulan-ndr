@@ -51,6 +51,22 @@ _SIX_RESPONSE_CHECK: dict[str, Any] = {
     "success_codes": list(SUCCESS_CODES),
 }
 
+# Honest, machine-readable verification states.  A preset is never upgraded to
+# real_device_verified by unit tests, local protocol stubs or simulation.
+VERIFICATION_STATUS_LABELS: dict[str, str] = {
+    "real_device_verified": "真实设备验证",
+    "protocol_level_only": "仅协议级验证（本机回环桩，非真机）",
+    "template_only": "仅模板模拟",
+    "unverified": "未验证",
+}
+VERIFICATION_STATUS_DESCRIPTIONS: dict[str, str] = {
+    "real_device_verified": "已有授权的真实厂商设备上封禁/解封闭环证据。当前无厂商预设达到该状态。",
+    "protocol_level_only": "已在本机回环 HTTP 协议桩验证厂商默认 REST/Webhook 模板的渲染、业务成功判定、封禁/解封与审计闭环；不是厂商设备、官方 API 或固件兼容性认证。",
+    "template_only": "仅有可编辑模板及模拟演练，未与厂商设备或本机回环协议桩验证。",
+    "unverified": "未做任何验证。",
+}
+_PROTOCOL_EVIDENCE_REF = "tests/domains/test_response_firewall_matrix.py::test_default_preset_http_protocol_loops"
+_TEMPLATE_EVIDENCE_REF = "tests/domains/test_response_vendors_6.py"
 
 def _field(name: str, label: str, ftype: str, required: bool = False, placeholder: str | None = None, help: str | None = None) -> dict[str, Any]:
     return {
@@ -328,6 +344,11 @@ def _derive_response_check(mapping: dict[str, Any]) -> dict[str, Any]:
     return {"mode": "http_status", "success_codes": list(SUCCESS_CODES)}
 
 
+def _netconf_templates() -> dict[str, Any]:
+    """Standard NETCONF probe only; write templates are deliberately operator-editable."""
+    return {"test": {"rpc": "<get/>", "retry": {"max_attempts": 2, "backoff_ms": 200}}}
+
+
 def _preset(
     vendor: str,
     display_name: str,
@@ -344,6 +365,7 @@ def _preset(
     response_check: dict[str, Any] | None = None,
     docs_url: str | None = None,
     verified_on_device: bool = False,
+    verification_status: str | None = None,
 ) -> dict[str, Any]:
     mapping = mapping or {}
     supported = list(supported_actions) if supported_actions is not None else _derive_supported_actions(mapping)
@@ -353,6 +375,24 @@ def _preset(
         if action not in declared:
             unsupported.append({"action": action, "reason": _UNSUPPORTED_DEFAULT_REASON})
     rc = dict(response_check) if response_check is not None else _derive_response_check(mapping)
+    if verification_status is None:
+        verification_status = "protocol_level_only"
+    if verification_status not in VERIFICATION_STATUS_LABELS:
+        raise ValueError(f"unknown verification status: {verification_status}")
+    if verified_on_device and verification_status != "real_device_verified":
+        raise ValueError("verified_on_device requires verification_status=real_device_verified")
+    evidence_ref = None
+    if verification_status == "protocol_level_only":
+        evidence_ref = _PROTOCOL_EVIDENCE_REF
+    elif verification_status == "template_only":
+        evidence_ref = _TEMPLATE_EVIDENCE_REF
+    verification = {
+        "status": verification_status,
+        "label": VERIFICATION_STATUS_LABELS[verification_status],
+        "description": VERIFICATION_STATUS_DESCRIPTIONS[verification_status],
+        "verified_on_device": bool(verified_on_device),
+        "evidence_ref": evidence_ref,
+    }
     preset: dict[str, Any] = {
         "vendor": vendor,
         "display_name": display_name,
@@ -364,10 +404,13 @@ def _preset(
         "field_mapping": mapping,
         "command_templates": _steps_from_mapping(mapping) if mapping else {},
         "ssh_templates": _ssh_templates(ssh_begin, ssh_end),
+        "netconf_templates": _netconf_templates(),
         "supported_actions": supported,
         "unsupported_actions": unsupported,
         "preset_version": PRESET_VERSION,
         "verified_on_device": verified_on_device,
+        "verification_status": verification_status,
+        "verification": verification,
         "docs_url": docs_url,
         "response_check": rc,
     }
@@ -378,6 +421,8 @@ def _preset(
         "unsupported_actions": [dict(u) for u in unsupported],
         "preset_version": PRESET_VERSION,
         "verified_on_device": verified_on_device,
+        "verification_status": verification_status,
+        "verification": dict(verification),
         "simulation_default": True,
         "auth_fields": [f["name"] for f in config_fields],
         "response_check": dict(rc),
@@ -483,11 +528,14 @@ def public_vendor(vendor: str) -> dict[str, Any]:
         "unsupported_actions": [dict(u) for u in (preset.get("unsupported_actions") or [])],
         "preset_version": preset.get("preset_version") or PRESET_VERSION,
         "verified_on_device": bool(preset.get("verified_on_device", False)),
+        "verification_status": preset.get("verification_status") or "unverified",
+        "verification": _deep_copy(preset.get("verification") or {}),
         "docs_url": preset.get("docs_url"),
         "capabilities": _deep_copy(preset.get("capabilities") or {}),
         "response_check": _deep_copy(preset.get("response_check") or {}),
         "field_mapping": _deep_copy(preset.get("field_mapping") or {}),
         "command_templates": _deep_copy(preset.get("command_templates") or {}),
+        "netconf_templates": _deep_copy(preset.get("netconf_templates") or {}),
     }
 
 
@@ -518,7 +566,40 @@ def default_command_templates(vendor: str, adapter_type: str) -> dict[str, Any]:
     preset = get_preset(vendor)
     if adapter_type == "ssh_cli":
         return _deep_copy(preset.get("ssh_templates") or {})
+    if adapter_type == "netconf":
+        return _deep_copy(preset.get("netconf_templates") or {})
     return _deep_copy(preset.get("command_templates") or {})
+
+
+def verification_matrix() -> dict[str, Any]:
+    """Per-vendor truth table; local protocol tests never count as device verification."""
+    counts = {key: 0 for key in VERIFICATION_STATUS_LABELS}
+    items: list[dict[str, Any]] = []
+    for vendor in VENDOR_ORDER:
+        preset = get_preset(vendor)
+        status = preset.get("verification_status") or "unverified"
+        counts[status] = counts.get(status, 0) + 1
+        items.append({
+            "vendor": vendor,
+            "display_name": preset["display_name"],
+            "adapter_type": preset["adapter_type"],
+            "verification_status": status,
+            "status_label": VERIFICATION_STATUS_LABELS[status],
+            "verified_on_device": bool(preset.get("verified_on_device", False)),
+            "supported_actions": list(preset.get("supported_actions") or []),
+            "evidence_ref": (preset.get("verification") or {}).get("evidence_ref"),
+            "scope": VERIFICATION_STATUS_DESCRIPTIONS[status],
+            "docs_url": preset.get("docs_url"),
+        })
+    return {
+        "preset_version": PRESET_VERSION,
+        "disclaimer": PRESET_DISCLAIMER,
+        "total": len(items),
+        "counts": counts,
+        "real_device_verified_count": counts["real_device_verified"],
+        "status_labels": dict(VERIFICATION_STATUS_LABELS),
+        "items": items,
+    }
 
 
 def default_adapter_type(vendor: str) -> str:

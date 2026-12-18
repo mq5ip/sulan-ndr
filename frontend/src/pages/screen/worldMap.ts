@@ -78,6 +78,26 @@ function buildWorldPath(): string {
 /** 世界陆地轮廓（单个 SVG path d 属性） */
 export const WORLD_LAND_PATH: string = buildWorldPath();
 
+/** 原始经纬度陆地区块（多边形 = 外环 + 孔洞）；3D 地球按相机重新投影时使用。 */
+export type LonLat = [number, number];
+export const WORLD_LAND_POLYGONS: LonLat[][][] = (() => {
+  const topo = landTopo as unknown as Topology;
+  const land = topo.objects.land as GeometryCollection;
+  const fc = feature(topo, land) as unknown as FeatureCollection | Feature;
+  const features: Feature[] = 'features' in fc ? fc.features : [fc as Feature];
+  const polygons: LonLat[][][] = [];
+  const cleanRing = (ring: Position[]): LonLat[] => ring
+    .filter((p) => typeof p[0] === 'number' && typeof p[1] === 'number' && Number.isFinite(p[0]) && Number.isFinite(p[1]))
+    .map((p) => [p[0], p[1]] as LonLat);
+  for (const f of features) {
+    const g = f.geometry;
+    if (!g || geometryMaxLat(g) < MIN_LAT) continue;
+    const polys = g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [];
+    for (const poly of polys) polygons.push(poly.map(cleanRing).filter((r) => r.length >= 3));
+  }
+  return polygons;
+})();
+
 function buildGraticule(): { lon: string[]; lat: string[] } {
   const lon: string[] = [];
   const lat: string[] = [];

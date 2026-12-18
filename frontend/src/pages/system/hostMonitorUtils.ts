@@ -58,7 +58,7 @@ export interface HostLevelMeta {
 export const HOST_LEVEL_META: Record<HostMetricLevel, HostLevelMeta> = {
   ok: { label: '正常', hex: 'var(--tj-ok)', textClass: 'text-ok', statTone: 'ok', progressTone: 'ok', tagTone: 'ok' },
   warn: { label: '偏高', hex: 'var(--tj-warn)', textClass: 'text-warn', statTone: 'warn', progressTone: 'warn', tagTone: 'warn' },
-  danger: { label: '告警', hex: 'var(--tj-cinnabar-500)', textClass: 'text-cinnabar-500', statTone: 'cinnabar', progressTone: 'danger', tagTone: 'cinnabar' },
+  danger: { label: '告警', hex: 'var(--tj-cinnabar-500)', textClass: 'text-cinnabar-400', statTone: 'cinnabar', progressTone: 'danger', tagTone: 'cinnabar' },
   unknown: { label: '不可用', hex: 'var(--tj-sev-info)', textClass: 'text-ink-3', statTone: 'neutral', progressTone: 'cyan', tagTone: 'neutral' },
 };
 

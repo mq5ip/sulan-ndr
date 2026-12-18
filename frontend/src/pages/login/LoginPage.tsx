@@ -400,7 +400,7 @@ export function LoginPage() {
                   aria-live="assertive"
                   className="mt-5 flex items-start gap-2.5 rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_45%,transparent)] bg-cinnabar-soft px-3 py-2.5"
                 >
-                  <CircleAlert size={16} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
+                  <CircleAlert size={16} className="mt-0.5 shrink-0 text-cinnabar-400" aria-hidden="true" />
                   <div className="min-w-0">
                     <p className="text-body font-medium text-ink-1">{activeError.title}</p>
                     {activeError.hint ? <p className="mt-0.5 text-small leading-5 text-ink-2">{activeError.hint}</p> : null}
@@ -528,7 +528,7 @@ export function LoginPage() {
                                 className="flex h-[50px] w-[150px] flex-col items-center justify-center gap-1 rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_45%,transparent)] bg-cinnabar-soft text-caption text-ink-2 transition-colors hover:text-ink-1 focus-visible:shadow-focus"
                                 data-testid="login-captcha-retry"
                               >
-                                <span className="inline-flex items-center gap-1 text-danger"><CircleAlert size={12} aria-hidden="true" /> 验证码加载失败</span>
+                                <span className="inline-flex items-center gap-1 text-cinnabar-400"><CircleAlert size={12} aria-hidden="true" /> 验证码加载失败</span>
                                 <span className="inline-flex items-center gap-1 text-cyan-400"><RefreshCw size={11} aria-hidden="true" /> 点击重试</span>
                               </button>
                             ) : (
@@ -555,7 +555,7 @@ export function LoginPage() {
                             type="button"
                             onClick={() => refreshCaptcha(true)}
                             disabled={captchaQ.isFetching && !captcha}
-                            className="inline-flex shrink-0 items-center gap-1 rounded-sm text-caption text-cyan-400 transition-colors hover:text-cyan-300 disabled:opacity-50 focus-visible:shadow-focus"
+                            className="inline-flex shrink-0 items-center gap-1 rounded-sm text-caption text-cyan-400 transition-colors hover:text-cyan-300 disabled:cursor-not-allowed disabled:text-ink-3 focus-visible:shadow-focus"
                           >
                             <RefreshCw size={11} aria-hidden="true" /> 换一张
                           </button>

@@ -1,0 +1,168 @@
+/* ---------- 攻击链 3D 路径舞台（需求7）：复用 t1 透视相机与主题 token ---------- */
+.tj-screen-grid.tj-attack-chain-grid {
+  overflow-y: auto;
+  align-content: start;
+  overscroll-behavior: contain;
+}
+
+.tj-ac-3d-stage {
+  cursor: grab;
+  background:
+    radial-gradient(ellipse 70% 58% at 50% 52%, color-mix(in srgb, var(--tj-cyan-500) 7%, transparent), transparent 74%),
+    linear-gradient(180deg, color-mix(in srgb, var(--tj-bg-2) 55%, transparent), transparent 42%);
+  isolation: isolate;
+}
+.tj-ac-3d--dragging .tj-ac-3d-stage { cursor: grabbing; }
+.tj-ac-3d--dragging .tj-ac-3d-canvas { transition: none; }
+.tj-ac-3d-canvas {
+  transform-origin: 50% 50%;
+  will-change: transform;
+  transition: transform 110ms ease-out;
+}
+.tj-ac-3d-svg { overflow: visible; }
+.tj-ac-3d-floor { pointer-events: none; }
+.tj-ac-3d-spine {
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 26%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 3 9;
+  pointer-events: none;
+}
+.tj-ac-3d-gate {
+  transition: stroke-opacity 180ms ease, stroke-width 180ms ease;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, currentColor 35%, transparent));
+  pointer-events: none;
+}
+.tj-ac-3d-phase-label {
+  paint-order: stroke;
+  stroke: var(--tj-bg-0);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+  pointer-events: none;
+  font-weight: 600;
+  transition: opacity 160ms ease;
+}
+.tj-ac-3d-phase.is-dim { transition: opacity 160ms ease; }
+
+.tj-ac-edge-halo { pointer-events: none; }
+.tj-ac-edge-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+  outline: none;
+  transition: stroke-opacity 120ms ease;
+}
+.tj-ac-edge-hit:hover { stroke: color-mix(in srgb, var(--tj-cyan-500) 22%, transparent); stroke-opacity: 0.55; }
+.tj-ac-edge-hit:focus-visible { stroke: var(--tj-cyan-400); stroke-opacity: 0.75; }
+.tj-ac-edge-particle {
+  pointer-events: none;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--tj-cyan-400) 75%, transparent));
+}
+.tj-ac-3d-edge.is-selected .tj-ac-edge { filter: drop-shadow(0 0 4px color-mix(in srgb, var(--tj-cyan-500) 55%, transparent)); }
+.tj-ac-3d[data-motion='off'] .tj-ac-edge--flow { animation: none; stroke-dasharray: none; }
+.tj-ac-3d[data-motion='off'] .tj-selected-pulse { animation: none; }
+.tj-ac-3d[data-motion='off'] .tj-ac-3d-canvas { transition: none; }
+.tj-ac-3d[data-motion='off'] .tj-ac-edge-particle { display: none; }
+
+.tj-ac-3d-node { cursor: pointer; transition: opacity 160ms ease; }
+.tj-ac-3d-node.is-selected .tj-ac-node-box { filter: drop-shadow(0 0 5px color-mix(in srgb, var(--tj-cyan-500) 42%, transparent)); }
+.tj-ac-3d-node:focus-visible .tj-ac-node-box { stroke: var(--tj-cyan-400); stroke-width: 1.8; }
+
+.tj-ac-3d-motion-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 1px solid color-mix(in srgb, var(--tj-sev-info) 25%, transparent);
+  border-radius: 999px;
+  letter-spacing: 0.08em;
+}
+.tj-ac-3d-motion-pill::before {
+  content: '';
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--tj-sev-info);
+}
+.tj-ac-3d-motion-pill.is-on {
+  color: var(--tj-cyan-400);
+  border-color: color-mix(in srgb, var(--tj-cyan-500) 40%, transparent);
+}
+.tj-ac-3d-motion-pill.is-on::before {
+  background: var(--tj-cyan-400);
+  box-shadow: 0 0 6px var(--tj-cyan-400);
+  animation: tj-ac-3d-beacon 1.8s ease-in-out infinite;
+}
+@keyframes tj-ac-3d-beacon { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+
+.tj-ac-3d-extra-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--tj-line-2);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tj-bg-2) 94%, transparent);
+  color: var(--tj-text-3);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+.tj-ac-3d-extra-btn:hover, .tj-ac-3d-extra-btn[aria-pressed='true'] {
+  color: var(--tj-cyan-400);
+  border-color: color-mix(in srgb, var(--tj-cyan-500) 55%, transparent);
+  background: color-mix(in srgb, var(--tj-cyan-500) 9%, var(--tj-bg-2));
+}
+.tj-ac-3d-extra-btn:focus-visible { outline: none; box-shadow: 0 0 0 1px color-mix(in srgb, var(--tj-cyan-500) 70%, transparent); }
+.tj-ac-3d-extra-btn:disabled { cursor: not-allowed; opacity: 0.6; }
+
+.tj-ac-3d-edge-detail {
+  background: color-mix(in srgb, var(--tj-bg-1) 92%, transparent);
+  border-color: color-mix(in srgb, var(--tj-cyan-500) 38%, var(--tj-line-1));
+  box-shadow: 0 20px 50px -26px var(--tj-shadow-color);
+  backdrop-filter: blur(10px);
+}
+.tj-ac-3d-close {
+  width: 24px;
+  height: 24px;
+  flex: 0 0 auto;
+  border: 1px solid var(--tj-line-2);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tj-text-3);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+}
+.tj-ac-3d-close:hover { color: var(--tj-text-1); border-color: var(--tj-cyan-500); }
+.tj-ac-3d-close:focus-visible, .tj-ac-3d-endpoint:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--tj-cyan-400); }
+.tj-ac-3d-endpoint {
+  border: 1px solid color-mix(in srgb, var(--tj-cyan-500) 35%, transparent);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tj-cyan-500) 8%, transparent);
+  color: var(--tj-cyan-400);
+  padding: 3px 7px;
+  font-size: 10px;
+  line-height: 1.25;
+  cursor: pointer;
+}
+.tj-ac-3d-endpoint:hover { background: color-mix(in srgb, var(--tj-cyan-500) 17%, transparent); }
+
+@media (max-width: 899px) {
+  .tj-ac-3d-stage { min-height: 360px; }
+  .tj-ac-3d-edge-detail { width: 260px; }
+  .tj-ac-3d-extra-btn { height: 24px; padding: 0 6px; font-size: 9px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-ac-3d-canvas, .tj-ac-3d-node, .tj-ac-3d-gate, .tj-ac-3d-phase-label, .tj-ac-3d-extra-btn, .tj-ac-3d-motion-pill::before {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+html[data-reduce-motion='true'] .tj-ac-3d-canvas,
+html[data-reduce-motion='true'] .tj-ac-3d-node,
+html[data-reduce-motion='true'] .tj-ac-3d-motion-pill::before {
+  animation: none !important;
+  transition: none !important;
+}

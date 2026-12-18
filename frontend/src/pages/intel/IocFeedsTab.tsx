@@ -657,7 +657,7 @@ function FeedCard({
         <div
           data-testid={'feed-last-error-' + source.id}
           role="note"
-          className="mt-2 flex items-start gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_30%,transparent)] bg-cinnabar-soft px-2.5 py-2 text-caption text-cinnabar-500"
+          className="mt-2 flex items-start gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_30%,transparent)] bg-cinnabar-soft px-2.5 py-2 text-caption text-cinnabar-400"
         >
           <AlertTriangle size={13} aria-hidden className="mt-0.5 shrink-0" />
           <div className="min-w-0">
@@ -1044,7 +1044,7 @@ export function IocFeedsTab() {
         <div className="rounded-md border border-line-1 bg-bg-2 px-4 py-3.5">
           <div className="flex items-center justify-between gap-2 text-small text-ink-3">
             <span>最近同步失败</span>
-            <AlertTriangle size={15} className={stats.failed > 0 ? 'text-cinnabar-500' : 'text-ink-4'} aria-hidden />
+            <AlertTriangle size={15} className={stats.failed > 0 ? 'text-cinnabar-400' : 'text-ink-4'} aria-hidden />
           </div>
           <div className="mt-1.5 font-mono text-kpi font-semibold text-ink-1">{listQuery.isLoading || listQuery.isError ? '—' : stats.failed}</div>
           <div className="mt-1 text-small text-ink-3">需检查订阅源 URL / 出站网络 / 格式</div>

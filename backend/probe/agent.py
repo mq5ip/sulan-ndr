@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -22,7 +23,27 @@ from typing import Any, Callable
 from .client import ProbeClient, ProbeHTTPError, normalize_center_url
 from .queue import LocalQueue
 
-VERSION = "0.1.0"
+_FALLBACK_VERSION = "0.1.0"
+_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$")
+
+
+def _read_probe_version(version_file: Path) -> str:
+    """Resolve the release version shipped beside the installed probe package.
+
+    The installer copies the release VERSION to ``stage/app/VERSION``; in a source
+    checkout it lives at ``src/VERSION``.  Keep the old fallback only for a
+    missing or malformed file (for example a hand-copied development snippet).
+    """
+    try:
+        value = version_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return _FALLBACK_VERSION
+    if len(value) > 32 or not _VERSION_RE.fullmatch(value):
+        return _FALLBACK_VERSION
+    return value
+
+
+VERSION = _read_probe_version(Path(__file__).resolve().parents[2] / "VERSION")
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "capture_interface": "",

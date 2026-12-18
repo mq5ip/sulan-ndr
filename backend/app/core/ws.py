@@ -5,6 +5,8 @@ Security model (T30 F-03/F-08, T31 S-01/S-11):
   or API token (X-API-Key / Authorization). Browsers cannot set headers on a
   WebSocket, so they first call POST /api/v1/auth/ws-ticket over authenticated
   HTTPS and connect with ?ticket=<one-time-ticket> (30s TTL, single use).
+  Tickets are held in bounded process memory, not written to SQLite on the
+  issue/consume hot path, so a database writer cannot stall reconnects (t19).
 - The legacy ?token=<access_token> query parameter is NO LONGER accepted.
 - API tokens keep their effective (capped) role and scopes; topics are mapped
   to resource scopes and filtered both at connect time and on subscribe.
@@ -37,6 +39,7 @@ from .deps import (
 )
 from .events import ALL_WS_TOPICS, event_bus
 from .time import ensure_utc, to_iso, utcnow
+from .ws_tickets import ticket_store_status
 
 logger = logging.getLogger("ndr.ws")
 
@@ -75,6 +78,7 @@ def websocket_runtime_info() -> dict[str, Any]:
         "version": versions.get(implementation, None) if implementation else None,
         "supported": protocols,
         "versions": versions,
+        "ticket_store": ticket_store_status(),
     }
 
 class WSLimitExceeded(Exception):

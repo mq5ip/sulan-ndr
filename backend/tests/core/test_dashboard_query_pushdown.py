@@ -234,7 +234,13 @@ def test_topology_grouped_flows_keep_weights_alerts_and_edge_limit_semantics(db_
         "packets": 3, "flows": 2, "protocol": "TCP", "app_protocol": "HTTP",
         "alert_count": 4, "direction": "lateral", "severity": "critical",
     }]
-    grouped_flow = [s for s in statements if "GROUP BY" in s.upper() and "flows." in s and "flows.protocol" in s]
+    # t17: the grouped Flow scan is now parameterised text SQL that forces the
+    # covering index (FROM flows INDEXED BY ix_flows_topology_cover ...), so it
+    # no longer carries the ORM's "flows." column prefix.
+    grouped_flow = [
+        s for s in statements
+        if "GROUP BY" in s.upper() and "FROM flows" in s and "protocol" in s.lower()
+    ]
     grouped_alert = [s for s in statements if "GROUP BY" in s.upper() and "alerts." in s and "alerts.src_ip" in s]
     assert len(grouped_flow) == 1 and len(grouped_alert) == 1
 

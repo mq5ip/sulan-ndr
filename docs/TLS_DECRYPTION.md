@@ -156,3 +156,10 @@
 - `README.md` / `docs/QA_REPORT.md`：补充 TLS 被动解密能力说明与验证计数。
 - `requirements.lock` / `deploy/wheelhouse`：由 T58 补齐 `cryptography`（T56 仅在 `requirements.txt` 增加 `cryptography>=42,<52`）。
 - 前端（T57）：在 TLS 会话列表/详情展示 `decrypt_status` 等字段与密钥导入入口。
+
+## 12. 真实 OpenSSL 互操作补证（v1.0.13 / T10）
+
+- 新测试 `backend/tests/capture/test_tls_decrypt_openssl_interop.py` 不合成 TLS 记录，而是使用本机 Python `ssl`（OpenSSL 3.0.18）的 `MemoryBIO` 客户端/服务端完成真实握手：临时 RSA 2048 自签证书、`SSLContext.keylog_filename` 导出真实 NSS key log，再读取双方 `SSLObject.write`/`read` 产生的加密记录。
+- 覆盖 TLS 1.2（`CLIENT_RANDOM`）及 TLS 1.3（握手/应用四个流量 secret）；先断言 HTTP 请求/响应明文不在原始密文 wire 中出现，再把同一 `client_random` 对应标签交给现有 `parse_keylog_text`/`decrypt_tls_streams`。结果 `decrypted`、无错误、版本 0x0303/0x0304、解密明文与请求/响应一致且有应用记录。
+- 这说明既有 AEAD/PRF 实现至少可与这份 OpenSSL 的真实 TLS 1.2/1.3 记录互操作，不是仅靠测试内复刻加密逻辑自证。定向两例实际通过；与 HTTPS 证书端点测试一起运行 **21 passed，exit 0**。
+- 边界：这是 loopback 真实协议互操作，未用外部 HTTPS 站点、生产 PCAP、浏览器导出的 key log、KeyUpdate/HRR/0-RTT 或网络中间盒样本验证；不改变第 1、4 节所列不支持项，也不代表性能达标。

@@ -18,7 +18,7 @@ from app.core.audit import write_audit
 from app.core.confirm import issue_confirm_token
 from app.core.db import get_db
 from app.core.deps import require_admin, require_role
-from app.core.errors import NotFoundError, ValidationAppError
+from app.core.errors import AppError, NotFoundError, ValidationAppError
 from app.core.pagination import PageParams, paginate
 from app.core.settings_service import get_setting, get_settings_items, update_settings
 from app.core.time import ensure_utc, to_iso, utcnow
@@ -26,7 +26,7 @@ from app.core.version import get_version_info
 from app.models.auth import User
 from app.models.system import ConfirmationToken, GeoIpRecord
 
-from . import geoip, geoip_data, host, hostmetrics, info, offline_upgrade, online_upgrade, services
+from . import geoip, geoip_data, host, hostmetrics, https_certificate, info, offline_upgrade, online_upgrade, services
 from .schemas import (
     ConfirmationCreateIn,
     GeoIpCreateIn,
@@ -357,6 +357,14 @@ def geoip_reload(
 # ---------------------------------------------------------------------------
 # GeoIP offline built-in dataset and online upgrade sources (t34)
 # ---------------------------------------------------------------------------
+@router.get("/geoip/countries", summary="GeoIP 国家/地区与主要城市参考数据")
+def geoip_reference_catalog(
+    _user: User = Depends(require_role("viewer")),
+) -> dict[str, Any]:
+    """静态国家/地区与主要城市参考坐标；不是 IP 查询的城市级归属结果。"""
+    return geoip_data.get_reference_catalog()
+
+
 @router.get("/geoip/status", summary="GeoIP 数据集与升级状态")
 def geoip_status(
     _user: User = Depends(require_role("viewer")),
@@ -735,9 +743,116 @@ def online_upgrade_submit(
 
 
 # ---------------------------------------------------------------------------
+# Managed HTTPS server certificate (validation, atomic import, rollback)
+# ---------------------------------------------------------------------------
+async def _read_certificate_upload(upload: UploadFile | None, field: str, limit: int) -> bytes | None:
+    if upload is None:
+        return None
+    data = await upload.read(limit + 1)
+    if len(data) > limit:
+        raise AppError(
+            413,
+            "PAYLOAD_TOO_LARGE",
+            "上传内容超过大小限制",
+            {"field": field, "max_bytes": limit},
+        )
+    return data
+
+
+def _https_certificate_audit_detail(result: dict[str, Any]) -> dict[str, Any]:
+    metadata = result.get("metadata") or {}
+    return {
+        "mode": result.get("mode"),
+        "fingerprint_sha256": metadata.get("fingerprint_sha256"),
+        "serial_number": metadata.get("serial_number"),
+        "chain_length": metadata.get("chain_length"),
+        "key_type": metadata.get("key_type"),
+        "key_bits": metadata.get("key_bits"),
+        "warnings": [item.get("code") for item in result.get("warnings") or []],
+        "restart_required": bool(result.get("restart_required")),
+        "backup_available": bool(result.get("backup_available")),
+    }
+
+
+@router.get("/https-certificate", summary="HTTPS 服务证书状态（不返回私钥）")
+def https_certificate_get(_user: User = Depends(require_role("viewer"))) -> dict[str, Any]:
+    return https_certificate.get_status()
+
+
+@router.post("/https-certificate/validate", summary="校验 HTTPS 证书与私钥（仅校验，不写入）")
+async def https_certificate_validate(
+    certificate: UploadFile = File(...),
+    private_key: UploadFile | None = File(None),
+    password: str | None = Form(None),
+    _user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    cert_raw = await _read_certificate_upload(certificate, "certificate", https_certificate.MAX_PFX_BYTES)
+    key_raw = await _read_certificate_upload(private_key, "private_key", https_certificate.MAX_KEY_BYTES)
+    bundle = https_certificate.validate_material(cert_raw or b"", key_raw, password)
+    return {
+        "valid": True,
+        "mode": bundle.metadata["mode"],
+        "metadata": bundle.metadata,
+        "warnings": bundle.metadata["warnings"],
+    }
+
+
+@router.post("/https-certificate/import", summary="导入 HTTPS 服务证书与私钥（原子写入，重启后生效）")
+async def https_certificate_import(
+    request: Request,
+    certificate: UploadFile = File(...),
+    private_key: UploadFile | None = File(None),
+    password: str | None = Form(None),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    cert_raw = await _read_certificate_upload(certificate, "certificate", https_certificate.MAX_PFX_BYTES)
+    key_raw = await _read_certificate_upload(private_key, "private_key", https_certificate.MAX_KEY_BYTES)
+    result = https_certificate.import_bundle(cert_raw or b"", key_raw, password)
+    metadata = result["metadata"]
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="system.https_certificate.import",
+        resource_type="https_certificate",
+        resource_id=metadata.get("fingerprint_sha256"),
+        outcome="success",
+        status_code=200,
+        detail=_https_certificate_audit_detail(result),
+    )
+    db.commit()
+    return result
+
+
+@router.post("/https-certificate/rollback", summary="回滚上一版 HTTPS 服务证书与私钥（重启后生效）")
+def https_certificate_rollback(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    result = https_certificate.rollback()
+    metadata = result["metadata"]
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="system.https_certificate.rollback",
+        resource_type="https_certificate",
+        resource_id=metadata.get("fingerprint_sha256"),
+        outcome="success",
+        status_code=200,
+        detail=_https_certificate_audit_detail(result),
+    )
+    db.commit()
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Startup hook: seed demo GeoIP data and rebuild the in-memory index.
 # ---------------------------------------------------------------------------
 def on_startup(app: Any = None) -> None:
+    https_certificate.on_startup(app)
     geoip.on_startup(app)
     geoip_data.on_startup(app)
     hostmetrics.on_startup(app)

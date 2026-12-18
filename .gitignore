@@ -1,6 +1,10 @@
 # --- Secrets / runtime data ---
 data/
 .agent-teams/
+# Bundled GeoIP reference samples tracked alongside the country/centroid files.
+!backend/app/domains/system/data/
+backend/app/domains/system/data/*
+!backend/app/domains/system/data/geoip_places.json
 *.pem
 *.key
 *.crt

@@ -107,7 +107,7 @@ export function PcapsTab({ onGoTasks }: { onGoTasks: () => void }) {
     {
       id: 'filename', header: '文件', width: 250,
       cell: (r) => (
-        <div className="min-w-0"><div className="flex items-center gap-1.5"><FileArchive size={14} className="shrink-0 text-cyan-500" /><span className="truncate font-mono text-[12px] font-medium text-ink-1" title={r.filename}>{r.filename}</span></div><div className="truncate text-[11px] text-ink-3">#{r.id} · {shortSha(r.sha256, 16)}{r.description ? ` · ${r.description}` : ''}</div></div>
+        <div className="min-w-0"><div className="flex items-center gap-1.5"><FileArchive size={14} className="shrink-0 text-cyan-400" /><span className="truncate font-mono text-[12px] font-medium text-ink-1" title={r.filename}>{r.filename}</span></div><div className="truncate text-[11px] text-ink-3">#{r.id} · {shortSha(r.sha256, 16)}{r.description ? ` · ${r.description}` : ''}</div></div>
       ),
     },
     { id: 'size', header: '大小 / 包数', width: 130, sortable: false, cell: (r) => (<div className="text-[12px]"><div className="font-mono text-ink-2">{formatBytes(r.size_bytes)}</div><div className="text-[11px] text-ink-3">{r.packet_count != null ? `${r.packet_count} 包` : '包数未知'}</div></div>) },

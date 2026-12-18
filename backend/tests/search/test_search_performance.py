@@ -49,7 +49,13 @@ def test_scope_search_uses_one_statement_and_composite_index(db_session) -> None
     assert total == 1
     flow_selects = [s for s in statements if "FROM flows" in s and "SELECT" in s.upper()]
     assert len(flow_selects) == 1
-    assert "COUNT(*) OVER" in flow_selects[0].upper()
+    sql = flow_selects[0].upper()
+    # t6: the total comes from one uncorrelated scalar subquery; a window
+    # function (COUNT(*) OVER) forced SQLite to materialise the count for every
+    # row of a 24h window before LIMIT could stop.
+    assert "COUNT(*) OVER" not in sql
+    assert "SELECT COUNT(*) AS" in " ".join(sql.split())
+    assert "__SCOPE_TOTAL" in sql
 
     plan = db_session.execute(
         text(

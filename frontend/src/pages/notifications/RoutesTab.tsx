@@ -181,7 +181,7 @@ export function RoutesTab() {
         title={isEdit ? `编辑路由 · ${modal?.row.name ?? ''}` : '新建通知路由'} description="路由按优先级升序评估；命中的事件将投递到绑定渠道，并受静默时段/限流/去重约束。" size="lg"
         footer={<><Button variant="ghost" onClick={() => setModal(null)}>取消</Button><Button variant="primary" loading={saveMut.isPending} onClick={() => { setFormError(null); saveMut.mutate(); }}>{isEdit ? '保存修改' : '创建路由'}</Button></>}>
         <div className="space-y-4">
-          {formError ? <div className="rounded-md border border-cinnabar/40 bg-cinnabar/10 px-3 py-2 text-body text-cinnabar-500">{formError}</div> : null}
+          {formError ? <div className="rounded-md border border-cinnabar/40 bg-cinnabar/10 px-3 py-2 text-body text-cinnabar-400">{formError}</div> : null}
           <div className="grid gap-3 sm:grid-cols-2">
             <Field label="路由名称" required><Input value={form.name} onChange={(e) => setF({ name: e.target.value })} placeholder="例如 高危告警→值守群" maxLength={128} /></Field>
             <Field label="目标渠道" required>

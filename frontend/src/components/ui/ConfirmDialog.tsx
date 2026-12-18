@@ -68,19 +68,19 @@ export function ConfirmDialog({
           Array.isArray(impact) ? (
             <ul className="flex flex-col gap-1.5 rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_25%,transparent)] bg-cinnabar-soft px-3 py-2.5">
               {(impact as ReactNode[]).map((line, i) => (
-                <li key={i} className="flex items-start gap-2 text-small text-cinnabar-500">
+                <li key={i} className="flex items-start gap-2 text-small text-cinnabar-400">
                   <TriangleAlert size={13} className="mt-0.5 shrink-0" aria-hidden />
                   <span className="min-w-0 break-words leading-5">{line}</span>
                 </li>
               ))}
             </ul>
           ) : (
-            <div className={cn('rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_25%,transparent)] bg-cinnabar-soft px-3 py-2.5 text-small text-cinnabar-500')}>{impact}</div>
+            <div className={cn('rounded-md border border-[color-mix(in_srgb,var(--tj-cinnabar-500)_25%,transparent)] bg-cinnabar-soft px-3 py-2.5 text-small text-cinnabar-400')}>{impact}</div>
           )
         ) : null}
         {children}
         {error ? (
-          <p role="alert" className="rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-[color-mix(in_srgb,var(--tj-danger)_12%,transparent)] px-3 py-2 text-small text-danger">
+          <p role="alert" className="rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-[color-mix(in_srgb,var(--tj-danger)_12%,transparent)] px-3 py-2 text-small text-cinnabar-400">
             {error}
           </p>
         ) : null}

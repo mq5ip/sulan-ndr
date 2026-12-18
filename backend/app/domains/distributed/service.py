@@ -19,8 +19,9 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core import (
     AppError,
@@ -838,7 +839,7 @@ def _apply_flow(db: Session, node_id: str, rec: dict[str, Any], now: datetime) -
             existing = cand
             break
     if existing is not None:
-        _merge_flow(existing, values)
+        _merge_flow(db, existing, values)
         db.flush()
         return "duplicate", existing
     flow = Flow(flow_key=flow_key, alert_count=0, **values)
@@ -848,7 +849,7 @@ def _apply_flow(db: Session, node_id: str, rec: dict[str, Any], now: datetime) -
     return "applied", flow
 
 
-def _merge_flow(existing: Flow, values: dict[str, Any]) -> None:
+def _merge_flow(db: Session, existing: Flow, values: dict[str, Any]) -> None:
     existing.start_time = _max_dt(existing.start_time, values["start_time"]) if False else (
         values["start_time"] if ensure_utc(existing.start_time) is None or values["start_time"] < ensure_utc(existing.start_time) else existing.start_time
     )
@@ -869,9 +870,32 @@ def _merge_flow(existing: Flow, values: dict[str, Any]) -> None:
         existing.app_protocol = values["app_protocol"]
     if values.get("http"):
         existing.http = values["http"]
-    merged = dict(existing.meta or {})
-    merged.update(values.get("meta") or {})
-    existing.meta = merged
+    incoming_meta = values.get("meta") or {}
+    if incoming_meta and db.get_bind().dialect.name == "sqlite":
+        # Mirror _merge_flow's dict.update semantics with JSON_SET keyed by
+        # each incoming metadata field.  Only those keys are written, so an
+        # asynchronous app_identification (or another metadata writer) that
+        # commits concurrently is not overwritten by this stale ORM snapshot.
+        args: list[Any] = [func.coalesce(Flow.meta, func.json("{}"))]
+        for key, value in incoming_meta.items():
+            path = "$." + json.dumps(str(key), ensure_ascii=False)
+            args.append(path)
+            args.append(func.json(json.dumps(value, ensure_ascii=False, separators=(",", ":"))))
+        stmt = (
+            update(Flow)
+            .where(Flow.id == existing.id)
+            .values(meta=func.json_set(*args))
+            .execution_options(synchronize_session=False)
+        )
+        db.execute(stmt)
+        merged = dict(existing.meta or {})
+        merged.update(incoming_meta)
+        set_committed_value(existing, "meta", merged)
+        db.expire(existing, ["meta"])
+    else:
+        merged = dict(existing.meta or {})
+        merged.update(incoming_meta)
+        existing.meta = merged
 
 
 def _apply_dns(db: Session, node_id: str, rec: dict[str, Any], now: datetime) -> tuple[str, Any]:

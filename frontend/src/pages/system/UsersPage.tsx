@@ -142,7 +142,7 @@ export default function UsersPage() {
         </div>
       ),
     },
-    { id: 'role', header: '角色', accessor: 'role', sortable: true, cell: (u) => <Tag tone={ROLE_TONE[u.role] ?? 'neutral'}>{roleLabel(u.role)} <span className="ml-1 opacity-60">{u.role}</span></Tag> },
+    { id: 'role', header: '角色', accessor: 'role', sortable: true, cell: (u) => <Tag tone={ROLE_TONE[u.role] ?? 'neutral'}>{roleLabel(u.role)} <span className="ml-1 text-ink-3">{u.role}</span></Tag> },
     {
       id: 'status', header: '状态', cell: (u) => {
         const locked = isLocked(u);

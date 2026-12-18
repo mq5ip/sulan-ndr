@@ -551,7 +551,7 @@ export default function SearchPage() {
           return (
             <div className="font-mono text-small">
               <span className="text-ink-1">{str(x.src_ip) || '—'}{x.src_port ? ':' + str(x.src_port) : ''}</span>
-              <span className="mx-1 text-cyan-500">→</span>
+              <span className="mx-1 text-cyan-400">→</span>
               <span className="text-ink-1">{str(x.dst_ip) || '—'}{x.dst_port ? ':' + str(x.dst_port) : ''}</span>
             </div>
           );
@@ -665,7 +665,7 @@ export default function SearchPage() {
         header: '源 → 目的',
         cell: (r) => {
           const x = asRecord(r);
-          return <span className="font-mono text-small text-ink-1">{str(x.src_ip) || '—'}{x.src_port ? ':' + str(x.src_port) : ''} <span className="text-cyan-500">→</span> {str(x.dst_ip) || '—'}{x.dst_port ? ':' + str(x.dst_port) : ''}</span>;
+          return <span className="font-mono text-small text-ink-1">{str(x.src_ip) || '—'}{x.src_port ? ':' + str(x.src_port) : ''} <span className="text-cyan-400">→</span> {str(x.dst_ip) || '—'}{x.dst_port ? ':' + str(x.dst_port) : ''}</span>;
         },
       },
       { id: 'sni', header: 'SNI', cell: (r) => <span className="tj-truncate block max-w-[260px] font-mono text-small text-ink-1" title={str(asRecord(r).sni)}>{str(asRecord(r).sni) || '—'}</span> },
@@ -876,7 +876,7 @@ export default function SearchPage() {
             }}
           >
             <div className="relative min-w-[240px] flex-1">
-              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-cyan-500" />
+              <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-cyan-400" />
               <input
                 aria-label="检索关键字"
                 value={draft.q}
@@ -1186,7 +1186,7 @@ export default function SearchPage() {
                     <div key={key} className="rounded-md border border-line-1 bg-bg-1">
                       <div className="flex items-center justify-between gap-2 border-b border-line-1 px-3 py-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-cyan-500">{meta?.icon}</span>
+                          <span className="text-cyan-400">{meta?.icon}</span>
                           <span className="text-body font-medium text-ink-1">{meta?.label}结果</span>
                           <Tag tone="cyan">{g.total} 条</Tag>
                           {g.error ? <Tag tone="cinnabar">该分组查询失败</Tag> : null}
@@ -1592,7 +1592,7 @@ function CompactRow({
       <div className="flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-[color-mix(in_srgb,var(--tj-cyan-500)_8%,transparent)]" onClick={onOpen}>
         <span className="w-[126px] shrink-0 font-mono text-caption text-ink-3">{formatDateTime((x.start_time as string) || null)}</span>
         <span className="tj-truncate min-w-0 flex-1 font-mono text-small text-ink-1">
-          {str(x.src_ip) || '—'}{x.src_port ? ':' + str(x.src_port) : ''} <span className="text-cyan-500">→</span> {str(x.dst_ip) || '—'}{x.dst_port ? ':' + str(x.dst_port) : ''}
+          {str(x.src_ip) || '—'}{x.src_port ? ':' + str(x.src_port) : ''} <span className="text-cyan-400">→</span> {str(x.dst_ip) || '—'}{x.dst_port ? ':' + str(x.dst_port) : ''}
         </span>
         <span className="hidden w-[150px] shrink-0 items-center gap-1 md:flex">
           {x.protocol ? <Tag tone="outline">{str(x.protocol)}</Tag> : null}
@@ -1634,7 +1634,7 @@ function CompactRow({
       <div className="flex cursor-pointer items-center gap-2.5 px-3 py-2 hover:bg-[color-mix(in_srgb,var(--tj-cyan-500)_8%,transparent)]" onClick={onOpen}>
         <span className="w-[126px] shrink-0 font-mono text-caption text-ink-3">{formatDateTime((x.created_at as string) || null)}</span>
         <span className="tj-truncate min-w-0 flex-1 font-mono text-small text-ink-1">
-          {str(x.src_ip) || '—'} <span className="text-cyan-500">→</span> {str(x.dst_ip) || '—'}
+          {str(x.src_ip) || '—'} <span className="text-cyan-400">→</span> {str(x.dst_ip) || '—'}
           {x.sni ? <span className="ml-2 text-ink-2">{str(x.sni)}</span> : null}
         </span>
         {x.tls_version ? <Tag tone="outline">{str(x.tls_version)}</Tag> : null}

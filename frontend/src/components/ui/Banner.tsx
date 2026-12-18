@@ -42,7 +42,7 @@ const TONES: Record<BannerTone, ToneMeta> = {
     role: 'status',
   },
   danger: {
-    cls: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-cinnabar-soft text-cinnabar-500',
+    cls: 'border-[color-mix(in_srgb,var(--tj-cinnabar-500)_35%,transparent)] bg-cinnabar-soft text-cinnabar-400',
     icon: <AlertTriangle size={13} aria-hidden />,
     role: 'alert',
   },
@@ -86,7 +86,7 @@ export function Banner({ tone = 'info', title, children, icon, action, onClose, 
       </span>
       {action ? <span className="shrink-0">{action}</span> : null}
       {onClose ? (
-        <button type="button" onClick={onClose} aria-label="关闭提示" className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm opacity-70 hover:bg-bg-3 hover:opacity-100">
+        <button type="button" onClick={onClose} aria-label="关闭提示" className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm hover:bg-bg-3">
           <X size={12} aria-hidden />
         </button>
       ) : null}

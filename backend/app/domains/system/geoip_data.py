@@ -9,7 +9,10 @@ licensed under CC BY 4.0. Attribution: "IP Geolocation by DB-IP
 region, ASN or organisation precision. Country names and representative
 country centroids come from backend/app/domains/system/data/geoip_countries.json
 (ISO 3166 names / Natural Earth 1:110m largest-polygon centroids); a missing
-centroid is reported as null and never fabricated.
+centroid is reported as null and never fabricated. Optional Chinese display
+names and the separate curated major-place reference catalogue are derived from
+Natural Earth snapshots (1:10m Populated Places; see data/README.md); they are reference
+geography, not IP-level city or region geolocation.
 
 Lookup priority is: database records (manual/demo) > upgraded dataset >
 built-in dataset. The built-in and upgraded indexes are lazy in-memory
@@ -41,6 +44,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -70,6 +74,11 @@ BUILTIN_GEOIP_UPDATED_AT = "2026-12-01T00:00:00Z"
 BUILTIN_ATTRIBUTION = (
     "IP Geolocation by DB-IP (https://db-ip.com) - DB-IP Lite 2026-12 country, "
     "licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)"
+)
+GEO_REFERENCE_ATTRIBUTION = (
+    "Country centroids and curated major places: Natural Earth Admin 0 Countries / "
+    "1:10m Populated Places (public domain, https://www.naturalearthdata.com/); "
+    "Chinese display names: Sulan NDR ISO 3166-1 UI mapping (XK supplemented)."
 )
 DEFAULT_SOURCE_URL_TEMPLATE = (
     "https://download.db-ip.com/free/dbip-country-lite-{yyyy}-{mm}.csv.gz"
@@ -130,6 +139,10 @@ def countries_metadata_path() -> Path:
     return data_files_dir() / "geoip_countries.json"
 
 
+def places_metadata_path() -> Path:
+    return data_files_dir() / "geoip_places.json"
+
+
 def geoip_data_dir() -> Path:
     directory = Path(settings.data_dir) / "geoip"
     directory.mkdir(parents=True, exist_ok=True)
@@ -176,6 +189,9 @@ _countries_cache: dict[str, dict[str, Any]] | None = None
 
 def _country_metadata() -> dict[str, dict[str, Any]]:
     global _countries_cache
+    cached = _countries_cache
+    if cached is not None:
+        return cached
     with _countries_lock:
         if _countries_cache is not None:
             return _countries_cache
@@ -212,6 +228,120 @@ def _country_info(code: str) -> tuple[str, float | None, float | None]:
     if isinstance(lon, bool) or not isinstance(lon, (int, float)):
         lon = None
     return name, (float(lat) if lat is not None else None), (float(lon) if lon is not None else None)
+
+
+def country_name_zh(code: str | None) -> str | None:
+    """Chinese display name for a code, or None when the reference has no mapping."""
+    if not isinstance(code, str):
+        return None
+    item = _country_metadata().get(code.strip().upper())
+    if not isinstance(item, dict):
+        return None
+    name = item.get("name_zh")
+    return name.strip() if isinstance(name, str) and name.strip() else None
+
+
+_places_lock = threading.RLock()
+_places_cache: dict[str, list[dict[str, Any]]] | None = None
+
+
+def _country_places() -> dict[str, list[dict[str, Any]]]:
+    """Load the bundled major-place reference grouped by country code.
+
+    This catalogue is static display/reference geography only. It never turns a
+    country-level IP hit into a city-level result. A missing or corrupt file is
+    reported as zero places instead of fabricating locations or failing lookup.
+    """
+    global _places_cache
+    cached = _places_cache
+    if cached is not None:
+        return cached
+    with _places_lock:
+        if _places_cache is not None:
+            return _places_cache
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        try:
+            raw = json.loads(places_metadata_path().read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or raw.get("schema") != 1 or not isinstance(raw.get("places"), list):
+                raise ValueError("places reference root/schema is invalid")
+            countries = _country_metadata()
+            for item in raw["places"]:
+                if not isinstance(item, dict):
+                    raise ValueError("place entry must be an object")
+                code = item.get("country_code")
+                if not isinstance(code, str) or not _COUNTRY_RE.fullmatch(code) or code not in countries:
+                    raise ValueError("place entry has an unknown country_code")
+                name = item.get("name")
+                name_ascii = item.get("name_ascii")
+                region = item.get("region")
+                lat, lon = item.get("latitude"), item.get("longitude")
+                if not isinstance(name, str) or not name.strip() or not isinstance(name_ascii, str):
+                    raise ValueError("place entry has an invalid name")
+                if isinstance(lat, bool) or not isinstance(lat, (int, float)) or not math.isfinite(lat) or not -90 <= lat <= 90:
+                    raise ValueError("place entry has an invalid latitude")
+                if isinstance(lon, bool) or not isinstance(lon, (int, float)) or not math.isfinite(lon) or not -180 <= lon <= 180:
+                    raise ValueError("place entry has an invalid longitude")
+                if region is not None and not isinstance(region, str):
+                    raise ValueError("place entry has an invalid region")
+                population = item.get("population")
+                if isinstance(population, bool) or not isinstance(population, int) or population < 0:
+                    raise ValueError("place entry has an invalid population")
+                capital = item.get("capital")
+                if not isinstance(capital, bool):
+                    raise ValueError("place entry has an invalid capital flag")
+                grouped.setdefault(code, []).append({
+                    "name": name.strip(),
+                    "name_ascii": name_ascii.strip(),
+                    "region": region.strip() if isinstance(region, str) and region.strip() else None,
+                    "latitude": float(lat),
+                    "longitude": float(lon),
+                    "capital": capital,
+                    "population": population,
+                })
+            _places_cache = grouped
+        except Exception as exc:
+            logger.warning("failed to load GeoIP places reference: %s", exc)
+            _places_cache = {}
+        return _places_cache
+
+
+def _reference_summary() -> dict[str, Any]:
+    countries = _country_metadata()
+    places = _country_places()
+    with_zh = sum(1 for code in countries if country_name_zh(code) is not None)
+    countries_with_places = sum(1 for code in countries if places.get(code))
+    return {
+        "country_count": len(countries),
+        "countries_with_zh": with_zh,
+        "place_count": sum(len(items) for items in places.values()),
+        "countries_with_places": countries_with_places,
+        "countries_without_places": sorted(code for code in countries if not places.get(code)),
+        "attribution": GEO_REFERENCE_ATTRIBUTION,
+    }
+
+
+def get_reference_catalog() -> dict[str, Any]:
+    """Return country metadata plus static major-place coordinates for UI/reference.
+
+    Only two-letter catalogued codes are emitted. Cities are reference points for
+    map labels or selectors; they must not be attached to country-level IP hits.
+    """
+    countries = _country_metadata()
+    places = _country_places()
+    summary = _reference_summary()
+    items: list[dict[str, Any]] = []
+    for code in sorted(countries):
+        name, latitude, longitude = _country_info(code)
+        cities = [dict(place) for place in places.get(code, ())]
+        items.append({
+            "country_code": code,
+            "country_name": name,
+            "country_name_zh": country_name_zh(code),
+            "latitude": latitude,
+            "longitude": longitude,
+            "cities": cities,
+        })
+    return {**summary, "countries": items}
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +818,7 @@ def _dataset_lookup(ds: GeoDataset, addr: Any) -> dict[str, Any] | None:
     return {
         "country_code": code,
         "country_name": name,
+        "country_name_zh": country_name_zh(code),
         "region": None,
         "city": None,
         "latitude": latitude,
@@ -776,7 +907,7 @@ def _invalidate_upgrade_cache() -> None:
 
 def reset_caches(*, include_builtin: bool = False) -> None:
     """Clear in-memory caches (tests / maintenance)."""
-    global _builtin_cache, _builtin_error, _countries_cache
+    global _builtin_cache, _builtin_error, _countries_cache, _places_cache
     _invalidate_upgrade_cache()
     if include_builtin:
         with _builtin_lock:
@@ -784,6 +915,8 @@ def reset_caches(*, include_builtin: bool = False) -> None:
             _builtin_error = None
         with _countries_lock:
             _countries_cache = None
+        with _places_lock:
+            _places_cache = None
 
 
 def _section_meta(directory: Path) -> dict[str, Any] | None:
@@ -1511,6 +1644,7 @@ def _builtin_summary() -> dict[str, Any]:
         "record_count": count,
         "attribution": BUILTIN_ATTRIBUTION,
         "updated_at": BUILTIN_GEOIP_UPDATED_AT,
+        "reference": _reference_summary(),
     }
 
 

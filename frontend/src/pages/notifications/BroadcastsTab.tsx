@@ -3,17 +3,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { BellRing, Clock, Play, Plus, RefreshCw, RotateCcw, SlidersHorizontal, Square, Volume2, VolumeX } from 'lucide-react';
 import {
-  Banner, Button, DataTable, DescriptionList, Drawer, Field, Input, Modal, Select, Slider, Spinner, Switch, Tag, Textarea, type DataTableColumn,
+  Banner, Button, DataTable, DescriptionList, Drawer, Field, Input, Modal, Select, Slider, Spinner, Switch, Tabs, TabsContent, TabsList, TabsTrigger, Tag, Textarea, type DataTableColumn,
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
 import QuietHoursEditor from '@/components/ops/QuietHoursEditor';
+import { TtsServiceSettings } from '@/components/ops/TtsServiceSettings';
 import { notificationsApi } from '@/api/ops/notifications';
+import { TTS_AVAILABILITY_KEY, ttsApi } from '@/api/ops/tts';
 import { systemOpsApi } from '@/api/ops/system';
 import { errorMessage } from '@/api/client';
 import { formatDateTime } from '@/lib/format';
 import { normalizeQuietHours, type QuietHoursValues } from '@/lib/quietHours';
-import { DEFAULT_TTS_PREFS, TTS_RATE_MAX, TTS_RATE_MIN, TTS_VOLUME_MAX, TTS_VOLUME_MIN, applyTtsPrefs, clampTtsRate, getTtsPrefsSnapshot, hasChineseVoice, listTtsVoices, resetTtsPrefs, voiceLabel } from '@/lib/tts';
+import { DEFAULT_TTS_PREFS, TTS_RATE_MAX, TTS_RATE_MIN, TTS_VOLUME_MAX, TTS_VOLUME_MIN, getTtsPrefsSnapshot, hasChineseVoice, listTtsVoices, resetTtsPrefs, voiceLabel } from '@/lib/tts';
+import { TtsOutput } from '@/lib/ttsOutput';
+import { ttsReasonText } from '@/lib/ttsService';
 import { TTS_PREVIEW_TEXT, useLocalTts } from '@/hooks/useLocalTts';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { toast } from '@/stores/toast';
@@ -77,13 +81,15 @@ export function BroadcastsTab() {
   const { ttsEnabled, isLoading: infoLoading } = useSystemInfo();
   const localTts = useLocalTts();
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<'local' | 'external'>('local');
+  const [ttsOutput] = useState(() => new TtsOutput());
   const [quietOpen, setQuietOpen] = useState(false);
   const [quietSaving, setQuietSaving] = useState(false);
   const [voice, setVoice] = useState<VoiceState>({ speakingId: null, lastError: null });
   const handledRef = useRef<Set<number>>(new Set());
   const speakingRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
-  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const requestRef = useRef(0);
 
   const query = useMemo(() => {
     const p: Record<string, any> = { page, page_size: pageSize };
@@ -93,6 +99,8 @@ export function BroadcastsTab() {
   const listQuery = useQuery({ queryKey: ['ops', 'notifications', 'broadcasts', query], queryFn: () => notificationsApi.broadcasts(query) });
   const queueQuery = useQuery({ queryKey: ['ops', 'notifications', 'queue'], queryFn: () => notificationsApi.broadcastQueue(), refetchInterval: 4000, refetchIntervalInBackground: true });
   const quietQ = useQuery({ queryKey: ['ops', 'system', 'settings', 'broadcast'], queryFn: () => systemOpsApi.settings('broadcast'), enabled: quietOpen, staleTime: 15_000 });
+  const availabilityQuery = useQuery({ queryKey: TTS_AVAILABILITY_KEY, queryFn: ({ signal }) => ttsApi.availability(signal), staleTime: 10_000 });
+  const externalConfigured = availabilityQuery.data?.configured_provider === 'openai_compatible' || availabilityQuery.data?.configured_provider === 'azure_speech';
   const rows: Record<string, any>[] = Array.isArray(listQuery.data?.items) ? listQuery.data.items : [];
   const total: number = listQuery.data?.total ?? 0;
   const queueItems: Record<string, any>[] = Array.isArray(queueQuery.data?.items) ? queueQuery.data!.items : [];
@@ -129,59 +137,82 @@ export function BroadcastsTab() {
   ackRef.current = ackMut.mutate;
 
   const stopPlayback = useCallback(() => {
+    requestRef.current += 1;
     if (timerRef.current != null) { window.clearTimeout(timerRef.current); timerRef.current = null; }
-    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
-    speakingRef.current = null; utteranceRef.current = null;
+    ttsOutput.stop();
+    speakingRef.current = null;
     setVoice((v) => ({ ...v, speakingId: null }));
-  }, []);
+  }, [ttsOutput]);
 
   const playItem = useCallback((item: Record<string, any>) => {
     const id = Number(item.id);
     if (speakingRef.current === id) return;
+    if (availabilityQuery.isPending) { toast.info('正在确认播报服务模式，请稍后重试'); return; }
     stopPlayback();
+    const token = requestRef.current;
     handledRef.current.add(id);
-    const startedAt = performance.now();
+    let startedAt = performance.now();
     const finish = (extra?: string) => {
+      if (token !== requestRef.current || speakingRef.current !== id) return;
       const duration = Math.max(0, Math.round((performance.now() - startedAt) / 100) / 10);
       speakingRef.current = null;
       setVoice((v) => ({ ...v, speakingId: null, lastError: extra ?? null }));
       ackRef.current({ id, body: { status: 'spoken', duration_seconds: duration } });
     };
+    const fail = (message: string) => {
+      if (token !== requestRef.current || speakingRef.current !== id) return;
+      speakingRef.current = null;
+      setVoice((v) => ({ ...v, speakingId: null, lastError: message }));
+      toast.warning(message);
+    };
     const itemMode = String(item.mode ?? 'tts');
     if (itemMode === 'text') { toast.info('该播报为文字模式，无需语音朗读'); return; }
     if (itemMode === 'chime') {
       speakingRef.current = id; setVoice((v) => ({ ...v, speakingId: id, lastError: null }));
-      void playChime().then(() => { if (speakingRef.current === id) finish(); });
+      void playChime().then(() => finish());
+      return;
+    }
+    const text = String(item.tts_text || item.text || '').trim();
+    if (!text) { toast.warning('播报内容为空，无法朗读'); return; }
+    const prefs = getTtsPrefsSnapshot();
+    const voices = listTtsVoices();
+    const noChinese = voices.length > 0 && !hasChineseVoice(voices);
+    const chineseWarning = noChinese ? '未检测到中文音色，已使用系统默认音色朗读；可在「本地语音」中检查音色。' : null;
+    const rateMultiplier = item.priority === 'urgent' ? 1.05 : 1;
+    if (externalConfigured) {
+      speakingRef.current = id; setVoice((v) => ({ ...v, speakingId: id, lastError: null }));
+      void ttsApi.synthesize({ text }).then((result) => {
+        if (token !== requestRef.current || speakingRef.current !== id) return;
+        startedAt = performance.now();
+        const localNote = result.mode === 'local'
+          ? (result.fallback_used ? '外部 TTS 未就绪，已回退为本地浏览器语音' + (result.reason ? '：' + ttsReasonText(result.reason) : '') : chineseWarning)
+          : null;
+        const kind = ttsOutput.playResult(result, {
+          prefs, volume: prefs.volume, rateMultiplier,
+          onEnded: () => finish(localNote ?? undefined),
+          onError: (message) => fail(message),
+        });
+        if (token !== requestRef.current || speakingRef.current !== id) return;
+        if (kind === 'text') {
+          speakingRef.current = null;
+          const msg = '外部 TTS 未就绪：' + ttsReasonText(result.reason) + '。当前仅显示文字提示，未自动标记已播报，请手动标记已读。';
+          setVoice((v) => ({ ...v, speakingId: null, lastError: msg })); toast.warning(msg);
+        } else if (kind === 'local') {
+          setVoice((v) => ({ ...v, speakingId: id, lastError: localNote }));
+          if (result.fallback_used) toast.warning(localNote ?? '外部 TTS 未就绪，已回退为本地浏览器语音。');
+        }
+      }).catch((e) => fail('外部 TTS 播报失败：' + errorMessage(e, '外部 TTS 请求失败')));
       return;
     }
     if (!localTts.supported) {
       const msg = '当前浏览器不支持语音合成（speechSynthesis），无法朗读；可手动标记已读。';
       setVoice((v) => ({ ...v, lastError: msg })); toast.warning(msg); return;
     }
-    const text = String(item.tts_text || item.text || '').trim();
-    if (!text) { toast.warning('播报内容为空，无法朗读'); return; }
-    try {
-      const prefs = getTtsPrefsSnapshot();
-      const voices = listTtsVoices();
-      const noChinese = voices.length > 0 && !hasChineseVoice(voices);
-      const utter = new SpeechSynthesisUtterance(text);
-      applyTtsPrefs(utter, prefs, voices);
-      if (item.priority === 'urgent') utter.rate = clampTtsRate(prefs.rate * 1.05);
-      speakingRef.current = id; utteranceRef.current = utter;
-      setVoice((v) => ({ ...v, speakingId: id, lastError: noChinese ? '未检测到中文音色，已使用系统默认音色朗读；可在「本地语音」中检查音色。' : null }));
-      utter.onend = () => { if (speakingRef.current === id) finish(); };
-      utter.onerror = (ev) => {
-        if (speakingRef.current !== id) return;
-        const reason = (ev as SpeechSynthesisErrorEvent).error || 'speech_error';
-        speakingRef.current = null;
-        if (reason === 'interrupted' || reason === 'canceled') { setVoice((v) => ({ ...v, speakingId: null })); return; }
-        setVoice((v) => ({ ...v, speakingId: null, lastError: `语音合成失败：${reason}` }));
-      };
-      window.speechSynthesis.speak(utter);
-      // 部分环境 speechSynthesis 不会触发 onend，设置兜底超时（按字数估算）
-      timerRef.current = window.setTimeout(() => { if (speakingRef.current === id) finish(); }, Math.min(120_000, Math.max(8000, text.length * 320)));
-    } catch (e) { speakingRef.current = null; setVoice((v) => ({ ...v, speakingId: null, lastError: '语音合成调用失败' })); toast.error(`朗读失败：${errorMessage(e, '浏览器语音合成不可用')}`); }
-  }, [stopPlayback, localTts.supported]);
+    speakingRef.current = id;
+    const uncertain = availabilityQuery.isError ? '无法读取播报服务模式，已沿用本地浏览器语音。' : null;
+    setVoice((v) => ({ ...v, speakingId: id, lastError: [chineseWarning, uncertain].filter(Boolean).join(' ') || null }));
+    ttsOutput.playLocal(text, { prefs, volume: prefs.volume, rateMultiplier, onEnded: () => finish(), onError: (message) => fail(message) });
+  }, [stopPlayback, localTts.supported, externalConfigured, ttsOutput, availabilityQuery.isPending, availabilityQuery.isError]);
 
   // 顶栏或本页关闭语音时，必须立即停止正在进行的朗读/兜底计时，避免关闭后仍被回报为已播报
   useEffect(() => {
@@ -189,16 +220,17 @@ export function BroadcastsTab() {
   }, [voiceOn, stopPlayback]);
 
   useEffect(() => {
-    if (!voiceOn) return;
+    if (!voiceOn || voiceModalOpen || availabilityQuery.isPending) return;
     if (speakingRef.current != null) return;
     const next = queueItems.find((b) => !handledRef.current.has(Number(b.id)) && String(b.mode ?? 'tts') !== 'text');
     if (next) playItem(next);
-  }, [queueItems, voiceOn, playItem]);
+  }, [queueItems, voiceOn, voiceModalOpen, availabilityQuery.isPending, playItem]);
 
   useEffect(() => () => {
+    requestRef.current += 1;
     if (timerRef.current != null) window.clearTimeout(timerRef.current);
-    try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
-  }, []);
+    ttsOutput.stop();
+  }, [ttsOutput]);
 
   const toggleVoice = () => {
     const next = !voiceOn;
@@ -288,7 +320,7 @@ export function BroadcastsTab() {
         tone="gold"
         actions={(
           <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="secondary" icon={<SlidersHorizontal size={13} />} onClick={() => setVoiceModalOpen(true)} data-testid="broadcast-local-voice-open">本地语音</Button>
+            <Button size="sm" variant="secondary" icon={<SlidersHorizontal size={13} />} onClick={() => { stopPlayback(); setSettingsTab('local'); setVoiceModalOpen(true); }} data-testid="broadcast-local-voice-open">语音播报设置</Button>
             <Button size="sm" variant="secondary" icon={<Clock size={13} />} onClick={() => setQuietOpen(true)} data-testid="broadcast-quiet-hours-open">静默时段</Button>
             <Tag tone={queueQuery.data ? 'cyan' : 'neutral'}>队列 {queueItems.length} 条</Tag>
             <Tag tone={voiceOn ? 'ok' : 'neutral'}>{voiceOn ? '自动语音 开' : '自动语音 关'}</Tag>
@@ -299,7 +331,8 @@ export function BroadcastsTab() {
         )}
       >
         <div className="space-y-3">
-          {!localTts.supported ? <Banner tone="warn">当前浏览器不支持语音合成（speechSynthesis），播报将以文字方式展示，可手动标记已读。</Banner> : null}
+          {availabilityQuery.error ? <Banner tone="warn">无法读取播报服务模式，队列暂时沿用本地浏览器语音；外部配置请打开「语音播报设置」检查后重试。</Banner> : null}
+          {!localTts.supported && !externalConfigured ? <Banner tone="warn">当前浏览器不支持语音合成（speechSynthesis），播报将以文字方式展示，可手动标记已读。</Banner> : null}
           {voice.lastError ? <Banner tone="warn">{voice.lastError}</Banner> : null}
           {speakingItem ? (
             <div className="flex items-center gap-2 rounded-md border border-accent-gold/50 bg-gold-500/10 px-3 py-2 text-body text-ink-1" data-testid="broadcast-speaking">
@@ -322,7 +355,7 @@ export function BroadcastsTab() {
                       <span className="min-w-0 flex-1 truncate text-ink-1" title={String(b.text ?? '')}>{b.text}</span>
                     </div>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {String(b.mode ?? 'tts') !== 'text' ? <RoleButton minRole="analyst" size="sm" variant="secondary" icon={<Volume2 size={13} />} disabled={speaking} onClick={() => playItem(b)}>{speaking ? '朗读中' : '朗读'}</RoleButton> : null}
+                      {String(b.mode ?? 'tts') !== 'text' ? <RoleButton minRole="analyst" size="sm" variant="secondary" icon={<Volume2 size={13} />} disabled={speaking || availabilityQuery.isPending} onClick={() => playItem(b)}>{speaking ? '朗读中' : '朗读'}</RoleButton> : null}
                       <RoleButton minRole="analyst" size="sm" variant="ghost" onClick={() => markSpoken(b)} disabled={ackMut.isPending}>标记已读</RoleButton>
                       <RoleButton minRole="analyst" size="sm" variant="ghost" onClick={() => handleSuppress(b)}>抑制</RoleButton>
                     </div>
@@ -399,10 +432,16 @@ export function BroadcastsTab() {
         ) : null}
       </Drawer>
 
-      <Modal open={voiceModalOpen} onOpenChange={(o) => { if (!o) { stopPlayback(); setVoiceModalOpen(false); } }} title="本地语音播报" description="使用浏览器本地语音合成（speechSynthesis），无需配置 TTS 服务。" size="md"
-        footer={<><Button variant="ghost" onClick={handleResetTts} data-testid="broadcast-local-voice-reset">恢复默认</Button><Button variant="primary" onClick={() => { stopPlayback(); setVoiceModalOpen(false); }}>完成</Button></>}>
+      <Modal open={voiceModalOpen} onOpenChange={(o) => { if (!o) { stopPlayback(); setVoiceModalOpen(false); setSettingsTab('local'); } }} title="语音播报设置" description="默认使用浏览器本地语音；管理员可按需启用外部 TTS 服务，未配置或外部不可用时按策略降级。" size="lg"
+        footer={<>{settingsTab === 'local' ? <Button variant="ghost" onClick={handleResetTts} data-testid="broadcast-local-voice-reset">恢复默认</Button> : null}<Button variant="primary" onClick={() => { stopPlayback(); setVoiceModalOpen(false); setSettingsTab('local'); }}>完成</Button></>}>
         <div className="space-y-4" data-testid="broadcast-local-voice-modal">
-          <Banner tone="info">使用浏览器本地语音合成，无需配置 TTS 服务；音色来自操作系统或浏览器，播报文本仅在本地朗读，不会发送到外部语音服务。</Banner>
+          <Tabs value={settingsTab} onValueChange={(v) => setSettingsTab(v === 'external' ? 'external' : 'local')}>
+            <TabsList aria-label="语音播报设置分类">
+              <TabsTrigger value="local" data-testid="tts-settings-tab-local">本地语音</TabsTrigger>
+              <TabsTrigger value="external" data-testid="tts-settings-tab-external">外部 TTS 服务</TabsTrigger>
+            </TabsList>
+            <TabsContent value="local" className="space-y-4">
+          <Banner tone="info">{externalConfigured ? '当前已选择外部 TTS 服务。此页签配置本机浏览器语音的回退偏好与播放音量；队列播报会将文本发送到已保存的外部服务。' : '当前为默认本地浏览器语音，无需配置 TTS 服务；音色来自操作系统或浏览器，播报文本仅在本地朗读，不会发送到外部语音服务。'}</Banner>
           {!localTts.supported ? <Banner tone="warn" data-testid="broadcast-local-voice-unsupported">当前浏览器不支持语音合成（speechSynthesis），自动朗读与试听已禁用；播报仍可手动标记已读。</Banner> : null}
           {localTts.supported && localTts.voices.length === 0 ? <Banner tone="warn" data-testid="broadcast-local-voice-no-voices">未检测到可用音色（浏览器语音列表为空）。部分系统需要安装语音包或稍后重试；试听暂不可用。</Banner> : null}
           {localTts.supported && localTts.voices.length > 0 && !localTts.hasChinese ? <Banner tone="warn" data-testid="broadcast-local-voice-no-zh">未检测到中文音色，将使用系统默认音色朗读，发音可能不准确。</Banner> : null}
@@ -438,6 +477,11 @@ export function BroadcastsTab() {
           </div>
           {localTts.error ? <Banner tone="warn" onClose={localTts.clearError} data-testid="broadcast-local-voice-error">{localTts.error}</Banner> : null}
           <div className="text-[11px] text-ink-3">默认音色、语速 {DEFAULT_TTS_PREFS.rate.toFixed(1)}×、音量 {Math.round(DEFAULT_TTS_PREFS.volume * 100)}%；无头环境或没有音频输出设备时试听不发声，但偏好保存不受影响。</div>
+            </TabsContent>
+            <TabsContent value="external">
+              <TtsServiceSettings canManage={isAdmin} availability={availabilityQuery.data} localVolume={localTts.prefs.volume} localVolumeDisabled={false} onLocalVolumeChange={localTts.setVolume} />
+            </TabsContent>
+          </Tabs>
         </div>
       </Modal>
 

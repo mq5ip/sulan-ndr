@@ -5,7 +5,7 @@ import { Check, ChevronDown, Minus } from 'lucide-react';
 import { cn } from '@/lib/cn';
 
 const controlBase =
-  'w-full rounded-md border border-line-2 bg-bg-3 text-body text-ink-1 placeholder:text-ink-4 transition-colors duration-150 hover:border-line-2 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:outline-none focus:shadow-focus disabled:cursor-not-allowed disabled:opacity-50';
+  'w-full rounded-md border border-line-2 bg-bg-3 text-body text-ink-1 placeholder:text-ink-4 transition-colors duration-150 hover:border-line-2 focus:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] focus:outline-none focus:shadow-focus disabled:cursor-not-allowed disabled:border-line-2 disabled:bg-bg-3 disabled:text-ink-3 disabled:placeholder:text-ink-3 disabled:hover:border-line-2 disabled:focus:border-line-2 disabled:focus:shadow-none';
 const invalidCls = 'border-[color-mix(in_srgb,var(--tj-danger)_70%,transparent)] focus:border-[color-mix(in_srgb,var(--tj-danger)_80%,transparent)] focus:shadow-[0_0_0_2px_color-mix(in_srgb,var(--tj-danger)_35%,transparent)]';
 
 /* ---------------- Field：label + 必填★ + 错误/提示 ---------------- */
@@ -27,14 +27,14 @@ export function Field({ label, htmlFor, required, error, hint, className, childr
         <div className="flex items-center justify-between gap-2">
           <label htmlFor={htmlFor} className="text-small font-medium text-ink-2">
             {label}
-            {required ? <span className="ml-0.5 text-cinnabar-500" aria-hidden>★</span> : null}
+            {required ? <span className="ml-0.5 text-cinnabar-400" aria-hidden>★</span> : null}
           </label>
           {extra}
         </div>
       ) : null}
       {children}
       {error ? (
-        <p role="alert" className="text-small text-danger">
+        <p role="alert" className="text-small text-cinnabar-400">
           {error}
         </p>
       ) : hint ? (
@@ -140,7 +140,7 @@ export function Checkbox({ id, checked, onCheckedChange, disabled, label, classN
       disabled={disabled}
       aria-label={rest['aria-label'] ?? (typeof label === 'string' ? undefined : undefined)}
       className={cn(
-        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-line-2 bg-bg-3 text-on-accent transition-colors focus-visible:outline-none data-[state=checked]:border-cyan-500 data-[state=checked]:bg-cyan-500 data-[state=indeterminate]:border-cyan-500 data-[state=indeterminate]:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-45',
+        'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-line-2 bg-bg-3 text-on-accent transition-colors focus-visible:outline-none data-[state=checked]:border-cyan-500 data-[state=checked]:bg-cyan-500 data-[state=indeterminate]:border-cyan-500 data-[state=indeterminate]:bg-cyan-500 disabled:cursor-not-allowed disabled:border-line-2',
         className,
       )}
     >
@@ -151,7 +151,7 @@ export function Checkbox({ id, checked, onCheckedChange, disabled, label, classN
   );
   if (label === undefined) return box;
   return (
-    <label htmlFor={inputId} className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed opacity-50')}>
+    <label htmlFor={inputId} className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed text-ink-3')}>
       {box}
       <span>{label}</span>
     </label>
@@ -184,7 +184,7 @@ export function Switch({ id, checked, onCheckedChange, disabled, label, classNam
       aria-describedby={rest['aria-describedby']}
       data-testid={rest['data-testid']}
       className={cn(
-        'relative inline-flex h-[18px] w-8 shrink-0 cursor-pointer items-center rounded-full border border-line-2 bg-bg-4 transition-colors focus-visible:outline-none data-[state=checked]:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] data-[state=checked]:bg-cyan-700 disabled:cursor-not-allowed disabled:opacity-45',
+        'relative inline-flex h-[18px] w-8 shrink-0 cursor-pointer items-center rounded-full border border-line-2 bg-bg-4 transition-colors focus-visible:outline-none data-[state=checked]:border-[color-mix(in_srgb,var(--tj-cyan-500)_70%,transparent)] data-[state=checked]:bg-cyan-700 disabled:cursor-not-allowed disabled:border-line-2',
       )}
     >
       <SwitchPrimitive.Thumb className="block h-3.5 w-3.5 translate-x-[2px] rounded-full bg-ink-2 transition-transform duration-150 data-[state=checked]:translate-x-[16px] data-[state=checked]:bg-cyan-400" />
@@ -192,7 +192,7 @@ export function Switch({ id, checked, onCheckedChange, disabled, label, classNam
   );
   if (label === undefined) return sw;
   return (
-    <label htmlFor={inputId} className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed opacity-50')}>
+    <label htmlFor={inputId} className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed text-ink-3')}>
       {sw}
       <span>{label}</span>
     </label>
@@ -212,7 +212,7 @@ export interface RadioProps {
 
 export function Radio({ name, value, checked, onChange, disabled, label, className }: RadioProps) {
   return (
-    <label className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed opacity-50', className)}>
+    <label className={cn('inline-flex cursor-pointer select-none items-center gap-2 text-body text-ink-2', disabled && 'cursor-not-allowed text-ink-3', className)}>
       <input
         type="radio"
         name={name}
@@ -244,9 +244,9 @@ export function Slider({ value, min = 0, max = 100, step = 1, onChange, disabled
   return (
     <label className={cn('flex flex-col gap-1.5', className)}>
       {label ? (
-        <span className="flex items-center justify-between text-small text-ink-2">
+        <span className={cn('flex items-center justify-between text-small', disabled ? 'text-ink-3' : 'text-ink-2')}>
           <span>{label}</span>
-          <span className="tj-nums font-mono text-ink-1">{value}</span>
+          <span className={cn('tj-nums font-mono', disabled ? 'text-ink-3' : 'text-ink-1')}>{value}</span>
         </span>
       ) : null}
       <input
@@ -259,7 +259,7 @@ export function Slider({ value, min = 0, max = 100, step = 1, onChange, disabled
         aria-label={rest['aria-label']}
         data-testid={rest['data-testid']}
         onChange={(e) => onChange(Number(e.target.value))}
-        className="h-1.5 w-full cursor-pointer accent-[var(--tj-cyan-500)] disabled:cursor-not-allowed disabled:opacity-50"
+        className="h-1.5 w-full cursor-pointer accent-[var(--tj-cyan-500)] disabled:cursor-not-allowed"
       />
     </label>
   );

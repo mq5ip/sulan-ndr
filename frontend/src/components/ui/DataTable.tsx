@@ -467,7 +467,7 @@ export function DataTable<T>({
                 <span className="text-caption text-ink-3">显示列</span>
                 <button
                   type="button"
-                  className="text-caption text-cyan-400 hover:text-cyan-500"
+                  className="text-caption text-cyan-400 hover:text-cyan-400"
                   onClick={() => table.resetColumnVisibility()}
                 >
                   重置
@@ -528,7 +528,7 @@ export function DataTable<T>({
               <tr>
                 <td colSpan={colCount} className="px-4 py-10 text-center">
                   <div className="flex flex-col items-center gap-3">
-                    <div className="inline-flex items-center gap-2 text-body text-danger">
+                    <div className="inline-flex items-center gap-2 text-body text-cinnabar-400">
                       <AlertTriangle size={15} aria-hidden />
                       {error}
                     </div>
@@ -619,7 +619,7 @@ export function DataTable<T>({
             type="button"
             data-testid="datatable-show-more"
             onClick={() => setVisibleCount(rows.length)}
-            className="m-2 rounded-md border border-line-2 bg-bg-3 px-3 py-1.5 text-small text-cyan-400 hover:text-cyan-500"
+            className="m-2 rounded-md border border-line-2 bg-bg-3 px-3 py-1.5 text-small text-cyan-400 hover:text-cyan-400"
           >
             显示剩余 {rows.length - visibleCount} 行
           </button>

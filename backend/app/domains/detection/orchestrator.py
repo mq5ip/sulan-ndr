@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -15,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core import SessionLocal, event_bus
+from app.core.db import is_locked_error
 from app.models.traffic import DnsRecord, Flow, RecoveredFile, TlsSession
 
 from . import service as detection_service
@@ -134,145 +136,199 @@ def _load_related(db, flow: Any, data: dict) -> tuple[list, list]:
     return dns_list, tls_list
 
 
+# t18: on SQLite, transient lock contention under concurrent 24h reads used to
+# drop IDS alerts (run_ids) or app-identification metadata.  Each phase now
+# retries a locked ERROR on a fresh session instead of losing the event.
+_LOCK_RETRY_ATTEMPTS = 4
+_LOCK_RETRY_BASE_DELAY = 0.25
+
+
+def _retry_on_lock(label: str, fn):
+    for attempt in range(_LOCK_RETRY_ATTEMPTS):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - re-raised when not a lock error
+            if not is_locked_error(exc) or attempt >= _LOCK_RETRY_ATTEMPTS - 1:
+                raise
+            logger.warning(
+                "detection %s hit database lock, retrying (%s/%s)",
+                label, attempt + 1, _LOCK_RETRY_ATTEMPTS,
+            )
+            time.sleep(_LOCK_RETRY_BASE_DELAY * (attempt + 1))
+
+
+def _flow_ids_once(data: dict) -> tuple[bool, int, int]:
+    with SessionLocal() as db:
+        flow = _flow_from_data(db, data)
+        if flow is None:
+            return False, 0, 0
+        dns_list, tls_list = _load_related(db, flow, data)
+        _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=dns_list, tls_sessions=tls_list)
+        db.commit()
+        return True, created, updated
+
+
+def _flow_apps_once(data: dict):
+    with SessionLocal() as db:
+        flow = _flow_from_data(db, data)
+        if flow is None:
+            return None
+        dns_list, tls_list = _load_related(db, flow, data)
+        result = detection_service.identify_apps(db, flow=flow, dns_records=dns_list, tls_sessions=tls_list)
+        db.commit()
+        return result
+
+
 def _handle_flow_event(event: Any) -> None:
     data = _data_of(event)
+    try:
+        found, created, updated = _retry_on_lock("flow ids", lambda: _flow_ids_once(data))
+    except Exception:  # noqa: BLE001
+        logger.exception("flow event detection failed")
+        return
+    if not found:
+        return
+    if created or updated:
+        logger.info("flow event ids detection: created=%s updated=%s", created, updated)
+    # Application identification is a metadata annotation only.  It runs in its
+    # own transaction so a failure can never roll back IDS alerts.
+    try:
+        app_result = _retry_on_lock("flow app identification", lambda: _flow_apps_once(data))
+    except Exception:  # noqa: BLE001
+        logger.exception("flow event app identification failed")
+        return
+    if app_result and app_result.get("matched_count"):
+        logger.info(
+            "flow event app identification: matched=%s primary=%s",
+            app_result.get("matched_count"),
+            (app_result.get("primary") or {}).get("app_id"),
+        )
+
+
+def _dns_ids_once(data: dict):
     with SessionLocal() as db:
-        try:
-            flow = _flow_from_data(db, data)
-            if flow is None:
-                return
-            dns_list, tls_list = _load_related(db, flow, data)
-            _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=dns_list, tls_sessions=tls_list)
-            db.commit()
-            if created or updated:
-                logger.info("flow event ids detection: created=%s updated=%s", created, updated)
-            # Application identification is a metadata annotation only.  It runs
-            # in its own transaction so a failure can never roll back IDS alerts.
-            try:
-                app_result = detection_service.identify_apps(
-                    db, flow=flow, dns_records=dns_list, tls_sessions=tls_list
-                )
-                db.commit()
-                if app_result.get("matched_count"):
-                    logger.info(
-                        "flow event app identification: matched=%s primary=%s",
-                        app_result.get("matched_count"),
-                        (app_result.get("primary") or {}).get("app_id"),
-                    )
-            except Exception:  # noqa: BLE001
-                db.rollback()
-                logger.exception("flow event app identification failed")
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            logger.exception("flow event detection failed")
+        nested = _nested(data, "record", "dns_record")
+        rid = _as_int(data.get("dns_record_id"))
+        if rid is None and nested is not None:
+            rid = _as_int(nested.get("id"))
+        if rid is None:
+            rid = _as_int(data.get("id"))
+        record = db.get(DnsRecord, rid) if rid is not None else None
+        if record is None:
+            src = nested if nested else data
+            if "query_name" not in src and "query_name" not in data:
+                return None
+            values = {}
+            for fld in ("id", "flow_id", "probe_id", "query_time", "src_ip", "src_port", "dst_ip", "dst_port", "transaction_id", "query_name", "query_type", "query_class", "response_code", "answers", "ttl", "response_size", "latency_ms", "asset_id", "threat_flags"):
+                if fld in src:
+                    values[fld] = src.get(fld)
+                elif fld in data:
+                    values[fld] = data.get(fld)
+            record = SimpleNamespace(**values)
+            if getattr(record, "id", None) is None and rid is not None:
+                record.id = rid
+        fid = _as_int(getattr(record, "flow_id", None))
+        flow = db.get(Flow, fid) if fid is not None else None
+        dns_list = [record]
+        tls_list: list = []
+        if flow is not None:
+            # keep flow context minimal: attach the DNS record explicitly
+            tls_list = list(db.scalars(select(TlsSession).where(TlsSession.flow_id == fid).order_by(TlsSession.id.asc())).all())
+        _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=dns_list, tls_sessions=tls_list)
+        db.commit()
+        return created, updated
 
 
 def _handle_dns_event(event: Any) -> None:
     data = _data_of(event)
+    try:
+        result = _retry_on_lock("dns ids", lambda: _dns_ids_once(data))
+    except Exception:  # noqa: BLE001
+        logger.exception("dns event detection failed")
+        return
+    if result and (result[0] or result[1]):
+        logger.info("dns event ids detection: created=%s updated=%s", result[0], result[1])
+
+
+def _tls_ids_once(data: dict):
     with SessionLocal() as db:
-        try:
-            nested = _nested(data, "record", "dns_record")
-            rid = _as_int(data.get("dns_record_id"))
-            if rid is None and nested is not None:
-                rid = _as_int(nested.get("id"))
-            if rid is None:
-                rid = _as_int(data.get("id"))
-            record = db.get(DnsRecord, rid) if rid is not None else None
-            if record is None:
-                src = nested if nested else data
-                if "query_name" not in src and "query_name" not in data:
-                    return
-                values = {}
-                for f in ("id", "flow_id", "probe_id", "query_time", "src_ip", "src_port", "dst_ip", "dst_port", "transaction_id", "query_name", "query_type", "query_class", "response_code", "answers", "ttl", "response_size", "latency_ms", "asset_id", "threat_flags"):
-                    if f in src:
-                        values[f] = src.get(f)
-                    elif f in data:
-                        values[f] = data.get(f)
-                record = SimpleNamespace(**values)
-                if getattr(record, "id", None) is None and rid is not None:
-                    record.id = rid
-            fid = _as_int(getattr(record, "flow_id", None))
-            flow = db.get(Flow, fid) if fid is not None else None
-            dns_list = [record]
-            tls_list: list = []
-            if flow is not None:
-                # keep flow context minimal: attach the DNS record explicitly
-                tls_list = list(db.scalars(select(TlsSession).where(TlsSession.flow_id == fid).order_by(TlsSession.id.asc())).all())
-            _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=dns_list, tls_sessions=tls_list)
-            db.commit()
-            if created or updated:
-                logger.info("dns event ids detection: created=%s updated=%s", created, updated)
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            logger.exception("dns event detection failed")
+        nested = _nested(data, "session", "tls_session")
+        tid = _as_int(data.get("tls_session_id"))
+        if tid is None and nested is not None:
+            tid = _as_int(nested.get("id"))
+        if tid is None:
+            tid = _as_int(data.get("id"))
+        session = db.get(TlsSession, tid) if tid is not None else None
+        if session is None:
+            src = nested if nested else data
+            if "sni" not in src and "cert_subject" not in src and "ja3" not in src and "sni" not in data:
+                return None
+            values = {}
+            for fld in ("id", "flow_id", "probe_id", "src_ip", "src_port", "dst_ip", "dst_port", "sni", "tls_version", "cipher_suite", "ja3", "ja3s", "ja4", "ja4s", "alpn", "cert_subject", "cert_issuer", "cert_sha256", "cert_serial", "handshake_time"):
+                if fld in src:
+                    values[fld] = src.get(fld)
+                elif fld in data:
+                    values[fld] = data.get(fld)
+            session = SimpleNamespace(**values)
+            if getattr(session, "id", None) is None and tid is not None:
+                session.id = tid
+        fid = _as_int(getattr(session, "flow_id", None))
+        flow = db.get(Flow, fid) if fid is not None else None
+        _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=[], tls_sessions=[session])
+        db.commit()
+        return created, updated
 
 
 def _handle_tls_event(event: Any) -> None:
     data = _data_of(event)
+    try:
+        result = _retry_on_lock("tls ids", lambda: _tls_ids_once(data))
+    except Exception:  # noqa: BLE001
+        logger.exception("tls event detection failed")
+        return
+    if result and (result[0] or result[1]):
+        logger.info("tls event ids detection: created=%s updated=%s", result[0], result[1])
+
+
+def _file_av_once(data: dict):
+    from app.core import get_setting
+
     with SessionLocal() as db:
-        try:
-            nested = _nested(data, "session", "tls_session")
-            tid = _as_int(data.get("tls_session_id"))
-            if tid is None and nested is not None:
-                tid = _as_int(nested.get("id"))
-            if tid is None:
-                tid = _as_int(data.get("id"))
-            session = db.get(TlsSession, tid) if tid is not None else None
-            if session is None:
-                src = nested if nested else data
-                if "sni" not in src and "cert_subject" not in src and "ja3" not in src and "sni" not in data:
-                    return
-                values = {}
-                for f in ("id", "flow_id", "probe_id", "src_ip", "src_port", "dst_ip", "dst_port", "sni", "tls_version", "cipher_suite", "ja3", "ja3s", "ja4", "ja4s", "alpn", "cert_subject", "cert_issuer", "cert_sha256", "cert_serial", "handshake_time"):
-                    if f in src:
-                        values[f] = src.get(f)
-                    elif f in data:
-                        values[f] = data.get(f)
-                session = SimpleNamespace(**values)
-                if getattr(session, "id", None) is None and tid is not None:
-                    session.id = tid
-            fid = _as_int(getattr(session, "flow_id", None))
-            flow = db.get(Flow, fid) if fid is not None else None
-            _, created, updated = detection_service.run_ids(db, flow=flow, dns_records=[], tls_sessions=[session])
-            db.commit()
-            if created or updated:
-                logger.info("tls event ids detection: created=%s updated=%s", created, updated)
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            logger.exception("tls event detection failed")
+        cfg = get_setting(db, "detection.engines", None) or {}
+        if isinstance(cfg, dict) and cfg.get("av", True) is False:
+            return None
+        nested = _nested(data, "file", "recovered_file")
+        fid = _as_int(data.get("file_id"))
+        if fid is None:
+            fid = _as_int(data.get("recovered_file_id"))
+        if fid is None and nested is not None:
+            fid = _as_int(nested.get("id") if "id" in nested else nested.get("file_id"))
+        if fid is None:
+            fid = _as_int(data.get("id"))
+        if fid is None:
+            return None
+        record = db.get(RecoveredFile, fid)
+        if record is None:
+            return None
+        result = detection_service.scan_record(db, record)
+        db.commit()
+        return fid, result
 
 
 def _handle_file_event(event: Any) -> None:
     data = _data_of(event)
-    with SessionLocal() as db:
-        try:
-            from app.core import get_setting
-
-            cfg = get_setting(db, "detection.engines", None) or {}
-            if isinstance(cfg, dict) and cfg.get("av", True) is False:
-                return
-            nested = _nested(data, "file", "recovered_file")
-            fid = _as_int(data.get("file_id"))
-            if fid is None:
-                fid = _as_int(data.get("recovered_file_id"))
-            if fid is None and nested is not None:
-                fid = _as_int(nested.get("id") if "id" in nested else nested.get("file_id"))
-            if fid is None:
-                fid = _as_int(data.get("id"))
-            if fid is None:
-                return
-            record = db.get(RecoveredFile, fid)
-            if record is None:
-                return
-            result = detection_service.scan_record(db, record)
-            db.commit()
-            logger.info(
-                "file event av scan: file_id=%s verdict=%s matched=%s",
-                fid, result.get("av_verdict"), len(result.get("matched", [])),
-            )
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            logger.exception("file event detection failed")
+    try:
+        outcome = _retry_on_lock("file av", lambda: _file_av_once(data))
+    except Exception:  # noqa: BLE001
+        logger.exception("file event detection failed")
+        return
+    if not outcome:
+        return
+    fid, result = outcome
+    logger.info(
+        "file event av scan: file_id=%s verdict=%s matched=%s",
+        fid, result.get("av_verdict"), len(result.get("matched", [])),
+    )
 
 
 def _dispatch(event: Any) -> None:

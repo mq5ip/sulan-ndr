@@ -551,7 +551,7 @@ export function AvSignaturesTab() {
             {r.is_builtin ? '调整' : '编辑'}
           </RoleButton>
           {isAdmin && !r.is_builtin ? (
-            <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} className="text-cinnabar-500 hover:text-cinnabar-500" onClick={() => setDeleting(r)} aria-label={`删除特征 ${r.signature_id}`}>
+            <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} className="text-cinnabar-400 hover:text-cinnabar-400" onClick={() => setDeleting(r)} aria-label={`删除特征 ${r.signature_id}`}>
               删除
             </Button>
           ) : null}

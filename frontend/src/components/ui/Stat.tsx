@@ -19,7 +19,7 @@ const TONE_BAR: Record<StatTone, string> = {
 const TONE_TEXT: Record<StatTone, string> = {
   cyan: 'text-cyan-400',
   gold: 'text-gold-500',
-  cinnabar: 'text-cinnabar-500',
+  cinnabar: 'text-cinnabar-400',
   ok: 'text-ok',
   warn: 'text-warn',
   simulated: 'text-simulated',
@@ -84,7 +84,7 @@ export function Stat({ label, value, unit, icon, tone = 'cyan', hint, delta, loa
           <span
             className={cn(
               'tj-nums inline-flex items-center gap-0.5 font-mono',
-              delta.direction === 'flat' ? 'text-ink-3' : delta.good === false ? 'text-cinnabar-500' : delta.good === true ? 'text-ok' : 'text-ink-2',
+              delta.direction === 'flat' ? 'text-ink-3' : delta.good === false ? 'text-cinnabar-400' : delta.good === true ? 'text-ok' : 'text-ink-2',
             )}
           >
             {delta.direction === 'up' ? <ArrowUpRight size={12} aria-hidden /> : delta.direction === 'down' ? <ArrowDownRight size={12} aria-hidden /> : <Minus size={12} aria-hidden />}

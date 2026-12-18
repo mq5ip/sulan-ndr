@@ -41,7 +41,7 @@ export function ViewportControls({
   showResetLabel = true,
 }: ViewportControlsProps) {
   const btn =
-    'inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-sm px-1.5 font-mono text-[11px] leading-none text-ink-3 transition-colors hover:bg-bg-4 hover:text-ink-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--tj-cyan-500)] disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent';
+    'inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-sm px-1.5 font-mono text-[11px] leading-none text-ink-3 transition-colors hover:bg-bg-4 hover:text-ink-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[color:var(--tj-cyan-500)] disabled:cursor-not-allowed disabled:bg-bg-3 disabled:text-ink-3 disabled:hover:bg-transparent';
   return (
     <div
       role="group"

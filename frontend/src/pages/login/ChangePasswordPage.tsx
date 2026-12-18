@@ -37,7 +37,7 @@ const STRENGTH_BG: Record<number, string> = {
 };
 
 const STRENGTH_TEXT: Record<number, string> = {
-  1: 'text-danger',
+  1: 'text-cinnabar-400',
   2: 'text-sev-high',
   3: 'text-warn',
   4: 'text-ok',
@@ -222,7 +222,7 @@ export function ChangePasswordPage() {
                 role="alert"
                 className="mt-4 flex items-start gap-2.5 rounded-md border border-[color-mix(in_srgb,var(--tj-danger)_45%,transparent)] bg-cinnabar-soft px-3 py-2.5"
               >
-                <CircleAlert size={16} className="mt-0.5 shrink-0 text-danger" aria-hidden="true" />
+                <CircleAlert size={16} className="mt-0.5 shrink-0 text-cinnabar-400" aria-hidden="true" />
                 <div className="min-w-0">
                   <p className="text-body font-medium text-ink-1">修改密码失败</p>
                   <p className="mt-0.5 text-small leading-5 text-ink-2">{serverErrors.general}</p>

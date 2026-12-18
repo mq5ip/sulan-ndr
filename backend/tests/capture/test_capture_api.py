@@ -100,7 +100,22 @@ def test_demo_task_pipeline_events_and_stats(client, analyst_headers, viewer_hea
                 out.setdefault(ev.get("type"), []).append(ev.get("data") or {})
             return out
 
-        assert wait_until(lambda: len(_types().get("flow.created", [])) >= 16), _types().keys()
+        # The bus dispatches asynchronously and publishes flow.created before the
+        # flow's dns/tls/file events (all in one commit).  Waiting only for the
+        # 16th flow.created can therefore observe a partially dispatched batch
+        # (and the trailing capture.status is later still); wait for the whole
+        # batch, then assert exact counts so duplicates are still caught.
+        def _batch_dispatched() -> bool:
+            types = _types()
+            return (
+                len(types.get("flow.created", [])) >= 16
+                and len(types.get("dns.created", [])) >= 3
+                and len(types.get("tls.created", [])) >= 2
+                and len(types.get("file.recovered", [])) >= 5
+                and any(d.get("task_id") == task["id"] and d.get("status") == "completed" for d in types.get("capture.status", []))
+            )
+
+        assert wait_until(_batch_dispatched), {k: len(v) for k, v in _types().items()}
         by_type = _types()
         assert len(by_type["flow.created"]) == 16
         assert len(by_type["dns.created"]) == 3

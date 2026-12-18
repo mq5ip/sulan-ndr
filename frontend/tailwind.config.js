@@ -27,6 +27,8 @@ export default {
         },
         cyan: {
           DEFAULT: 'var(--tj-cyan-500)',
+          200: 'var(--tj-cyan-400)',
+          300: 'var(--tj-cyan-400)',
           400: 'var(--tj-cyan-400)',
           500: 'var(--tj-cyan-500)',
           700: 'var(--tj-cyan-700)',
@@ -34,11 +36,15 @@ export default {
         },
         gold: {
           DEFAULT: 'var(--tj-gold-500)',
+          300: 'var(--tj-gold-400)',
+          400: 'var(--tj-gold-400)',
           500: 'var(--tj-gold-500)',
           soft: 'var(--tj-gold-soft)',
         },
         cinnabar: {
           DEFAULT: 'var(--tj-cinnabar-500)',
+          300: 'var(--tj-cinnabar-400)',
+          400: 'var(--tj-cinnabar-400)',
           500: 'var(--tj-cinnabar-500)',
           600: 'var(--tj-cinnabar-600)',
           soft: 'var(--tj-cinnabar-soft)',

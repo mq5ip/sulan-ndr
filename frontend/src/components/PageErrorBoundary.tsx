@@ -70,7 +70,7 @@ export class PageErrorBoundary extends Component<Props, State> {
         data-testid="page-error-boundary"
         className="mx-auto mt-10 flex max-w-[560px] flex-col items-center rounded-lg border border-line-1 bg-bg-2 px-8 py-10 text-center"
       >
-        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-danger">
+        <div className="flex h-12 w-12 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--tj-danger)_40%,transparent)] bg-cinnabar-soft text-cinnabar-400">
           <TriangleAlert size={22} aria-hidden />
         </div>
         <p className="mt-4 font-mono text-caption tracking-[0.24em] text-ink-4">COMPONENT FAULT</p>

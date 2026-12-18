@@ -1,4 +1,4 @@
-"""Firewall adapter layer: simulated + live REST / Webhook / command template / SSH CLI.
+"""Firewall adapter layer: simulated + live REST / Webhook / command template / SSH CLI / NETCONF.
 
 Adapters never fabricate success for live devices: any connection error, HTTP
 error or non-zero exit code is returned as ok=False with an error message.
@@ -10,29 +10,40 @@ import json
 import os
 import shlex
 import time
+import uuid
+import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import requests
 
+from app.core import ValidationAppError
 from app.core.outbound import check_outbound_url
 from app.core.time import to_iso, utcnow
 from .vendors import SUCCESS_CODES, default_adapter_type, default_command_templates, default_mapping, get_preset
 
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_TEXT_CHARS = 2000
+NETCONF_BASE_NS = "urn:ietf:params:netconf:base:1.0"
+NETCONF_EOM = b"]]>]]>"
+NETCONF_CLIENT_HELLO = (
+    b'<?xml version="1.0" encoding="UTF-8"?><hello xmlns="' + NETCONF_BASE_NS.encode() + b'">'
+    b'<capabilities><capability>' + NETCONF_BASE_NS.encode() + b'</capability></capabilities></hello>' + NETCONF_EOM
+)
 
 
 class AdapterError(Exception):
     """Adapter-level failure carrying optional request/response context."""
 
     def __init__(self, message: str, *, request: dict[str, Any] | None = None,
-                 response: Any = None, status_code: int | None = None):
+                 response: Any = None, status_code: int | None = None,
+                 attempts: list[dict[str, Any]] | None = None):
         super().__init__(message)
         self.message = message
         self.request = request
         self.response = response
         self.status_code = status_code
+        self.attempts = list(attempts or [])
 
 
 class HttpResult:
@@ -86,7 +97,7 @@ _TMPL_RE = None
 
 
 def _render_str(template: str, ctx: dict[str, Any], *, urlencode: bool = False,
-                shell_quote: bool = False) -> str:
+                shell_quote: bool = False, xml_escape: bool = False) -> str:
     import re
     global _TMPL_RE
     if _TMPL_RE is None:
@@ -106,6 +117,12 @@ def _render_str(template: str, ctx: dict[str, Any], *, urlencode: bool = False,
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
                 raise AdapterError("命令模板参数包含控制字符，已拒绝渲染")
             return shlex.quote(s)
+        if xml_escape:
+            # Target values must never be able to close/open XML elements or attributes.
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+                raise AdapterError("NETCONF 模板参数包含控制字符，已拒绝渲染")
+            return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                    .replace('"', "&quot;").replace("'", "&apos;"))
         return s
 
     return _TMPL_RE.sub(repl, template)
@@ -317,6 +334,77 @@ def _safe_request_snapshot(method: str, url: str, headers: dict[str, str],
     return {"method": method, "url": url, "headers": redacted, "body": body}
 
 
+_DEFAULT_RETRY_STATUSES = (429, 502, 503, 504)
+
+
+def _retry_policy(spec: Any) -> dict[str, Any]:
+    """Bounded opt-in retry policy from an action template's `retry` object."""
+    raw = spec.get("retry") if isinstance(spec, dict) else None
+    if not isinstance(raw, dict):
+        raw = {}
+    def bounded(value: Any, default: int, low: int, high: int) -> int:
+        try:
+            return max(low, min(high, int(value)))
+        except (TypeError, ValueError):
+            return default
+    statuses: list[int] = []
+    raw_statuses = raw.get("retry_statuses")
+    if isinstance(raw_statuses, list):
+        for item in raw_statuses:
+            try:
+                code = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 100 <= code <= 599 and code not in statuses:
+                statuses.append(code)
+    if not statuses:
+        statuses = list(_DEFAULT_RETRY_STATUSES)
+    return {
+        "max_attempts": bounded(raw.get("max_attempts", 1), 1, 1, 5),
+        "backoff_ms": bounded(raw.get("backoff_ms", 0), 0, 0, 5000),
+        "retry_statuses": statuses,
+    }
+
+
+def _retry_sleep(policy: dict[str, Any]) -> None:
+    delay = int(policy.get("backoff_ms") or 0)
+    if delay > 0:
+        time.sleep(delay / 1000.0)
+
+
+def _http_with_retry(spec: dict[str, Any], *, method: str, url: str,
+                     headers: dict[str, str], json_body: Any, data: Any,
+                     timeout: float, verify: bool, snapshot: dict[str, Any],
+                     error_prefix: str) -> tuple[Any, int, str, bool, str | None, list[dict[str, Any]]]:
+    """Send with bounded retries only for transport errors or explicit statuses.
+
+    Business-level failures (HTTP 2xx with a failed success_field) are never
+    retried. Every real send attempt is recorded, with no fabricated attempts.
+    """
+    policy = _retry_policy(spec)
+    attempts: list[dict[str, Any]] = []
+    for attempt_no in range(1, policy["max_attempts"] + 1):
+        try:
+            result = http_request(method, url, headers=headers, json_body=json_body,
+                                  data=data, timeout=timeout, verify=verify)
+        except Exception as exc:
+            attempts.append({"attempt": attempt_no, "ok": False, "error": str(exc)[:500]})
+            # SSRF/validation denials are deterministic and must never be retried.
+            if attempt_no < policy["max_attempts"] and not isinstance(exc, ValidationAppError):
+                _retry_sleep(policy)
+                continue
+            raise AdapterError(f"{error_prefix}: {exc}", request=snapshot, attempts=attempts) from exc
+        status_code = int(getattr(result, "status_code", 0) or 0)
+        text = _text_of(result)
+        ok, reason = evaluate_success(spec, status_code, text)
+        attempts.append({"attempt": attempt_no, "ok": ok, "status_code": status_code})
+        if not ok and status_code in policy["retry_statuses"] and attempt_no < policy["max_attempts"]:
+            _retry_sleep(policy)
+            continue
+        return result, status_code, text, ok, reason, attempts
+    raise AdapterError(f"{error_prefix}: no attempt made", request=snapshot, attempts=attempts)
+
+
 class BaseAdapter:
     adapter_type = "base"
 
@@ -434,17 +522,14 @@ class RestAdapter(BaseAdapter):
             body_obj = {}
         snapshot = _safe_request_snapshot(method, url, headers, body_obj if body_obj is not None else data)
         timeout = float(getattr(self.device, "timeout_seconds", None) or 10.0)
-        try:
-            result = http_request(method, url, headers=headers, json_body=body_obj, data=data,
-                                  timeout=timeout, verify=bool(getattr(self.device, "verify_tls", True)))
-        except Exception as exc:  # network errors
-            raise AdapterError(f"请求设备失败: {exc}", request=snapshot) from exc
-        status_code = int(getattr(result, "status_code", 0) or 0)
-        text = _text_of(result)
-        ok, reason = evaluate_success(spec, status_code, text)
+        _result, status_code, text, ok, reason, attempts = _http_with_retry(
+            spec, method=method, url=url, headers=headers, json_body=body_obj, data=data,
+            timeout=timeout, verify=bool(getattr(self.device, "verify_tls", True)),
+            snapshot=snapshot, error_prefix="请求设备失败",
+        )
         out: dict[str, Any] = {
             "ok": ok, "status_code": status_code, "response": text,
-            "request": snapshot,
+            "request": snapshot, "attempts": attempts,
         }
         if not ok:
             out["error"] = reason or f"设备返回 HTTP {status_code}"
@@ -480,16 +565,13 @@ class RestAdapter(BaseAdapter):
             url = base_url
             headers = _headers_for(self.device)
         snapshot = _safe_request_snapshot(method, url, headers, body_obj if body_obj is not None else data)
-        try:
-            result = http_request(method, url, headers=headers, json_body=body_obj, data=data,
-                                  timeout=timeout, verify=verify)
-        except Exception as exc:
-            raise AdapterError(f"连接设备失败: {exc}", request=snapshot) from exc
-        status_code = int(getattr(result, "status_code", 0) or 0)
-        text = _text_of(result)
-        ok, reason = evaluate_success(spec if isinstance(spec, dict) else {}, status_code, text)
+        effective_spec = spec if isinstance(spec, dict) else {}
+        _result, status_code, text, ok, reason, attempts = _http_with_retry(
+            effective_spec, method=method, url=url, headers=headers, json_body=body_obj, data=data,
+            timeout=timeout, verify=verify, snapshot=snapshot, error_prefix="连接设备失败",
+        )
         out: dict[str, Any] = {
-            "ok": ok, "status_code": status_code, "response": text, "request": snapshot,
+            "ok": ok, "status_code": status_code, "response": text, "request": snapshot, "attempts": attempts,
         }
         if not ok:
             out["error"] = reason or f"设备返回 HTTP {status_code}"
@@ -525,15 +607,13 @@ class WebhookAdapter(BaseAdapter):
         headers.setdefault("Content-Type", "application/json")
         snapshot = _safe_request_snapshot(method, url, headers, body_obj if body_obj is not None else data)
         timeout = float(getattr(self.device, "timeout_seconds", None) or 10.0)
-        try:
-            result = http_request(method, url, headers=headers, json_body=body_obj, data=data,
-                                  timeout=timeout, verify=bool(getattr(self.device, "verify_tls", True)))
-        except Exception as exc:
-            raise AdapterError(f"请求设备失败: {exc}", request=snapshot) from exc
-        status_code = int(getattr(result, "status_code", 0) or 0)
-        text = _text_of(result)
-        ok, reason = evaluate_success(spec, status_code, text)
-        out: dict[str, Any] = {"ok": ok, "status_code": status_code, "response": text, "request": snapshot}
+        _result, status_code, text, ok, reason, attempts = _http_with_retry(
+            spec, method=method, url=url, headers=headers, json_body=body_obj, data=data,
+            timeout=timeout, verify=bool(getattr(self.device, "verify_tls", True)),
+            snapshot=snapshot, error_prefix="请求设备失败",
+        )
+        out: dict[str, Any] = {"ok": ok, "status_code": status_code, "response": text,
+                               "request": snapshot, "attempts": attempts}
         if not ok:
             out["error"] = reason or f"设备返回 HTTP {status_code}"
         found, data_value = _extract_response_data(spec, text)
@@ -595,16 +675,13 @@ class CommandTemplateAdapter(BaseAdapter):
                     body_obj = rendered
             headers.setdefault("Content-Type", "application/json")
             snapshot = _safe_request_snapshot(method, url, headers, body_obj if body_obj is not None else data)
-            try:
-                result = http_request(method, url, headers=headers, json_body=body_obj, data=data,
-                                      timeout=timeout, verify=verify)
-            except Exception as exc:
-                raise AdapterError(f"命令模板第 {index + 1} 步请求失败: {exc}", request=snapshot) from exc
-            status_code = int(getattr(result, "status_code", 0) or 0)
-            text = _text_of(result)
-            ok, reason = evaluate_success(step, status_code, text)
+            _result, status_code, text, ok, reason, attempts = _http_with_retry(
+                step, method=method, url=url, headers=headers, json_body=body_obj, data=data,
+                timeout=timeout, verify=verify, snapshot=snapshot,
+                error_prefix=f"命令模板第 {index + 1} 步请求失败",
+            )
             last = {"ok": ok, "status_code": status_code, "response": text,
-                    "request": snapshot, "step": index + 1}
+                    "request": snapshot, "step": index + 1, "attempts": attempts}
             if not last["ok"]:
                 last["error"] = f"第 {index + 1} 步{reason or ('返回 HTTP ' + str(status_code))}"
                 found, data_value = _extract_response_data(step, text)
@@ -747,6 +824,200 @@ class SshCliAdapter(BaseAdapter):
         return self._run(commands)
 
 
+class NetconfAdapter(BaseAdapter):
+    """NETCONF over SSH (RFC 6241, base:1.0 EOM framing) with operator RPC templates."""
+
+    adapter_type = "netconf"
+
+    def _templates(self) -> dict[str, Any]:
+        templates = getattr(self.device, "command_templates", None)
+        if isinstance(templates, dict) and templates:
+            return templates
+        return default_command_templates(self.vendor, "netconf")
+
+    def _spec_for(self, action_type: str) -> dict[str, Any]:
+        templates = self._templates()
+        spec = templates.get(action_type) or templates.get("default")
+        if not isinstance(spec, dict):
+            raise AdapterError(f"NETCONF 模板缺少动作 {action_type}")
+        return spec
+
+    @staticmethod
+    def _localname(tag: Any) -> str:
+        return str(tag).rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+    @classmethod
+    def _read_message(cls, channel: Any, timeout: float) -> bytes:
+        buf = b""
+        deadline = time.monotonic() + timeout
+        while NETCONF_EOM not in buf:
+            if channel.recv_ready():
+                chunk = channel.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > MAX_RESPONSE_BYTES + len(NETCONF_EOM):
+                    raise AdapterError("NETCONF 响应超过大小限制")
+                continue
+            if channel.closed or channel.exit_status_ready():
+                break
+            if time.monotonic() > deadline:
+                raise TimeoutError("等待 NETCONF 响应超时")
+            time.sleep(0.01)
+        if NETCONF_EOM not in buf:
+            raise AdapterError("NETCONF 消息缺少 EOM 结束标记")
+        message, _rest = buf.split(NETCONF_EOM, 1)
+        return message
+
+    @classmethod
+    def _validate_server_hello(cls, raw: bytes) -> None:
+        try:
+            root = ET.fromstring(raw.decode("utf-8", errors="replace"))
+        except ET.ParseError as exc:
+            raise AdapterError(f"NETCONF 服务端 hello 不是合法 XML: {exc}") from exc
+        if cls._localname(root.tag) != "hello":
+            raise AdapterError("NETCONF 服务端首包不是 hello")
+        capabilities = [(node.text or "").strip() for node in root.iter()
+                        if cls._localname(node.tag) == "capability"]
+        if NETCONF_BASE_NS not in capabilities:
+            raise AdapterError("NETCONF 服务端未声明 base:1.0 能力")
+
+    @classmethod
+    def _parse_reply(cls, reply_text: str, message_id: str) -> None:
+        try:
+            root = ET.fromstring(reply_text)
+        except ET.ParseError as exc:
+            raise AdapterError(f"NETCONF rpc-reply 不是合法 XML: {exc}") from exc
+        if cls._localname(root.tag) != "rpc-reply":
+            raise AdapterError("NETCONF 响应不是 rpc-reply")
+        if root.attrib.get("message-id") != message_id:
+            raise AdapterError("NETCONF rpc-reply message-id 不匹配")
+        summaries: list[str] = []
+        for node in root.iter():
+            if cls._localname(node.tag) != "rpc-error":
+                continue
+            fields: list[str] = []
+            for child in list(node):
+                key = cls._localname(child.tag)
+                value = " ".join((child.text or "").split())[:500]
+                if key and value:
+                    fields.append(f"{key}={value}")
+            summaries.append(", ".join(fields) if fields else "unknown rpc-error")
+        if summaries:
+            raise AdapterError(("NETCONF rpc-error: " + " | ".join(summaries[:5]))[:MAX_TEXT_CHARS])
+
+    def _exchange(self, host: str, port: int, username: str, password: Any,
+                  timeout: float, envelope: str) -> str:
+        try:
+            import paramiko  # type: ignore
+        except Exception as exc:  # pragma: no cover - paramiko is installed here
+            raise AdapterError("paramiko 不可用，无法使用 NETCONF 适配器") from exc
+        client = paramiko.SSHClient()
+        try:
+            client.load_system_host_keys()
+        except Exception:
+            pass
+        known_hosts = os.environ.get("NDR_SSH_KNOWN_HOSTS", "").strip()
+        if known_hosts:
+            try:
+                client.load_host_keys(os.path.expanduser(known_hosts))
+            except Exception as exc:
+                raise AdapterError(f"无法加载 SSH known_hosts: {known_hosts}") from exc
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        channel = None
+        try:
+            client.connect(host, port=port, username=username, password=password,
+                           timeout=timeout, banner_timeout=timeout, auth_timeout=timeout,
+                           allow_agent=False, look_for_keys=False)
+            transport = client.get_transport()
+            if transport is None or not transport.is_active():
+                raise AdapterError("SSH 传输未建立")
+            channel = transport.open_session(timeout=timeout)
+            channel.settimeout(timeout)
+            channel.invoke_subsystem("netconf")
+            channel.sendall(NETCONF_CLIENT_HELLO)
+            hello = self._read_message(channel, timeout)
+            self._validate_server_hello(hello)
+            channel.sendall(envelope.encode("utf-8") + NETCONF_EOM)
+            return self._read_message(channel, timeout).decode("utf-8", errors="replace")
+        finally:
+            try:
+                if channel is not None:
+                    channel.close()
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def _run_spec(self, spec: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+        host = (getattr(self.device, "host", None) or "").strip()
+        if not host:
+            raise AdapterError("NETCONF 适配器缺少 host")
+        try:
+            port = int(getattr(self.device, "port", None) or 830)
+        except (TypeError, ValueError):
+            port = 830
+        username = getattr(self.device, "username", None)
+        if not username:
+            raise AdapterError("NETCONF 适配器缺少用户名")
+        timeout = float(getattr(self.device, "timeout_seconds", None) or 10.0)
+        raw_rpc = spec.get("rpc")
+        if not isinstance(raw_rpc, str) or not raw_rpc.strip():
+            raise AdapterError("NETCONF 模板缺少 rpc")
+        rpc_body = _render_str(raw_rpc, ctx, xml_escape=True).strip()
+        message_id = f"sulan-{uuid.uuid4().hex}"
+        envelope = (f'<rpc message-id="{message_id}" xmlns="{NETCONF_BASE_NS}">'
+                    f"{rpc_body}</rpc>")
+        request_info: dict[str, Any] = {
+            "transport": "netconf", "host": host, "port": port,
+            "subsystem": "netconf", "message_id": message_id, "rpc": rpc_body[:MAX_TEXT_CHARS],
+        }
+        policy = _retry_policy(spec)
+        attempts: list[dict[str, Any]] = []
+        for attempt_no in range(1, policy["max_attempts"] + 1):
+            try:
+                reply_text = self._exchange(host, port, str(username), getattr(self.device, "password", None),
+                                            timeout, envelope)
+            except Exception as exc:
+                message = exc.message if isinstance(exc, AdapterError) else str(exc)
+                attempts.append({"attempt": attempt_no, "ok": False, "error": message[:500]})
+                if attempt_no < policy["max_attempts"]:
+                    _retry_sleep(policy)
+                    continue
+                raise AdapterError(f"NETCONF 连接或执行失败: {message}", request=request_info,
+                                   attempts=attempts) from exc
+            out: dict[str, Any] = {
+                "ok": True, "status_code": 0, "response": reply_text[:MAX_TEXT_CHARS],
+                "request": request_info, "attempts": attempts,
+            }
+            try:
+                self._parse_reply(reply_text, message_id)
+            except AdapterError as exc:
+                out["ok"] = False
+                out["error"] = exc.message
+            attempts.append({"attempt": attempt_no, "ok": bool(out["ok"]), "status_code": 0})
+            return out
+        raise AdapterError("NETCONF 连接或执行失败: no attempt made", request=request_info, attempts=attempts)
+
+    def execute(self, action_type: str, target_type: str, target: str,
+                parameters: dict[str, Any] | None = None) -> dict[str, Any]:
+        spec = self._spec_for(action_type)
+        ctx = build_context(action_type, target_type, target, parameters, self.device)
+        return self._run_spec(spec, ctx)
+
+    def test(self) -> dict[str, Any]:
+        templates = self._templates()
+        spec = templates.get("test") or templates.get("test_connection") or {"rpc": "<get/>"}
+        if not isinstance(spec, dict):
+            raise AdapterError("NETCONF test 模板格式非法")
+        out = self._run_spec(spec, build_context("test", "", "", None, self.device))
+        if out.get("ok"):
+            out["message"] = "NETCONF 会话建立成功（SSH 子系统 netconf）"
+        return out
+
+
 _ADAPTERS: dict[str, type[BaseAdapter]] = {
     "mock": SimulatedAdapter,
     "simulated": SimulatedAdapter,
@@ -754,6 +1025,7 @@ _ADAPTERS: dict[str, type[BaseAdapter]] = {
     "webhook": WebhookAdapter,
     "command_template": CommandTemplateAdapter,
     "ssh_cli": SshCliAdapter,
+    "netconf": NetconfAdapter,
 }
 
 

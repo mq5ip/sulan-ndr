@@ -694,3 +694,438 @@ html[data-reduce-motion='true'] .tj-topology-expand {
     padding-inline: 6px;
   }
 }
+
+/* ---------- 3D 轨道场景（v1.0.13 · 透视投影 + 分层轨道） ---------- */
+/* 拓扑页占满整屏但不再锁死纵向滚动：单列（<1280px）与宽屏矮窗口都把滚动交给网格容器，
+   画布里的普通滚轮不再 preventDefault，因此上下滚动、触控板双指纵向滚动都能到达详情。 */
+.tj-screen-grid.tj-topology-layout-grid {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  align-content: start;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--tj-cyan-500) 35%, var(--tj-line-2)) transparent;
+}
+.tj-screen-grid.tj-topology-layout-grid > * {
+  min-width: 0;
+}
+
+.tj-topology-viewport.tj-topology-viewport--3d {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 460px;
+  isolation: isolate;
+}
+.tj-topology-stage.tj-topology-3d-stage {
+  position: absolute;
+  inset: 0;
+  cursor: grab;
+}
+.tj-topology-stage.tj-topology-3d-stage:focus-visible {
+  outline: 1px solid var(--tj-cyan-500);
+  outline-offset: -3px;
+}
+.tj-topology-3d-stage.is-panning { cursor: move; }
+.tj-topology-3d-stage.is-dragging { cursor: grabbing; }
+.tj-topology-3d-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform-origin: 50% 50%;
+  will-change: transform;
+}
+.tj-topology-3d-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+/* 轨道环与节点落地光柱：弱对比的深度线索，不参与点击/悬停。 */
+.tj-topology-3d-orbits,
+.tj-topology-3d-stems,
+.tj-topology-3d-orbits * {
+  pointer-events: none;
+}
+.tj-topology-3d-orbit {
+  fill: none;
+  stroke: var(--tj-line-2);
+  stroke-width: 1;
+  stroke-dasharray: 2 7;
+  opacity: 0.35;
+  vector-effect: non-scaling-stroke;
+}
+.tj-topology-3d-orbit--external { stroke: var(--topo-lane-external); opacity: 0.27; }
+.tj-topology-3d-orbit--internal { stroke: var(--topo-lane-internal); opacity: 0.34; stroke-dasharray: 1 5; }
+.tj-topology-3d-orbit--probe { stroke: var(--topo-lane-probe); opacity: 0.32; }
+.tj-topology-3d-stems line {
+  stroke-width: 1;
+  stroke-dasharray: 2 5;
+  opacity: 0.46;
+  vector-effect: non-scaling-stroke;
+}
+
+/* 方向箭头按语义着色（marker 引用 variable，随四主题自动变色）。 */
+.tj-topology-arrow { pointer-events: none; }
+.tj-topology-arrow--normal { fill: var(--topo-edge); }
+.tj-topology-arrow--risky { fill: var(--topo-edge-risky); }
+.tj-topology-arrow--selected { fill: var(--topo-edge-selected); }
+.tj-topology-arrow--active { fill: var(--tj-cyan-400); }
+.tj-topology-arrow--dim { fill: var(--topo-edge-dim); opacity: 0.55; }
+
+/* 3D 下的边：旧 2D 的 is-risky 在 line 上，这里加在 group 上，补上同义选择器。 */
+.tj-topology-edge.is-risky .tj-topology-edge-line { stroke: var(--topo-edge-risky); }
+.tj-topology-edge.is-selected .tj-topology-edge-line { stroke: var(--topo-edge-selected); filter: drop-shadow(0 0 5px color-mix(in srgb, var(--tj-cyan-400) 46%, transparent)); }
+.tj-topology-edge.is-dim .tj-topology-edge-line { opacity: 0.48; }
+.tj-topology-edge.is-dim .tj-topology-edge-glow,
+.tj-topology-edge.is-dim .tj-topology-edge-flow,
+.tj-topology-edge.is-dim .tj-topology-edge-stream,
+.tj-topology-edge.is-dim .tj-topology-edge-pulse,
+.tj-topology-edge.is-dim .tj-topology-edge-origin { opacity: 0.16; }
+.tj-topology-edge-pulse {
+  fill: none;
+  stroke-linecap: round;
+  stroke-dasharray: 2 24;
+  opacity: 0.55;
+  pointer-events: none;
+  animation: tj-topology-pulse 3.4s linear infinite;
+}
+.tj-topology-edge-pulse--inbound { stroke: var(--topo-rel-inbound); }
+.tj-topology-edge-pulse--outbound { stroke: var(--topo-rel-outbound); }
+.tj-topology-edge-pulse--lateral { stroke: var(--topo-rel-lateral); }
+.tj-topology-edge-pulse--external { stroke: var(--topo-rel-external); }
+.tj-topology-edge-pulse--probe { stroke: var(--topo-rel-probe); }
+@keyframes tj-topology-pulse {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -52; }
+}
+
+.tj-topology-3d-edge-label {
+  pointer-events: none;
+}
+.tj-topology-3d-edge-label rect {
+  fill: var(--tj-bg-0);
+  stroke: var(--topo-edge-selected);
+  stroke-width: 1;
+  opacity: 0.97;
+}
+.tj-topology-3d-edge-label text {
+  fill: var(--tj-text-1);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* 轨道层牌：只是空间里的位置标签，不承载交互（pointer-events:none），不拦截拖拽。 */
+.tj-topology-3d-zone {
+  --zone-accent: var(--topo-lane-internal);
+  position: absolute;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--zone-accent) 46%, var(--tj-line-2));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tj-bg-1) 86%, transparent);
+  -webkit-backdrop-filter: blur(7px);
+  backdrop-filter: blur(7px);
+  color: var(--tj-text-2);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--tj-bg-0) 40%, transparent);
+}
+.tj-topology-3d-zone > svg { color: var(--zone-accent); flex: 0 0 auto; }
+.tj-topology-3d-zone--external { --zone-accent: var(--topo-lane-external); }
+.tj-topology-3d-zone--internal { --zone-accent: var(--topo-lane-internal); }
+.tj-topology-3d-zone--probe { --zone-accent: var(--topo-lane-probe); }
+.tj-topology-3d-zone__count {
+  color: var(--tj-text-4);
+  font-size: 9px;
+  letter-spacing: 0;
+}
+
+.tj-topology-expand.tj-topology-3d-expand {
+  position: absolute;
+  z-index: 61;
+  height: 24px;
+  padding: 0 8px;
+  white-space: nowrap;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.tj-topology-3d-expand--external { --lane-accent: var(--topo-lane-external); }
+.tj-topology-3d-expand--internal { --lane-accent: var(--topo-lane-internal); }
+.tj-topology-3d-expand--probe { --lane-accent: var(--topo-lane-probe); }
+
+/* 3D 节点卡片：HTML button，保住 Tab 顺序、Enter/Space 与 screen reader 语义。 */
+.tj-topology-3d-node {
+  --node-accent: var(--tj-cyan-500);
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 104px;
+  max-width: 174px;
+  margin: 0;
+  padding: 5px 8px 5px 7px;
+  appearance: none;
+  text-align: left;
+  cursor: pointer;
+  color: var(--tj-text-1);
+  border: 1px solid color-mix(in srgb, var(--node-accent) 48%, var(--tj-line-2));
+  border-radius: 8px;
+  background:
+    linear-gradient(132deg, color-mix(in srgb, var(--node-accent) 20%, var(--tj-bg-2)) 0%, var(--tj-bg-2) 52%, color-mix(in srgb, var(--tj-bg-2) 86%, transparent) 100%);
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--tj-bg-0) 40%, transparent),
+    0 8px 20px color-mix(in srgb, var(--tj-bg-0) 34%, transparent),
+    0 0 16px color-mix(in srgb, var(--node-accent) 14%, transparent);
+  transform: translate(-50%, -50%) scale(var(--node-scale, 1));
+  transform-origin: 50% 50%;
+  transition: border-color 150ms ease, box-shadow 150ms ease, opacity 150ms ease, transform 170ms ease;
+  pointer-events: auto;
+}
+.tj-topology-3d-node:hover,
+.tj-topology-3d-node:focus-visible {
+  border-color: color-mix(in srgb, var(--node-accent) 80%, var(--tj-text-1));
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--tj-bg-0) 40%, transparent),
+    0 10px 26px color-mix(in srgb, var(--tj-bg-0) 42%, transparent),
+    0 0 24px color-mix(in srgb, var(--node-accent) 28%, transparent);
+  transform: translate(-50%, -50%) scale(calc(var(--node-scale, 1) * 1.07));
+}
+.tj-topology-3d-node:focus-visible {
+  outline: 2px solid var(--tj-cyan-400);
+  outline-offset: 2px;
+}
+.tj-topology-3d-node.is-selected {
+  border-color: var(--node-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in srgb, var(--node-accent) 38%, transparent),
+    0 10px 28px color-mix(in srgb, var(--tj-bg-0) 46%, transparent),
+    0 0 30px color-mix(in srgb, var(--node-accent) 36%, transparent);
+  transform: translate(-50%, -50%) scale(calc(var(--node-scale, 1) * 1.1));
+}
+.tj-topology-3d-node.is-risk {
+  border-color: color-mix(in srgb, var(--tj-cinnabar-500) 58%, var(--node-accent));
+  box-shadow:
+    0 1px 0 color-mix(in srgb, var(--tj-bg-0) 40%, transparent),
+    0 8px 20px color-mix(in srgb, var(--tj-bg-0) 36%, transparent),
+    0 0 22px color-mix(in srgb, var(--tj-cinnabar-500) 24%, transparent);
+}
+.tj-topology-3d-node.is-dim {
+  opacity: 0.24;
+  filter: saturate(0.42);
+}
+.tj-topology-3d-node__pin {
+  position: relative;
+  flex: 0 0 11px;
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid var(--node-accent);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--node-accent) 18%, var(--tj-bg-0));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--node-accent) 50%, transparent);
+}
+.tj-topology-3d-node__pin > span {
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: var(--node-accent);
+}
+.tj-topology-3d-node--probe .tj-topology-3d-node__pin {
+  border-radius: 2px;
+  transform: rotate(45deg);
+}
+.tj-topology-3d-node--probe .tj-topology-3d-node__pin > span { border-radius: 1px; }
+.tj-topology-3d-node__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.tj-topology-3d-node__name {
+  max-width: 128px;
+  overflow: hidden;
+  color: var(--tj-text-1);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tj-topology-3d-node__sub {
+  max-width: 128px;
+  overflow: hidden;
+  color: var(--tj-text-3);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tj-topology-3d-node__badge {
+  position: absolute;
+  top: -8px;
+  right: -7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--tj-cinnabar-500);
+  color: #fff;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  pointer-events: none;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--tj-bg-0) 45%, transparent);
+}
+
+/* 场景抬头、控制条与底部手势提示（浮层，不占布局高度）。 */
+.tj-topology-3d-readout-wrap {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  right: 240px;
+  z-index: 70;
+  display: flex;
+  pointer-events: none;
+}
+.tj-topology-3d-readout {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  max-width: 100%;
+  padding: 5px 9px;
+  border: 1px solid color-mix(in srgb, var(--tj-cyan-500) 24%, var(--tj-line-2));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--tj-bg-1) 82%, transparent);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: var(--tj-text-3);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.tj-topology-3d-readout__tag {
+  color: var(--tj-cyan-400);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+.tj-topology-3d-readout__motion {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--tj-cyan-400);
+}
+.tj-topology-3d-readout__paused { color: var(--tj-text-4); }
+.tj-topology-3d-motion-dot {
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--tj-cyan-400);
+  animation: tj-topology-3d-beacon 1.8s ease-in-out infinite alternate;
+}
+@keyframes tj-topology-3d-beacon {
+  from { opacity: 0.35; box-shadow: 0 0 0 transparent; }
+  to { opacity: 1; box-shadow: 0 0 8px var(--tj-cyan-400); }
+}
+.tj-topology-3d-controls {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 80;
+  display: flex;
+}
+.tj-topology-3d-wheel-mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  margin-left: 3px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--tj-cyan-500) 26%, var(--tj-line-1));
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tj-bg-3) 72%, transparent);
+  color: var(--tj-text-2);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+.tj-topology-3d-wheel-mode:hover {
+  border-color: color-mix(in srgb, var(--tj-cyan-500) 58%, var(--tj-line-2));
+  background: color-mix(in srgb, var(--tj-cyan-500) 13%, var(--tj-bg-3));
+  color: var(--tj-text-1);
+}
+.tj-topology-3d-wheel-mode[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--tj-cyan-400) 62%, var(--tj-line-2));
+  background: color-mix(in srgb, var(--tj-cyan-500) 18%, var(--tj-bg-2));
+  color: var(--tj-cyan-400);
+}
+.tj-topology-3d-wheel-mode:focus-visible {
+  outline: 1px solid var(--tj-cyan-400);
+  outline-offset: 1px;
+}
+.tj-topology-3d-footer {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 7px;
+  z-index: 70;
+  pointer-events: none;
+  text-align: center;
+  color: var(--tj-text-4);
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 9px;
+  line-height: 1.5;
+}
+.tj-topology-3d-footer > span {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tj-bg-1) 72%, transparent);
+}
+
+@media (max-width: 900px) {
+  .tj-topology-viewport.tj-topology-viewport--3d { min-height: 500px; }
+  .tj-topology-3d-readout-wrap { right: 10px; }
+  .tj-topology-3d-readout { padding-right: 226px; }
+}
+@media (max-width: 639px) {
+  .tj-topology-viewport.tj-topology-viewport--3d { min-height: 480px; }
+  .tj-topology-3d-node { min-width: 92px; max-width: 142px; padding: 4px 6px; gap: 5px; }
+  .tj-topology-3d-node__name { max-width: 98px; font-size: 10.5px; }
+  .tj-topology-3d-node__sub { max-width: 98px; font-size: 8.5px; }
+  .tj-topology-3d-footer { font-size: 8px; }
+  .tj-topology-3d-zone { font-size: 8.5px; padding: 2px 6px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tj-topology-edge-pulse,
+  .tj-topology-3d-motion-dot { animation: none !important; }
+  .tj-topology-3d-node,
+  .tj-topology-expand.tj-topology-3d-expand { transition: none; }
+}
+html[data-reduce-motion='true'] .tj-topology-edge-pulse,
+html[data-reduce-motion='true'] .tj-topology-3d-motion-dot { animation: none !important; }
+html[data-reduce-motion='true'] .tj-topology-3d-node,
+html[data-reduce-motion='true'] .tj-topology-expand.tj-topology-3d-expand { transition: none; }

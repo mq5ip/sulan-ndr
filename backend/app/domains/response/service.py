@@ -70,7 +70,7 @@ REVERSE_ACTIONS: dict[str, str | None] = {
 }
 
 HOST_ACTIONS = ("isolate_host", "restore_host")
-ALLOWED_ADAPTER_TYPES = ("mock", "rest", "webhook", "ssh_cli", "command_template")
+ALLOWED_ADAPTER_TYPES = ("mock", "rest", "webhook", "ssh_cli", "command_template", "netconf")
 ALLOWED_POLICY_MODES = ("approval", "auto", "dry_run")
 MAX_RESPONSE_CHARS = 2000
 TERMINAL_STATUSES = ("success", "failed", "rolled_back", "cancelled", "rejected")
@@ -155,7 +155,13 @@ def device_capabilities(d: FirewallDevice) -> dict[str, Any]:
     preset = get_preset(d.vendor)
     mapping = d.field_mapping or {}
     templates = d.command_templates or {}
-    if isinstance(mapping.get("default"), dict):
+    if d.adapter_type == "netconf":
+        # NETCONF can only drive actions that have an RPC template; a REST mapping must not imply support.
+        if isinstance(templates.get("default"), dict):
+            supported = list(ALL_ACTIONS)
+        else:
+            supported = [a for a in ALL_ACTIONS if isinstance(templates.get(a), dict)]
+    elif isinstance(mapping.get("default"), dict):
         supported = list(ALL_ACTIONS)
     else:
         supported = [a for a in ALL_ACTIONS if isinstance(mapping.get(a), dict)]
@@ -179,6 +185,8 @@ def device_capabilities(d: FirewallDevice) -> dict[str, Any]:
         "unsupported_actions": unsupported,
         "preset_version": preset.get("preset_version"),
         "verified_on_device": bool(preset.get("verified_on_device", False)),
+        "verification_status": preset.get("verification_status") or "unverified",
+        "verification": dict(preset.get("verification") or {}),
         "docs_url": preset.get("docs_url"),
         "response_check": preset.get("response_check") or {},
     }
@@ -419,11 +427,14 @@ def _validate_live_endpoint(adapter_type: str, base_url: str | None, host: str |
     if adapter_type == "mock":
         raise ValidationAppError(
             "adapter_type=mock 不支持 live 模式",
-            details=[{"field": "adapter_type", "message": "live 模式请选择 rest/webhook/command_template/ssh_cli 适配器"}],
+            details=[{"field": "adapter_type", "message": "live 模式请选择 rest/webhook/command_template/ssh_cli/netconf 适配器"}],
         )
-    if adapter_type == "ssh_cli":
+    if adapter_type in ("ssh_cli", "netconf"):
         if not host:
-            raise ValidationAppError("live SSH 设备缺少 host", details=[{"field": "host", "message": "ssh_cli live 模式必填"}])
+            raise ValidationAppError(
+                f"live {adapter_type} 设备缺少 host",
+                details=[{"field": "host", "message": f"{adapter_type} live 模式必填"}],
+            )
         return
     if not base_url:
         raise ValidationAppError(
@@ -538,10 +549,12 @@ def update_device(db: Session, device: FirewallDevice, payload: dict[str, Any], 
         name = _normalize_name(payload.get("name"))
         _ensure_device_name_unique(db, name, exclude_id=device.id)
         device.name = name
+    adapter_changed = False
     if "adapter_type" in payload and payload.get("adapter_type") is not None:
         adapter_type = payload.get("adapter_type")
         if adapter_type not in ALLOWED_ADAPTER_TYPES:
             raise ValidationAppError("adapter_type 非法", details=[{"field": "adapter_type", "message": f"必须为 {', '.join(ALLOWED_ADAPTER_TYPES)} 之一"}])
+        adapter_changed = adapter_type != device.adapter_type
         device.adapter_type = adapter_type
     if "mode" in payload and payload.get("mode") is not None:
         mode = payload.get("mode")
@@ -591,6 +604,9 @@ def update_device(db: Session, device: FirewallDevice, payload: dict[str, Any], 
         device.field_mapping = _normalize_mapping(payload.get("field_mapping"), device.vendor)
     if "command_templates" in payload and payload.get("command_templates") is not None:
         device.command_templates = _normalize_templates(payload.get("command_templates"), device.vendor, device.adapter_type)
+    elif adapter_changed:
+        # Templates are protocol-shaped. Do not leave a previous REST/SSH preset attached to NETCONF or vice versa.
+        device.command_templates = default_command_templates(device.vendor, device.adapter_type)
     if "device_group" in payload:
         dg = payload.get("device_group")
         if dg is not None and (not isinstance(dg, str) or len(dg) > 64):
@@ -1216,12 +1232,14 @@ def execute_action(db: Session, action: ResponseAction, *, request: Any = None, 
         if not isinstance(raw, dict):
             raw = {"ok": False, "error": "适配器返回格式非法"}
     except AdapterError as exc:
-        raw = {"ok": False, "error": exc.message, "request": exc.request, "status_code": exc.status_code}
+        raw = {"ok": False, "error": exc.message, "request": exc.request,
+               "status_code": exc.status_code, "attempts": list(getattr(exc, "attempts", []) or [])}
     except Exception as exc:  # pragma: no cover - defensive
         logger.exception("adapter execution crashed")
         raw = {"ok": False, "error": f"适配器执行异常: {exc}"}
     duration_ms = round((time.perf_counter() - started) * 1000, 1)
     ok = bool(raw.get("ok"))
+    attempts = raw.get("attempts") if isinstance(raw.get("attempts"), list) else []
     vendor = getattr(device, "vendor", "generic")
     adapter_type = getattr(device, "adapter_type", "mock")
     finish = utcnow()
@@ -1252,7 +1270,7 @@ def execute_action(db: Session, action: ResponseAction, *, request: Any = None, 
                 "ok": True, "simulated": False, "executed": True, "vendor": vendor,
                 "adapter_type": adapter_type, "action_type": action.action_type,
                 "target": action.target_value, "status_code": status_code,
-                "response": text, "message": "已下发到真实设备",
+                "response": text, "message": "已下发到真实设备", "attempts": attempts,
             }
             log_status = "success"
             error_message = None
@@ -1261,12 +1279,12 @@ def execute_action(db: Session, action: ResponseAction, *, request: Any = None, 
             result = {
                 "ok": False, "simulated": False, "executed": False, "vendor": vendor,
                 "adapter_type": adapter_type, "action_type": action.action_type,
-                "target": action.target_value, "status_code": status_code,
+                "target": action.target_value, "status_code": status_code, "attempts": attempts,
                 "response": text, "error": error_message,
             }
             log_status = "failed"
         log_request = raw.get("request") if isinstance(raw.get("request"), dict) else {}
-        log_response = {"status_code": status_code, "body": text}
+        log_response = {"status_code": status_code, "body": text, "attempts": attempts}
 
     action.result = result
     action.status = "success" if ok else "failed"
@@ -1283,7 +1301,7 @@ def execute_action(db: Session, action: ResponseAction, *, request: Any = None, 
         username=None if user is not None else "system",
         detail={"action_uid": action.action_uid, "action_type": action.action_type,
                 "target": action.target_value, "simulated": simulated, "dry_run": bool(action.dry_run),
-                "duration_ms": duration_ms, "error": error_message},
+                "duration_ms": duration_ms, "error": error_message, "attempts": len(attempts)},
     )
     _publish_action(db, action)
     if ok and action.rollback_of_id:

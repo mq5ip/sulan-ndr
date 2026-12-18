@@ -1,6 +1,7 @@
 """Dashboard cache/query-count regression coverage (t3)."""
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 
 from sqlalchemy import event, text
@@ -147,3 +148,40 @@ def test_realtime_singleflight_key_includes_endpoint_options_and_normalizes_boun
     assert keys[0] == keys[1]
     assert len(set(keys)) == 3
     assert keys[0] != keys[2] and keys[0] != keys[3] and keys[2] != keys[3]
+
+
+def test_singleflight_wait_is_configurable_and_times_out_then_rebuilds(monkeypatch) -> None:
+    """Followers must outwait a >30s long-window build; a shorter configured
+    wait still falls back to an own rebuild instead of returning None."""
+    monkeypatch.delenv("NDR_DASHBOARD_INFLIGHT_WAIT", raising=False)
+    assert dashboards._inflight_wait_seconds() == 120.0
+    monkeypatch.setenv("NDR_DASHBOARD_INFLIGHT_WAIT", "0")
+    assert dashboards._inflight_wait_seconds() == 1.0
+    monkeypatch.setenv("NDR_DASHBOARD_INFLIGHT_WAIT", "9999")
+    assert dashboards._inflight_wait_seconds() == 600.0
+    monkeypatch.setenv("NDR_DASHBOARD_INFLIGHT_WAIT", "not-a-number")
+    assert dashboards._inflight_wait_seconds() == 120.0
+
+    monkeypatch.setenv("NDR_DASHBOARD_INFLIGHT_WAIT", "0.05")
+    started = threading.Event()
+    release = threading.Event()
+    results: list[object] = []
+
+    def slow_build():
+        started.set()
+        release.wait(5)
+        return {"leader": True}
+
+    key = "perf-test:slow-leader"
+    leader = threading.Thread(target=lambda: results.append(dashboards._singleflight(key, slow_build)))
+    leader.start()
+    try:
+        assert started.wait(5)
+        value = dashboards._singleflight(key, lambda: {"fallback": True})
+    finally:
+        release.set()
+        leader.join(5)
+    assert value == {"fallback": True}
+    assert results == [{"leader": True}]
+    assert not [k for k in dashboards._INFLIGHT if k == key]
+

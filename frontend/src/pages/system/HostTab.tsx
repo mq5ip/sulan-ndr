@@ -441,7 +441,7 @@ export default function HostTab() {
             </Banner>
           ) : null}
           {reboot.error && !reboot.open ? (
-            <div role="alert" className="text-small text-danger">{reboot.error}</div>
+            <div role="alert" className="text-small text-cinnabar-400">{reboot.error}</div>
           ) : null}
           <div className="flex flex-wrap items-end gap-3">
             <Field

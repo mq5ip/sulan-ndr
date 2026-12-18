@@ -152,11 +152,12 @@ python -m probe status --data-dir DIR
 
 ## 8. 测试与演示
 
-- `pytest tests/distributed` 共 31 个用例，全部通过（本次 T52 与 `tests/core` 81 个用例合并回归 112 passed，`tests/domains/test_distributed.py` 包装单独运行 31 passed）：
+- `pytest tests/distributed` 当前共 44 个用例：T52 时 31 个（当时与 `tests/core` 81 个用例合并回归 112 passed，`tests/domains/test_distributed.py` 包装单独运行 31 passed），T8 新增 `test_probe_version.py` 13 个（不依赖旧 pyc 的版本解析、安装路径版本与真实中心注册后的版本回读）；T8 定向实际结果见 §9。
   - `test_probe_queue.py`（8）：持久队列入队/顺序/ack 删除、容量上限丢弃最旧与计数、退避与抖动、重启后保留、损坏 payload 隔离等；
   - `test_probe_agent.py`（6）：注册/配置覆盖、单次同步、离线 N 轮后恢复无丢失无重复、真实时钟下 `max_cycles` 收尾后积压归零、命令处理（reload_config/ping/stop_capture 等）；
   - `test_distributed_api.py`（7）：令牌生命周期与角色、注册与节点鉴权、心跳与禁用 403、命令生命周期与 ack 冲突、批次校验和/幂等/重发/gzip/超限/部分失败、flows+alerts 去重合并、dns/tls/files/logs 关联与去重、PCAP 入库去重与校验和；
   - `test_distributed_center.py`（6）：节点列表/过滤/详情、PATCH 配置版本与自动命令、删除节点保留数据、命令/批次过滤与排序、看门狗离线标记与调度任务、`/distributed/stats` 统计。
+- `test_probe_version.py`（13）：`agent.py` 不再内置写死 `0.1.0`，从同包三层祖先的 `VERSION` 读取（异常/非法值回退 `0.1.0`）；覆盖干净副本替换 VERSION 后的子进程读回、合法 rc 版本与拒绝空/过长/注入值、真实 enroll+heartbeat 后中心版本等于源码 VERSION。
 - `test_probe_deploy_info.py`（4）：未登录 401；viewer/analyst/admin 登录 200；字段、探针包命名 `sulan-probe-<version>-linux-<arch>.zip`、格式 `zip` 与 `python3 -m zipfile -e` 解包命令、安装命令/要求/文档路径断言；响应不含明文令牌/节点密钥且读取不增加审计日志。
 - 双探针离线演示：`python deploy/probe/demo_dual_probe.py --offline-seconds 32` → 真实中心 + 两个真实探针线程，`probe-a` 离线 32s 后恢复；运行后由脚本生成 `deploy/probe/demo_evidence.log`（运行时产物），交付验收时 **21/21 项检查通过**：
   - 离线快照：`probe-a` 本地积压 50 批 / 436,259 字节、`dropped_count=0`，中心 `last_heartbeat_at` 已陈旧约 26.9s；`probe-b` 在线、本地积压 0、已发送 55 批；
@@ -170,7 +171,9 @@ python -m probe status --data-dir DIR
 - 探针队列丢弃最旧批次是容量保护行为，会体现在 `dropped_count` 与拒绝/丢失统计中，不属于静默丢失。
 - 同一节点重装（清空数据目录并重新 enroll）会得到新 `node_id`，旧节点数据按旧 `probe_id` 保留，不会自动迁移。
 - 集群节点分组由注册令牌的 `group_name` 决定（服务端忽略 body 覆盖）；探针 CLI 的 `--group-name` 仅本地回退/提示，安装器 `--group` 同样不改变服务端分组。
-- 一键安装器的验证：`deploy/tests/verify_probe_install.sh` 通过本地 mock HTTPS 中心、mock `systemctl`/`useradd`/`chown`/`chmod` 与 `--sysroot` 验证 dry-run、首次安装（CA 信任）、升级复用节点、失败回滚、错误令牌回滚、`--insecure` + 环境变量令牌、status、默认卸载与 `--purge`、权限与令牌不泄漏、零字节码/零旧品牌、systemd `ExecStart` 与 `StartLimit*` 节位置、用户创建顺序等（当前 **121 项断言全部通过**）；**T55 已在本机 openEuler 24.03 x86_64 真实 systemd 完成单探针安装（`--ca-cert`）/注册/心跳/ens192 live 上报（82 批/53 条/150.4 KB）/`uninstall --purge` 验收**，期间修复：安装器先创建/复用专用用户再 `chown -R`（mock `chown` 在用户不存在时失败）；`ExecStart=/bin/sh /opt/sulan-probe/app/deploy/probe/run_probe.sh run`（原 venv Python 执行 shell 脚本崩溃循环），`StartLimitIntervalSec`/`StartLimitBurst` 位于 `[Unit]`；`run_probe.sh` 设置 `NDR_DATA_DIR=${NDR_DATA_DIR:-$PROBE_DATA_DIR}` 使后端 `.secret` 落入探针数据目录。**真实 aarch64 硬件、多探针并发与断网续传仍未实机验证**，首次上线需在目标主机按 `deploy/probe/README.md` 验收。
+- 一键安装器的验证：`deploy/tests/verify_probe_install.sh` 通过本地 mock HTTPS 中心、mock `systemctl`/`useradd`/`chown`/`chmod` 与 `--sysroot` 验证 dry-run、首次安装（CA 信任）、升级复用节点、失败回滚、错误令牌回滚、`--insecure` + 环境变量令牌、status、默认卸载与 `--purge`、权限与令牌不泄漏、零字节码/零旧品牌、systemd `ExecStart` 与 `StartLimit*` 节位置、用户创建顺序等（当前 **121 项断言全部通过**）；**T55 已在本机 openEuler 24.03 x86_64 真实 systemd 完成单探针安装（`--ca-cert`）/注册/心跳/ens192 live 上报（82 批/53 条/150.4 KB）/`uninstall --purge` 验收**，期间修复：安装器先创建/复用专用用户再 `chown -R`（mock `chown` 在用户不存在时失败）；`ExecStart=/bin/sh /opt/sulan-probe/app/deploy/probe/run_probe.sh run`（原 venv Python 执行 shell 脚本崩溃循环），`StartLimitIntervalSec`/`StartLimitBurst` 位于 `[Unit]`；`run_probe.sh` 设置 `NDR_DATA_DIR=${NDR_DATA_DIR:-$PROBE_DATA_DIR}` 使后端 `.secret` 落入探针数据目录。**真实 aarch64 硬件与多探针并发仍未实机验证（WSL2 等价环境验证记录见下条）**，首次上线需在目标主机按 `deploy/probe/README.md` 验收。
+
+- **T8（2026-12-18）WSL2 等价 Linux 真实验收（临时源码构建，非发布）**：在 WSL2 Debian 12.15 x86_64、Python 3.11.2、systemd 可用（整体 degraded 只因 `kmod-static-nodes.service` 失败）的环境，使用源码临时构建的 1.0.12 x86_64 ZIP 与本机自签 HTTPS 中心完成一键安装（`--ca-cert`、`--interface lo`）；实际 `sulan-probe.service` active/enabled，中心节点 wsl-lab/probe-82bb57c7 online 且 `version=1.0.12`（非 0.1.0 回退值），归属该 probe_id 的真实环回 TCP 流量入库。PATCH 配置后 `config_version=2`，`ping`、`reload_config`、`stop_capture`、`start_capture` 回执均 success；停止确认后 12 秒内端口 47822 为 0 条，恢复后端口 47823 的 5 条完成流全部上报。终止中心进程而保持探针服务运行的断链窗口内，本地持久队列继续收到 flows/pcap 且网络失败批 attempts 增长；重启同一中心/DB 后无需人工重启探针即可自动补传，5 条带标记流中心入库且本地 offline_marked_records_still_pending=0。**共生成 6 条带标记连接但只观察到 5 条完整成流，缺失 1 条根因未确认；不能宣称无损采集或已修复所有边界丢流**。恢复后成功心跳期间遥测 `last_error` 仍显示上次的 `Connection refused`。同版本重复安装（不提供令牌）复用原 node_id、保留 config_version=2 和数据并 active；未做跨版本升级和失败回滚真实验证。`uninstall --purge` 后独立检查退出 0：程序/数据目录和 unit 不存在、sulan-probe 用户不存在、服务 inactive/not-found。此次仅证明该 WSL2+lo+环回合成流量+临时包，不替代 openEuler 生产网卡、aarch64、多探针或公网证书验收；临时环境验收后注销。
 
 ## 10. 探针发布包与一键安装流程
 
