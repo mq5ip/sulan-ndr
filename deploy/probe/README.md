@@ -2,7 +2,7 @@
 
 溯澜 NDR 分布式探针运行在边缘主机，主动出站接入中心（默认 HTTPS 9443/tcp），持续旁路采集流量、把解析记录与 PCAP 写入本地持久队列，再按幂等批次上传中心；中心不可达时继续采集入队，恢复后自动按序补传。
 
-> 发布包：`sulan-probe-<version>-linux-<arch>.zip`（`x86_64` / `aarch64`，位于发布目录 `releases/`），包含本 README、一键安装器 `install-probe.sh`、探针与所需后端代码、离线 `wheelhouse/<arch>`、systemd 单元模板与 `RELEASE.json`。离线全量包 `sulan-ndr-<version>-offline-all.zip` 的 `probe/` 子目录同时收录两种架构探针 ZIP，仓库 `releases/SHA256SUMS` 一并覆盖全部发布包。解压 `.zip` 可使用 `unzip` 或 `python3 -m zipfile`（openEuler 24.03 自带 Python 3.11）；安装器 `--bundle` 内置安全解压，无需预装 `unzip`。
+> 发布包：`sulan-probe-<version>-linux-x86_64.zip`（仅 x86_64，位于发布目录 `releases/`），包含本 README、一键安装器 `install-probe.sh`、探针与所需后端代码、离线 `wheelhouse/x86_64`、systemd 单元模板与 `RELEASE.json`。离线全量包 `sulan-ndr-<version>-offline-all.zip` 的 `probe/` 子目录收录 x86_64 探针 ZIP，仓库 `releases/SHA256SUMS` 一并覆盖全部发布包。v2.0.1 起不再提供 aarch64 探针包。解压 `.zip` 可使用 `unzip` 或 `python3 -m zipfile`（openEuler 24.03 自带 Python 3.11）；安装器 `--bundle` 内置安全解压，无需预装 `unzip`。
 
 ## 1. 工作原理
 
@@ -17,7 +17,7 @@
 
 | 项目 | 要求 |
 |---|---|
-| 操作系统 | Linux，目标为 openEuler 24.03 LTS（x86_64 / aarch64）；探针包按架构区分，不可混用 |
+| 操作系统 | Linux，目标为 openEuler 24.03 LTS（仅 x86_64 架构）；v2.0.1 起不支持 aarch64 |
 | Python | 3.11（安装器校验 `python3` 版本为 3.11；运行依赖随包离线 wheelhouse 提供，不联网 pip） |
 | 权限 | 安装、注册 systemd 服务与更新单元需要 root；实时旁路抓包需要 root 或服务授予的 `CAP_NET_RAW`（安装器生成的单元已包含） |
 | 资源 | 磁盘至少约 300MB（程序、venv、队列与 PCAP 缓存；队列上限可在节点配置中调整）；内存建议 512MB 以上 |
@@ -58,7 +58,7 @@ cd sulan-probe-1.0.0
 
 若中心主机只有 `offline-all` ZIP，可在其上执行 `python3 -m zipfile -e sulan-ndr-<version>-offline-all.zip <目录>`，再取 `<目录>/sulan-ndr-<version>/probe/sulan-probe-<version>-linux-<arch>.zip`。
 
-`aarch64` 主机请使用 `sulan-probe-1.0.0-linux-aarch64.zip`（包内 `wheelhouse/aarch64/`）。包内不包含字节码（无 `*.pyc`/`__pycache__`）或敏感运行数据。
+`aarch64` 主机不受支持（v2.0.1 起仅提供 `sulan-probe-<version>-linux-x86_64.zip`，包内 `wheelhouse/x86_64/`；安装器会拒绝非 x86_64 架构）。包内不包含字节码（无 `*.pyc`/`__pycache__`）或敏感运行数据。
 
 ### 3.3 执行安装
 
@@ -245,7 +245,7 @@ sudo systemctl start sulan-probe
 - 仓库 `deploy/tests/verify_probe_install.sh` 使用本地 mock HTTPS 中心、mock `systemctl`/`useradd`/`chown`/`chmod` 与 `--sysroot` 验证安装器：dry-run、首次安装（CA 信任）、升级复用节点身份、失败回滚、错误令牌回滚、`--insecure` + 环境变量令牌、status、默认卸载与 `--purge`、令牌不落盘/不进日志/不进命令行参数、生成文件权限与 systemd 单元渲染、包内零字节码与零旧品牌标记；该脚本当前 **127 项断言全部通过**（T64 起探针包统一为 ZIP，并新增独立 `install-probe.sh --bundle <ZIP> --dry-run` 校验/解压/不写前缀/不泄漏令牌断言；T55 已含 systemd `ExecStart`/`StartLimit*` 节位置、用户创建顺序与失败回滚等断言）。
 - **T55 已在本机 openEuler 24.03 x86_64 真实 systemd 完成单探针安装/注册/心跳/ens192 live 采集上报/卸载验收**：使用当次最终 x86_64 探针发布包（T55 时为 tar.gz，T64 起统一为 ZIP）、`install-probe.sh --ca-cert --name t55-probe --interface ens192` 安装成功，systemd active、enroll 成功、节点 online、心跳刷新、中心近 24h 探针入库 82 批/53 条/150.4 KB（积压 2/丢弃 0），验收后 `uninstall --purge` 清理单元/程序/用户/数据。期间修复：安装器先创建/复用专用用户再 `chown -R`（mock `chown` 在用户不存在时失败）；unit `ExecStart=/bin/sh /opt/sulan-probe/app/deploy/probe/run_probe.sh run`（原 venv Python 直接执行 shell 脚本崩溃循环）；`StartLimitIntervalSec`/`StartLimitBurst` 位于 `[Unit]`；`run_probe.sh` 设置 `NDR_DATA_DIR=${NDR_DATA_DIR:-$PROBE_DATA_DIR}` 使 `.secret` 写入探针数据目录；`verify_probe_install.sh` 断言增至 121。**真实 aarch64 硬件与多探针并发仍未实机验证；WSL2 等价机的断网续传实测见下条**；本地 mock/sysroot 验证不替代目标主机首次部署验收。首次部署请在目标主机确认 `systemctl status sulan-probe`、`journalctl -u sulan-probe`、中心节点在线与抓包计数增长。
 - **T8（2026-12-18）WSL2 等价 Linux 真实验收（临时源码构建，非发布）**：在 WSL2 Debian 12.15 x86_64（内核 6.18.33[.]1、Python 3.11.2；systemd 因 `kmod-static-nodes.service` 失败而整体 degraded，探针单元 `sulan-probe.service` 自身 active/enabled）用本次临时构建的 1.0.12 x86_64 探针 ZIP 完成真实安装，使用自签测试 CA（`--ca-cert`）与 `--interface lo`；中心是带本地自签 HTTPS 的独立进程，节点 wsl-lab/probe-82bb57c7 online、version=1.0.12、capture_interface=lo。以受控本机 TCP 请求/响应产生真实环回报文（非生产流量），flows 归到该 probe_id；平台 PATCH 后 config_version=2，ping、自动/显式 reload_config、stop_capture、start_capture 均回执 success；停止采集确认后等待超过两个采集周期，端口 47822 入库 0 条，恢复后端口 47823 的 5 条完成流全部入库。终止中心进程并确认 HTTPS 不可达（探针服务不停止）后生成 6 条带标记 TCP 连接，只读 `queue.db` 可见 flows/pcap 持续入队、网络失败批 attempts 增长；重启同一中心与数据库后探针无需人工重启自动补传，5 条标记流到中心且 offline_marked_records_still_pending=0。**实测记录为 5/6 形成完整入库流，缺失 1 条根因未确认，不能把本次结果表述为无损**；恢复并继续成功心跳后节点遥测的 last_error 仍保留上次连接拒绝文本。重复执行 1.0.12 安装（不提供令牌）复用原 node_id、保留 config_version=2 与数据并以新 PID active，未验证跨版本升级/安装失败回滚；`uninstall --purge` 后程序目录、数据目录、unit 与账号均删除（独立断言 exit 0）。真实 aarch64、多探针并发与生产网卡流量仍未验证；临时测试环境验收后注销。
-- 探针发布包 wheelhouse 面向 CPython 3.11（`manylinux` x86_64/aarch64），与 openEuler 24.03 自带 Python 版本一致；安装器会校验 `python3` 为 3.11。
+- 探针发布包 wheelhouse 面向 CPython 3.11（`manylinux` x86_64，仅 x86_64），与 openEuler 24.03 自带 Python 版本一致；安装器会校验 `python3` 为 3.11。
 - 探针采集依赖中心同源的 capture 解析引擎，包内携带所需 `backend/app` 与 `backend/probe` 代码；探针队列/客户端本身使用标准库。
 
 ## 10. 双探针离线演示（开发/验收用）

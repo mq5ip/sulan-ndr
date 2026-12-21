@@ -11,7 +11,7 @@ from app.models.auth import AuditLog
 
 API = "/api/v1/distributed"
 
-PACKAGE_RE = re.compile(r"^sulan-probe-\d+\.\d+\.\d+-linux-(x86_64|aarch64)\.zip$")
+PACKAGE_RE = re.compile(r"^sulan-probe-\d+\.\d+\.\d+-linux-x86_64\.zip$")
 
 
 def _get(client, headers=None):
@@ -57,7 +57,7 @@ def test_probe_deploy_info_contract_fields_match_build(client, viewer_headers):
         assert key in data, key
 
     arches = [p["arch"] for p in data["packages"]]
-    assert arches == ["x86_64", "aarch64"]
+    assert arches == ["x86_64"]
     version = info["version"]
     for pkg in data["packages"]:
         assert pkg["filename"] == f"sulan-probe-{version}-linux-{pkg['arch']}.zip"
@@ -82,7 +82,7 @@ def test_probe_deploy_info_contract_fields_match_build(client, viewer_headers):
     # Self-signed certificate handling, outbound direction and minimum requirements are documented.
     req = data["requirements"]
     assert "openEuler 24.03" in req["os"]
-    assert "x86_64" in req["os"] and "aarch64" in req["os"]
+    assert "x86_64" in req["os"] and "aarch64" not in req["os"]
     assert "3.11" in req["python"]
     assert "root" in req["privilege"]
     assert "9443" in req["network"]

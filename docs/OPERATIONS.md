@@ -2,7 +2,7 @@
 
 > **PostgreSQL/TimescaleDB 改造优先提示（2026-12-18）**：原生安装/升级会尝试准备 PostgreSQL 16 + TimescaleDB（官方源、预装复检、本地离线包和显式跳过/兜底）；备份/恢复为 PostgreSQL 自定义归档。下文旧 SQLite 热备、默认 SQLite 路径及历史验收数字仅作历史记录。请先读 [POSTGRESQL_DEPLOYMENT.md](POSTGRESQL_DEPLOYMENT.md)，其中区分真实 PG16.2 备份/搬迁证据与仅在假命令测试的 Linux 自动安装（openEuler 包依赖真机未验证）。
 
-> 适用版本：v1.0.0 ｜ 适用部署：openEuler 24.03 LTS（x86_64 / aarch64，原生 systemd 默认或 Docker 可选）以及 Windows 本地演示模式。
+> 适用版本：v2.0.1 ｜ 适用部署：openEuler 24.03 LTS（仅 x86_64；v2.0.1 起不支持 aarch64，原生 systemd 默认或 Docker 可选）以及 Windows 本地演示模式。
 > 部署步骤与脚本参数以 [docs/DEPLOYMENT.md](DEPLOYMENT.md) 和仓库根 [README.md](../README.md) 为准；本文聚焦上线后的日常运维、变更、排障与安全边界。
 > **验证边界（T72 最新，2026-12-16）**：本地隔离模拟验证在 Windows 开发机 + Git Bash + mockbin 完成；**T72 最终**：对最终 `releases/sulan-ndr-1.0.0-offline-all.zip`（构建 `1.0.0.20261216033959.nogit`）运行 `verify_deploy.sh` **19 段（1–18 节 + 2b 生产模式安全节）PASS=680 / FAIL=0**（退出码 0；第 18 节 helper 自测 115 项 + 安装/卸载/旧包兼容 + 18.1 UMask=0022 + 18.5 umask 077 权限回归；后端队列 API 由 T74 提供，见 §5.5 与 `docs/modules/system.md` §18.7）；探针安装器 `verify_probe_install.sh` **PASS=150 / FAIL=0**；`verify_wheelhouse.py --lock` PASS（各 36 wheel）；发布扫描 10 标签 0 违规；后端全量 pytest **1023 passed / 31 deselected（重复 wrapper 去重，非 skip）/ 0 failed/error**；前端 `tsc` 0 / Vitest **63 文件 497 用例** / build 成功；冒烟 **88/88**（32.8s）。**真实主机验收**：新正式主机 `203.0.113.10`（`198.51.100.20`，openEuler 24.03 LTS-SP4 x86_64）完成部署升级、控制台系统内离线升级、ET Open 真实公网特征库升级/回滚与 38 项 Playwright E2E；旧实验主机 `192.0.2.138` 已取消，仅保留历史记录。详细门禁、实机证据与未验证边界见 `docs/DEPLOYMENT_VERIFICATION.md` T72 节与 `docs/QA_REPORT.md` §17。
 
@@ -309,7 +309,7 @@ sudo firewall-cmd --list-ports
 
 ## 10. 分布式探针运维
 
-探针以独立发布 ZIP `sulan-probe-<version>-linux-<arch>.zip` 交付（位于仓库根 `releases/` 或 `offline-all` 的 `probe/` 子目录），包内自带一键安装器 `install-probe.sh`、所需代码、离线 `wheelhouse/<arch>` 与 systemd 单元模板；目标主机无需复制中心仓库。完整步骤、选项与排障见 `deploy/probe/README.md`。
+探针以独立发布 ZIP `sulan-probe-<version>-linux-x86_64.zip`（仅 x86_64）交付（位于仓库根 `releases/` 或 `offline-all` 的 `probe/` 子目录），包内自带一键安装器 `install-probe.sh`、所需代码、离线 `wheelhouse/x86_64` 与 systemd 单元模板；目标主机无需复制中心仓库。完整步骤、选项与排障见 `deploy/probe/README.md`。v2.0.1 起不提供 aarch64 探针包。
 
 ```bash
 # 中心（管理员）创建一次性注册令牌（也可在控制台「分布式」页操作）
@@ -359,9 +359,9 @@ sudo ./install-probe.sh status
 | 服务起不来 / 健康检查失败（退出码 4） | `systemctl status sulan-ndr`、`journalctl -u sulan-ndr -n 200 --no-pager`；检查 9443 占用 `ss -lntup | grep 9443`、证书路径与权限、`data/` 权限（运行用户 `ndr` 可写） |
 | 升级失败自动回滚 | 查看终端输出的 `pre_upgrade_*` 备份路径与失败步骤；`ndrctl doctor`；必要时 `ndrctl restore <pre_upgrade 备份> --yes` |
 | 恢复后仍不健康（退出码 5） | 保留现场，检查数据库/证书/磁盘；从 `pre_restore_*` 或异地备份恢复；查看日志后再重试 |
-| 离线安装报 wheel 不匹配 | 确认目标机 `python3 --version` 为 3.11、`uname -m` 与 wheelhouse 目录一致；`python3 deploy/wheelhouse/verify_wheelhouse.py --arch <arch>` |
+| 离线安装报 wheel 不匹配 | 确认目标机为 x86_64、`python3 --version` 为 3.11；`python3 deploy/wheelhouse/verify_wheelhouse.py --requirements backend/requirements.txt` |
 | 在线安装 Python 依赖时想查看进度 | T66 起终端实时显示 `[pip]` 关键行与 `[pip 进度]` 阶段/已发现/已下载/已安装/当前/耗时；完整 pip 原始输出写入本次部署日志（路径在摘要输出）。安装失败时终端保留真实 pip 退出码、`[pip] 失败` 与日志末尾 20 行，离线/网络/软件源排查见提示 |
-| 离线安装报缺 wheelhouse/Win wheel | 使用完整 Linux 离线包（x86_64/aarch64 或 offline-all）；Windows/macOS wheel 不能用于 Linux |
+| 离线安装报缺 wheelhouse/Win wheel | 使用完整 Linux x86_64 离线包（x86_64 或 offline-all）；Windows/macOS wheel 不能用于 Linux；aarch64 不受支持 |
 | 登录 401 `invalid_credentials` | 用户名或口令错误、账号锁定中或已停用（统一提示以防枚举）；等待锁定窗口（默认 15 分钟）或由管理员解锁/重置 |
 | 登录后 403 `password_change_required` | 首次登录必须改密；改密前仅少数认证端点可用，WS 票据也会被拒 |
 | WebSocket 连接被关闭 4401 | 票据缺失/过期/重复使用或账号需改密/被停用；先用 `POST /api/v1/auth/ws-ticket` 取新票据（30s 一次性） |

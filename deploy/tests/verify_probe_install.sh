@@ -40,7 +40,7 @@ if [ -z "$REAL_PY" ] || ! "$REAL_PY" -B -c "import fastapi, httpx, pydantic, sql
   echo "missing host python with fastapi/httpx/pydantic/sqlalchemy (set NDR_TEST_REAL_PYTHON)" >&2; exit 1
 fi
 ARCH="$(uname -m 2>/dev/null || echo unknown)"
-case "$ARCH" in x86_64|amd64) ARCH="x86_64" ;; aarch64|arm64) ARCH="aarch64" ;; *) echo "unsupported arch: $ARCH" >&2; exit 1 ;; esac
+case "$ARCH" in x86_64|amd64) ARCH="x86_64" ;; *) echo "unsupported arch: $ARCH (only x86_64 supported)" >&2; exit 1 ;; esac
 OSSL="$(command -v openssl || true)"
 if [ -z "$OSSL" ]; then for p in /ucrt64/bin/openssl /mingw64/bin/openssl /usr/bin/openssl; do if [ -x "$p" ]; then OSSL="$p"; break; fi; done; fi
 [ -n "$OSSL" ] || { echo "openssl not found" >&2; exit 1; }

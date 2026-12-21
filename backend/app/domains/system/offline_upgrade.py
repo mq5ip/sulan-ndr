@@ -73,8 +73,10 @@ REQUIRED_FILES = (
     "backend/app/main.py",
     "frontend/dist/index.html",
 )
+# ALL_ARCHES 保留历史 aarch64 标签用于兼容解析旧清单/返回明确的不匹配错误；
+# 运行期仅支持 x86_64（SUPPORTED_ARCHES 唯一），新发布物也不再有 aarch64 包。
 ALL_ARCHES = ("all", "x86_64", "aarch64")
-SUPPORTED_ARCHES = ("x86_64", "aarch64")
+SUPPORTED_ARCHES = ("x86_64",)
 
 CONFIRM_ACTION = "system.offline_upgrade"
 CONFIRM_TARGET = "system"

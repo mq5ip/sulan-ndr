@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 重建 Linux manylinux 离线 wheelhouse（适用于 openEuler 24.03 LTS x86_64 / aarch64）
+# 重建 Linux manylinux 离线 wheelhouse（适用于 openEuler 24.03 LTS，仅 x86_64）
 #
 # 说明：
 #   * 在联网的 Linux / Windows / macOS 上交叉下载目标为 CPython 3.11、manylinux（glibc >= 2.17）的 wheel；
@@ -9,7 +9,7 @@
 #   * 下载后调用 deploy/wheelhouse/verify_wheelhouse.py 重新生成 MANIFEST.txt / SHA256SUMS 并校验。
 #
 # 用法：
-#   bash scripts/build-wheelhouse.sh [--arch all|x86_64|aarch64] [--requirements FILE] [--dest DIR] [--python BIN] [--no-verify]
+#   bash scripts/build-wheelhouse.sh [--arch all|x86_64] [--requirements FILE] [--dest DIR] [--python BIN] [--no-verify]
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -46,9 +46,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$ARCH_ARG" in
-  all) ARCHES="x86_64 aarch64" ;;
-  x86_64|aarch64) ARCHES="$ARCH_ARG" ;;
-  *) die "--arch 仅支持 all / x86_64 / aarch64（当前: $ARCH_ARG）" 2 ;;
+  all|x86_64) ARCHES="x86_64" ;;
+  *) die "--arch 仅支持 all / x86_64（当前: $ARCH_ARG）；本版本仅支持 x86_64 架构" 2 ;;
 esac
 
 if [ -z "$PYTHON_BIN" ]; then
@@ -60,7 +59,7 @@ fi
 [ -f "$REQ" ] || die "requirements 文件不存在: $REQ" 2
 
 log_info "构建机 Python: $PYTHON_BIN（$("$PYTHON_BIN" -c 'import sys; print(sys.version.split()[0])')）"
-log_info "目标 wheel 平台: CPython $PYTHON_VERSION / manylinux2014 + manylinux_2_17 + manylinux_2_28（x86_64 与 aarch64）"
+log_info "目标 wheel 平台: CPython $PYTHON_VERSION / manylinux2014 + manylinux_2_17 + manylinux_2_28（仅 x86_64）"
 log_info "依赖清单: $REQ"
 log_info "输出目录: $DEST"
 
@@ -105,19 +104,14 @@ fi
 
 verify_script="$ROOT/deploy/wheelhouse/verify_wheelhouse.py"
 if [ -f "$verify_script" ]; then
-  if [ "$ARCH_ARG" = "all" ] || { "$PYTHON_BIN" "$verify_script" --requirements "$REQ" --no-write >/dev/null 2>&1; }; then
-    if ! "$PYTHON_BIN" "$verify_script" --requirements "$REQ"; then
-      log_error "wheelhouse 校验失败（详见上方输出）"
-      exit 1
-    fi
-    log_ok "wheelhouse 校验通过，MANIFEST.txt / SHA256SUMS 已更新"
-  else
-    log_warn "仅重建了部分架构（$ARCH_ARG），verify_wheelhouse.py 需要 x86_64 与 aarch64 两套目录同时存在才能整体校验；已跳过全局校验。"
-    log_warn "请在补齐两个架构后执行: python3 $verify_script"
+  if ! "$PYTHON_BIN" "$verify_script" --requirements "$REQ"; then
+    log_error "wheelhouse 校验失败（详见上方输出）"
+    exit 1
   fi
+  log_ok "wheelhouse 校验通过，MANIFEST.txt / SHA256SUMS 已更新"
 else
   log_warn "未找到校验脚本 $verify_script，跳过校验"
 fi
 
-log_ok "wheelhouse 构建完成: $ARCH_ARG（目录: $DEST）"
-log_info "提示：如需联网独立的校验摘要，可对每个架构目录执行：cd deploy/wheelhouse/<arch> && sha256sum -c SHA256SUMS"
+log_ok "wheelhouse 构建完成: x86_64（目录: $DEST）"
+log_info "提示：可执行 cd deploy/wheelhouse/x86_64 && sha256sum -c SHA256SUMS 复核校验摘要"

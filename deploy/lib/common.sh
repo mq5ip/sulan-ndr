@@ -77,7 +77,6 @@ ndr_arch() {
   m="${NDR_FORCE_ARCH:-$(uname -m 2>/dev/null || echo unknown)}"
   case "$m" in
     x86_64|amd64|x64) printf 'x86_64' ;;
-    aarch64|arm64) printf 'aarch64' ;;
     *) printf 'unsupported:%s' "$m" ;;
   esac
 }

@@ -205,7 +205,7 @@ COMMON=(--sysroot "$ISYS" --install-dir "$IHOME")
 export NDR_MOCK_INSTALL_HOME="$IHOME"
 ARCH="$("$REAL_PY" -c 'import platform
 m=platform.machine().lower()
-print("x86_64" if m in ("x86_64","amd64") else "aarch64" if m in ("aarch64","arm64") else m)')"
+print("x86_64" if m in ("x86_64","amd64") else m)')"
 echo "宿主架构: $ARCH（mock 目标：openEuler 24.03 sysroot=$ISYS）"
 
 # =====================================================================
@@ -326,8 +326,8 @@ if [ "$rc" = 0 ]; then
     bad "LICENSE 缺失，无法校验 MPL-2.0 完整性"
   fi
   expect_eq "RELEASE.json 声明 license=MPL-2.0" "MPL-2.0" "$(jget "$BROOT/RELEASE.json" license)"
-  # offline-all 内嵌的双架构探针 ZIP 同样必须含完整 MPL-2.0 LICENSE
-  for parm in x86_64 aarch64; do
+  # offline-all 内嵌的 x86_64 探针 ZIP 同样必须含完整 MPL-2.0 LICENSE
+  for parm in x86_64; do
     pz="$BROOT/probe/sulan-probe-$VER-linux-$parm.zip"
     [ -f "$pz" ] || continue
     if "$REAL_PY" -B - "$pz" "sulan-probe-$VER/LICENSE" "$MPL2_SHA" <<'PY'
@@ -689,7 +689,7 @@ expect_eq "回滚后模拟服务 active" "active" "$(cat "$MOCK_STATE_DIR/system
 expect_eq "回滚后 mock 健康接口版本恢复 1.0.1" "1.0.1" "$(curl -k -sS "https://127.0.0.1:$PORT/api/v1/health" 2>/dev/null | "$REAL_PY" -c 'import json,sys; print(json.load(sys.stdin).get("version"))')"
 
 # =====================================================================
-section "10. 双架构：强制 aarch64 的离线安装与清理"
+section "10. 仅 x86_64：强制 aarch64 被拒绝"
 ISYS2="$WORK/sysroot-arm"
 mkdir -p "$ISYS2/etc/systemd/system" "$ISYS2/usr/local/bin" "$ISYS2/var/log/sulan-ndr" "$ISYS2/opt"
 cp "$ISYS/etc/os-release" "$ISYS2/etc/os-release"
@@ -698,18 +698,10 @@ DATA2="$WORK/ndr-data-arm"
 PORT2="19444"
 ARM_COMMON=(--sysroot "$ISYS2" --install-dir "$IHOME2")
 out="$( ( cd "$REPO" && NDR_MOCK_INSTALL_HOME="$IHOME2" NDR_FORCE_ARCH=aarch64 bash install.sh install "${ARM_COMMON[@]}" --data-dir "$DATA2" --port "$PORT2" --offline --bundle "$BUNDLE" --yes --admin-password 'Ndrtest@12345' ) 2>&1)"; rc=$?
-expect_rc "aarch64 离线安装 exit 0" 0 "$rc" "$out"
-if [ "$rc" = 0 ]; then
-  expect_eq "aarch64 install.json arch" "aarch64" "$(jget "$IHOME2/install.json" arch)"
-  REL2="$(jget "$IHOME2/install.json" release_dir)"
-  expect_glob "aarch64 发布目录含 wheelhouse/aarch64" "$REL2/deploy/wheelhouse/aarch64/*.whl"
-  expect_eq "aarch64 发布目录不含 wheelhouse/x86_64" "no" "$([ -d "$REL2/deploy/wheelhouse/x86_64" ] && echo yes || echo no)"
-  expect_eq "aarch64 后 mock pip 使用 aarch64 wheelhouse" "yes" "$(grep -q 'find-links .*wheelhouse/aarch64' "$MOCK_LOG" 2>/dev/null && echo yes || echo no)"
-  out="$( ( cd "$REPO" && NDR_MOCK_INSTALL_HOME="$IHOME2" bash install.sh uninstall "${ARM_COMMON[@]}" --purge --yes ) 2>&1)"; rc=$?
-  expect_rc "aarch64 实例 uninstall --purge exit 0" 0 "$rc" "$out"
-  expect_no_file "aarch64 数据目录已删除" "$DATA2"
-  expect_no_file "aarch64 安装目录已删除" "$IHOME2"
-fi
+expect_rc "aarch64 离线安装应被拒绝" 2 "$rc" "$out"
+expect_contains "拒绝信息说明仅支持 x86_64" "$out" "仅支持 x86_64"
+expect_no_file "aarch64 数据目录未创建" "$DATA2"
+expect_no_file "aarch64 安装目录未创建" "$IHOME2"
 
 # =====================================================================
 section "11. 离线与 Docker 错误路径（清晰报错，不强行联网）"

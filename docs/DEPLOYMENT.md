@@ -2,8 +2,8 @@
 
 > **PostgreSQL/TimescaleDB 改造优先提示（2026-12-18）**：当前原生安装/升级会自动尝试准备 PostgreSQL 16 + TimescaleDB（官方 PGDG/Timescale 源；尊重外部 URL、复用预装高版本、不降级）；也可用 `--pg-offline-dir` 完整本地包、`--mode docker` 或预装后 `--skip-postgres-install`。本文旧 SQLite/36-wheel/无数据库 compose 段落仅作历史记录，可能尚未逐句改写。新契约、日志排障与证据见 [POSTGRESQL_DEPLOYMENT.md](POSTGRESQL_DEPLOYMENT.md)、39-wheel 清单见 `deploy/wheelhouse/README.md`。自动安装只在假命令状态机验证，openEuler EL9 包依赖与真实 Linux 全链路未实测。
 
-> 适用范围：openEuler 24.03 LTS（x86_64 / aarch64），支持 **native（systemd，默认）** 与 **docker（compose）** 两种模式，以及 **在线（dnf/pip）** 与 **离线（manylinux wheelhouse / 离线包 / 镜像 tar）** 两种交付方式。
-> 所有部署动作的唯一入口是 `install.sh`（源码仓库中为 `src/install.sh`，发布 ZIP 解压后位于包顶层）；安装完成后生成 `ndrctl` 包装命令（默认 `/usr/local/bin/ndrctl`）做日常运维。正式发布物为仓库根 `releases/` 下的五份 ZIP 与 `SHA256SUMS`，另附中文手册 `manuals/`。
+> 适用范围：openEuler 24.03 LTS（仅 x86_64；v2.0.1 起移除 aarch64 支持与发布包），支持 **native（systemd，默认）** 与 **docker（compose）** 两种模式，以及 **在线（dnf/pip）** 与 **离线（manylinux wheelhouse / 离线包 / 镜像 tar）** 两种交付方式。
+> 所有部署动作的唯一入口是 `install.sh`（源码仓库中为 `src/install.sh`，发布 ZIP 解压后位于包顶层）；安装完成后生成 `ndrctl` 包装命令（默认 `/usr/local/bin/ndrctl`）做日常运维。正式发布物为 3 个 ZIP（x86_64 中心包、x86_64 `offline-all`、x86_64 探针包）与 `SHA256SUMS`、`update-manifest.json`、`.sig`（共 6 个资产），另附中文手册 `manuals/`。
 
 ## 1. 交付物与脚本
 
@@ -14,12 +14,12 @@
 | `deploy/lib/common.sh` | 安装公共函数库（日志、环境文件、JSON、健康检查、前端版本注入、`ndrctl` 生成） |
 | `deploy/systemd/sulan-ndr.service.in` | systemd 单元模板（路径/端口/用户占位符替换） |
 | `deploy/Dockerfile`、`docker-compose.yml`、`docker-compose.host.yml`、`docker-entrypoint.sh` | Docker 模式（bridge / host 网络） |
-| `deploy/wheelhouse/{x86_64,aarch64}/` | CPython 3.11 Linux manylinux2014（glibc>=2.17）离线 wheel（各 36 个：30 pure + 6 native，含 `websockets==15.0.1`、`cryptography==51.0.1`/`cffi`/`pycparser`（T58）与 `requests` 传递依赖），附 `MANIFEST.txt` / `SHA256SUMS` 与 `verify_wheelhouse.py --lock` 双向精确校验（lock 固定版本必须在 wheelhouse 存在对应 wheel） |
+| `deploy/wheelhouse/x86_64/` | CPython 3.11 Linux manylinux2014（glibc>=2.17）离线 wheel（仅 x86_64；含 `websockets==15.0.1`、`cryptography==51.0.1`/`cffi`/`pycparser`、`requests` 传递依赖等），附 `MANIFEST.txt` / `SHA256SUMS` 与 `verify_wheelhouse.py` 双向精确校验（lock 固定版本必须在 wheelhouse 存在对应 wheel）；aarch64 目录已移除 |
 | `deploy/backup.py`、`migrate.py`、`healthcheck.py` | SQLite 在线热备与校验、数据库兼容迁移、健康检查 |
 | `deploy/certs/` | TLS 证书目录（运行时生成自签证书，不入库；`README.md` 说明替换 CA 证书） |
 | `deploy/probe/` | 分布式探针独立发布包内容与一键安装器：`install-probe.sh`、`probe_entry.py`、`run_probe.sh`、systemd 单元模板、`probe.env.example`、`README.md` 与双探针离线演示（见 `deploy/probe/README.md`） |
-| `scripts/build-release.sh` | 构建中心发布包（默认输出仓库根 `releases/`）：`sulan-ndr-<ver>-linux-<arch>.zip`、合并离线包 `sulan-ndr-<ver>-offline-all.zip`（含 `probe/` 子目录内的双架构探针 ZIP）、`SHA256SUMS`；同时调用 `scripts/build-probe-release.sh` 生成 `sulan-probe-<ver>-linux-<arch>.zip`；暂存与 ZIP 均做敏感扫描/零 pyc/零旧品牌断言 |
-| `scripts/build-probe-release.sh` | 构建独立探针发布 ZIP `sulan-probe-<ver>-linux-{x86_64,aarch64}.zip`（探针与所需 `backend/app` 代码、离线 `wheelhouse/<arch>`、`install-probe.sh`、`RELEASE.json`、`README.md`；零字节码/零旧品牌） |
+| `scripts/build-release.sh` | 构建中心发布包（默认输出仓库根 `releases/`，仅 x86_64）：`sulan-ndr-<ver>-linux-x86_64.zip`、合并离线包 `sulan-ndr-<ver>-offline-all.zip`（含 `probe/` 子目录内的 x86_64 探针 ZIP）、`SHA256SUMS`；同时调用 `scripts/build-probe-release.sh` 生成 `sulan-probe-<ver>-linux-x86_64.zip`；暂存与 ZIP 均做敏感扫描/零 pyc/零旧品牌断言 |
+| `scripts/build-probe-release.sh` | 构建独立探针发布 ZIP `sulan-probe-<ver>-linux-x86_64.zip`（探针与所需 `backend/app` 代码、离线 `wheelhouse/x86_64`、`install-probe.sh`、`RELEASE.json`、`README.md`；零字节码/零旧品牌） |
 | `scripts/release_zip.py` | 发布 ZIP 辅助工具（`list` 查看包明细等；供构建与验收脚本使用） |
 | `manuals/` | 中文用户手册（产品介绍、安装部署手册、操作手册、API 文档）；随发布 ZIP 提供 |
 | `scripts/build-wheelhouse.sh` | 按架构重新下载/校验 Linux wheel |
@@ -55,11 +55,11 @@ sha256sum -c SHA256SUMS
 python3 -m zipfile -e sulan-ndr-1.0.0-offline-all.zip .
 cd sulan-ndr-1.0.0
 sudo bash install.sh install --offline --yes
-# 或不解压，直接让 install.sh 安全解压安装（合并 all 包按本机 uname -m 自动选 wheelhouse；也支持单独架构 ZIP）
+# 或不解压，直接让 install.sh 安全解压安装（offline-all 含 x86_64 wheelhouse；仅支持 x86_64 主机）
 sudo bash install.sh install --offline --bundle sulan-ndr-1.0.0-offline-all.zip --yes
 ```
 
-- 离线 ZIP 顶层目录为 `sulan-ndr-1.0.0/`，含 `install.sh`、`VERSION`、`RELEASE.json`、`README.md`、`backend/`、`frontend/dist/`、`deploy/`、`scripts/`、`docs/`、`manuals/`；`offline-all` 另含 `probe/` 双架构探针 ZIP。
+- 离线 ZIP 顶层目录为 `sulan-ndr-1.0.0/`，含 `install.sh`、`VERSION`、`RELEASE.json`、`README.md`、`backend/`、`frontend/dist/`、`deploy/`、`scripts/`、`docs/`、`manuals/`；`offline-all` 另含 `probe/` 下的 x86_64 探针 ZIP（v2.0.1 起仅支持 x86_64）。
 - 目标机若缺少 `unzip`，统一使用 `python3 -m zipfile -e <zip> .`（openEuler Python 3.11 自带）或直接 `--bundle <zip>`；详见 [`manuals/安装部署手册.md`](../../manuals/安装部署手册.md)（源码仓库根目录）。
 
 ### 3.3 Docker 模式
@@ -259,20 +259,20 @@ ndrctl uninstall --purge --yes   # 彻底删除数据、证书、备份、安装
 ## 11. 离线包与 wheelhouse 构建
 
 ```bash
-# 构建 x86_64 + aarch64 + 合并离线包到仓库根 releases/（默认），生成 SHA256SUMS
+# 构建 x86_64 中心包 + offline-all 合并包 + x86_64 探针包到仓库根 releases/（默认），生成 SHA256SUMS
 bash scripts/build-release.sh --arch all
-# 单架构
+# 仅构建 x86_64 中心包与探针包（不生成 offline-all）
 bash scripts/build-release.sh --arch x86_64
-# 附带导出 Docker 镜像 tar
+# 附带导出 Docker 镜像 tar（仅 x86_64）
 bash scripts/build-release.sh --arch all --docker
 # 可在构建机/仓库检查 ZIP 明细与敏感扫描记录
 python3 scripts/release_zip.py list releases/sulan-ndr-1.0.0-offline-all.zip
-# 重新下载并校验 wheelhouse（需要对应 Python 3.11 与 pip）
-bash scripts/build-wheelhouse.sh --arch all
-bash deploy/wheelhouse/verify_wheelhouse.py --arch x86_64   # 校验 MANIFEST/SHA256SUMS
+# 重新下载并校验 x86_64 wheelhouse（需要 Python 3.11 与 pip）
+bash scripts/build-wheelhouse.sh --arch x86_64
+python3 deploy/wheelhouse/verify_wheelhouse.py --requirements backend/requirements.txt   # 校验 MANIFEST/SHA256SUMS
 ```
 
-`releases/` 产物状态（**T72 最新**）：按当前源码（含 T67/T68/T69/T70/T71 修复、T76 系统升级页、T79/T80 内置升级源与 IOC 订阅源、T74/T75 系统内离线升级与 release edition 全链路）重建的**五份 ZIP**（中心 x86_64/aarch64/offline-all + 独立探针 x86_64/aarch64）与 `SHA256SUMS`，构建号 **`1.0.0.20261216033959.nogit`**，大小与 SHA-256 见下表与仓库根 `releases/SHA256SUMS`（`sha256sum -c` 全部 OK）。最终源树门禁：后端全量 **1023 passed / 31 deselected（重复 wrapper 收集去重，非 skip）**、0 failed/error/skipped；前端 `tsc` 0 / Vitest **63 文件 497 用例** / build 成功；`smoke_backend.py` **88/88**；`verify_deploy.sh` 19 段 **PASS=680 / FAIL=0**；`verify_probe_install.sh` **PASS=150 / FAIL=0**；`verify_wheelhouse.py --lock` PASS（各 36 wheel）；发布扫描 10 标签 0 违规；新主机 `203.0.113.10` 实机验收通过。
+`releases/` 历史产物记录（**T72 时期，1.0.0 五包/双架构**；v2.0.1 起仅 x86_64 三包，当前资产见根 `RELEASE_NOTES.md` 与 `releases/SHA256SUMS`）：按 T72 时期源码重建的**五份 ZIP**（中心 x86_64/aarch64/offline-all + 独立探针 x86_64/aarch64）与 `SHA256SUMS`，构建号 **`1.0.0.20261216033959.nogit`**，大小与 SHA-256 见下表与仓库根 `releases/SHA256SUMS`（`sha256sum -c` 全部 OK）。最终源树门禁：后端全量 **1023 passed / 31 deselected（重复 wrapper 收集去重，非 skip）**、0 failed/error/skipped；前端 `tsc` 0 / Vitest **63 文件 497 用例** / build 成功；`smoke_backend.py` **88/88**；`verify_deploy.sh` 19 段 **PASS=680 / FAIL=0**；`verify_probe_install.sh` **PASS=150 / FAIL=0**；`verify_wheelhouse.py --lock` PASS（各 36 wheel）；发布扫描 10 标签 0 违规；新主机 `203.0.113.10` 实机验收通过。
 
 | 文件 | 大小（字节） | SHA-256 |
 |---|---:|---|
@@ -288,7 +288,7 @@ bash deploy/wheelhouse/verify_wheelhouse.py --arch x86_64   # 校验 MANIFEST/SH
 
 ## 12. 分布式探针部署
 
-探针以独立发布 ZIP 交付，不再要求把中心仓库复制到边缘主机。`scripts/build-release.sh --arch all` 会在仓库根 `releases/` 同时生成两种架构的探针包 `sulan-probe-<ver>-linux-{x86_64,aarch64}.zip`，并放入 `offline-all` 的 `probe/` 子目录；总 `SHA256SUMS` 覆盖这些产物。探针包内包含 `install-probe.sh`、所需 `backend/app` 与 `backend/probe` 代码、离线 `wheelhouse/<arch>`、systemd 单元模板、`probe.env.example`、`RELEASE.json` 与 `README.md`。
+探针以独立发布 ZIP 交付，不再要求把中心仓库复制到边缘主机。`scripts/build-release.sh --arch all` 会在仓库根 `releases/` 生成 x86_64 探针包 `sulan-probe-<ver>-linux-x86_64.zip`，并放入 `offline-all` 的 `probe/` 子目录；总 `SHA256SUMS` 覆盖这些产物。探针包内包含 `install-probe.sh`、所需 `backend/app` 与 `backend/probe` 代码、离线 `wheelhouse/x86_64`、systemd 单元模板、`probe.env.example`、`RELEASE.json` 与 `README.md`。v2.0.1 起不提供 aarch64 探针包。
 
 ### 12.1 一键安装流程
 
@@ -301,7 +301,7 @@ bash deploy/wheelhouse/verify_wheelhouse.py --arch x86_64   # 校验 MANIFEST/SH
    ```
 
    响应中的一次性明文 `token` 只显示一次，保存到探针主机权限 600 的文件（如 `/root/enroll.token`）；分组由令牌的 `group_name` 决定。
-2. **下载/校验/解包探针包**：在探针主机取得与 `uname -m` 一致的 ZIP（`releases/` 或 `offline-all` 的 `probe/` 子目录），`sha256sum -c SHA256SUMS` 核对后 `python3 -m zipfile -e sulan-probe-<ver>-linux-<arch>.zip . && cd sulan-probe-<ver>`（有 `unzip` 也可解压）；也可不解压，直接用 `install-probe.sh --bundle <zip>`。
+2. **下载/校验/解包探针包**：在 x86_64 探针主机取得 `sulan-probe-<ver>-linux-x86_64.zip`（`releases/` 或 `offline-all` 的 `probe/` 子目录），`sha256sum -c SHA256SUMS` 核对后 `python3 -m zipfile -e sulan-probe-<ver>-linux-x86_64.zip . && cd sulan-probe-<ver>`（有 `unzip` 也可解压）；也可不解压，直接用 `install-probe.sh --bundle <zip>`。
 3. **执行安装**（root）：
 
    ```bash
@@ -347,7 +347,7 @@ bash deploy/wheelhouse/verify_wheelhouse.py --arch x86_64   # 校验 MANIFEST/SH
 `deploy/tests/verify_deploy.sh` 通过 mockbin（模拟 `systemctl`、`dnf`/`yum`、`openssl`、`useradd`、`chown`、`curl`、`python3 venv/pip`、`ln` 等）与 mock 健康服务，在临时 sysroot 中完整执行 19 个验证段落（1–18 节 + 2b 生产模式安全节；T72 新增发布包 release edition/去演示载荷断言与 18.1 UMask/18.5 umask 077 权限回归），候选包为 ZIP 时先做 `sha256sum` 校验与 `python3 -m zipfile` 解压：
 
 1. `--help` 与参数校验
-2. 离线包安装（`--offline --bundle`，原生 systemd 模式，含 aarch64/x86_64 架构选择与 wheelhouse `--find-links` 断言、最终包载荷文件与 nginx HTTPS/HSTS/CSP/安全头静态断言；安装目录零 `__pycache__/*.pyc`、零旧品牌残留、初始管理员 `must_change_password=1` 与 doctor 不误报 E-04）
+2. 离线包安装（`--offline --bundle`，原生 systemd 模式，含 x86_64 架构校验（强制 aarch64 被拒绝）与 wheelhouse `--find-links` 断言、最终包载荷文件与 nginx HTTPS/HSTS/CSP/安全头静态断言；安装目录零 `__pycache__/*.pyc`、零旧品牌残留、初始管理员 `must_change_password=1` 与 doctor 不误报 E-04）
 2b. 生产模式安全行为（独立临时数据目录、空前端目录：F-01 随机初始口令文件生成/旧固定口令 401/首登强制改密/改密后文件删除；`/docs`、`/redoc`、`/api/v1/openapi.json` 关闭；`/api/v1/health` 可用）
 3. `status` / `doctor` / `backup`
 4. 幂等重装（命中已安装走 upgrade 流程，保留数据/密钥/证书/密码）
@@ -356,7 +356,7 @@ bash deploy/wheelhouse/verify_wheelhouse.py --arch x86_64   # 校验 MANIFEST/SH
 7. `backup` / `restore`（含无效归档校验失败、恢复后健康失败自动回退）
 8. 升级失败自动回滚：数据库迁移失败
 9. 升级失败自动回滚：新版本健康检查失败
-10. 双架构：强制 aarch64 的离线安装与清理
+10. 仅 x86_64：强制 aarch64 被拒绝（v2.0.1 移除 aarch64 支持）
 11. 离线与 Docker 错误路径（清晰报错，不强行联网）
 12. 卸载（默认保留数据/证书/备份，不卸载系统包）
 13. 卸载后重新安装（复用保留的 data_dir 与端口）

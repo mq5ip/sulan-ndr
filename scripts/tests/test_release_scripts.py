@@ -105,10 +105,10 @@ def test_manifest_matches_backend_contract(tmp_path):
     assert manifest["build"] == BUILD
     assert manifest["edition"] == "release"
     assert manifest["published_at"] == BUILD_TIME
-    assert [item["arch"] for item in manifest["assets"]] == ["x86_64", "aarch64", "all"]
+    assert [item["arch"] for item in manifest["assets"]] == ["x86_64", "all"]
     assert not any("sulan-probe" in item["name"] for item in manifest["assets"])
-    assert len(meta["zips"]) == 5
-    assert len(manifest["assets"]) == 3
+    assert len(meta["zips"]) == 3
+    assert len(manifest["assets"]) == 2
     for item in manifest["assets"]:
         assert item["sha256"] == hashlib.sha256((dirp / item["name"]).read_bytes()).hexdigest()
         assert item["size"] == (dirp / item["name"]).stat().st_size
@@ -249,7 +249,7 @@ def test_publish_dry_run_does_not_call_network_or_fabricate_upload(tmp_path, mon
     out = capsys.readouterr().out
     assert rc == 0
     assert "[DRY-RUN]" in out
-    assert "待上传资产（8 个" in out
+    assert "待上传资产（6 个" in out
     assert "未发送任何网络请求" in out
     assert "未上传任何文件" in out
     assert "已上传" not in out
@@ -348,10 +348,8 @@ def test_publish_all_with_fake_http_uploads_assets_and_never_prints_tokens(tmp_p
     assert rc == 0, captured.err
     expected = [
         f"sulan-ndr-{VERSION}-linux-x86_64.zip",
-        f"sulan-ndr-{VERSION}-linux-aarch64.zip",
         f"sulan-ndr-{VERSION}-offline-all.zip",
         f"sulan-probe-{VERSION}-linux-x86_64.zip",
-        f"sulan-probe-{VERSION}-linux-aarch64.zip",
         "SHA256SUMS",
         "update-manifest.json",
         "update-manifest.json.sig",
@@ -749,7 +747,7 @@ def test_publish_gitee_200_null_main_creates_release_and_uploads_all_assets(tmp_
     assert release_payloads[0]["name"] == f"Sulan NDR {VERSION}"
     assert isinstance(release_payloads[0]["body"], str) and release_payloads[0]["body"].strip()
     assert release_payloads[0]["prerelease"] is False
-    assert len(uploaded) == 8
+    assert len(uploaded) == 6
     assert "update-manifest.json.sig" in uploaded
     assert "发布完成" in captured.out
     assert "已存在" not in captured.err

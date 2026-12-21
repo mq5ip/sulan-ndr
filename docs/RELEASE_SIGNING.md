@@ -15,15 +15,13 @@
   - 后端在任何下载/升级前先用该公钥校验 `update-manifest.json.sig` 对 `update-manifest.json` **精确字节**的签名；
     公钥缺失、格式无效或验签失败均 **fail-closed**（拒绝更新），不会降级为“跳过校验”。
   - 公钥不是秘密，可以入库；私钥只由发布方在本机或 CI Secret 中保管，永远不进仓库、日志、Issue、对话或报告。
-- **一次 Release 的 8 个资产**：
+- **一次 Release 的 6 个资产（自 v2.0.1 起仅支持 x86_64）**：
   1. `sulan-ndr-<version>-linux-x86_64.zip`（进入在线升级清单，`arch=x86_64`）
-  2. `sulan-ndr-<version>-linux-aarch64.zip`（进入在线升级清单，`arch=aarch64`）
-  3. `sulan-ndr-<version>-offline-all.zip`（进入在线升级清单，`arch=all`）
-  4. `sulan-probe-<version>-linux-x86_64.zip`（独立探针安装包，**不进入**在线升级清单）
-  5. `sulan-probe-<version>-linux-aarch64.zip`（独立探针安装包，**不进入**在线升级清单）
-  6. `SHA256SUMS`（5 个 ZIP 的 SHA-256 校验清单）
-  7. `update-manifest.json`（在线升级清单，严格 JSON）
-  8. `update-manifest.json.sig`（Ed25519 分离签名，64 字节原始签名）
+  2. `sulan-ndr-<version>-offline-all.zip`（进入在线升级清单，`arch=all`；仅含 x86_64 载荷）
+  3. `sulan-probe-<version>-linux-x86_64.zip`（独立探针安装包，**不进入**在线升级清单）
+  4. `SHA256SUMS`（3 个 ZIP 的 SHA-256 校验清单）
+  5. `update-manifest.json`（在线升级清单，严格 JSON）
+  6. `update-manifest.json.sig`（Ed25519 分离签名，64 字节原始签名）
 
 ## 2. 清单契约
 
@@ -39,7 +37,6 @@
   "published_at": "2026-12-16T06:02:51Z",
   "assets": [
     { "name": "sulan-ndr-1.0.0-linux-x86_64.zip", "arch": "x86_64", "sha256": "<64位小写十六进制>", "size": 23202442 },
-    { "name": "sulan-ndr-1.0.0-linux-aarch64.zip", "arch": "aarch64", "sha256": "<64位小写十六进制>", "size": 23007044 },
     { "name": "sulan-ndr-1.0.0-offline-all.zip", "arch": "all", "sha256": "<64位小写十六进制>", "size": 82167433 }
   ]
 }
@@ -48,9 +45,9 @@
 - `schema` 固定为 `1`；`product` 固定为 `Sulan NDR`；`edition` 固定为 `release`；
 - `version` 来自各 ZIP 内顶层 `RELEASE.json` 的 `version`，必须全局一致且与 `src/VERSION` 对应；
 - `build` 必须与各 ZIP 的 `RELEASE.json` 一致（同一批构建号）；`published_at` 取 `build_time`；
-- `assets` 仅包含 3 个 `sulan-ndr-*` ZIP，`arch` 仅允许 `x86_64` / `aarch64` / `all` 且不重复，`name` 不重复；
+- `assets` 仅包含 2 个 `sulan-ndr-*` ZIP（`x86_64` 与 `all`）；新发布不再产生 aarch64 包（脚本保留 aarch64 标签仅用于校验历史清单），`name` 不重复；
 - `sha256` 为该 ZIP 文件的真实 SHA-256；`size` 为真实字节数（上限 512 MiB）；
-- `SHA256SUMS` 必须与目录内 5 个 ZIP 完全一致（`<sha256> *<文件名>` 格式）；
+- `SHA256SUMS` 必须与目录内 3 个 ZIP 完全一致（`<sha256> *<文件名>` 格式）；
 - 后端校验时忽略未知字段，但脚本生成的清单只包含上述字段。
 
 ## 3. 签名与验签
@@ -103,7 +100,7 @@ python scripts\release_auto.py --dry-run
 python scripts\release_auto.py --status
 ```
 
-- **触发与流程**：`sync_remotes.py` 推送成功后（默认，`--no-release` 可关闭）在仓库根写 `.release-pending.json` 标记。`release_auto.py --worker` 检测到标记后依次：校验标记（schema、版本、提交、远端 `main` 指向、`src/VERSION`、源码指纹）→ 清理旧清单/签名 → 在 `src/frontend` 执行 `npm ci --no-audit --no-fund` 与 `npm run build`（`tsc --noEmit && vite build`，需 Node.js 22/npm 或 `NDR_NPM` 指定路径）→ 运行 `scripts/build-release.sh --arch all` 构建 5 个 ZIP → 校验 `releases/SHA256SUMS` → `scripts/release_manifest.py --dir releases --sign` → `--verify`（仓库受信公钥）→ `scripts/publish_release.py --provider all --dir releases --public-key backend/app/domains/system/trusted_release_key.pub --tag v<version>`。成功后写 `.release-state/last-release.json`（8 个资产的名称/大小/SHA-256/URL/时间）并删除标记；任一阶段失败保留标记与状态，记录失败阶段与脱敏后的错误，退避 10 分钟后重试。
+- **触发与流程**：`sync_remotes.py` 推送成功后（默认，`--no-release` 可关闭）在仓库根写 `.release-pending.json` 标记。`release_auto.py --worker` 检测到标记后依次：校验标记（schema、版本、提交、远端 `main` 指向、`src/VERSION`、源码指纹）→ 清理旧清单/签名 → 在 `src/frontend` 执行 `npm ci --no-audit --no-fund` 与 `npm run build`（`tsc --noEmit && vite build`，需 Node.js 22/npm 或 `NDR_NPM` 指定路径）→ 运行 `scripts/build-release.sh --arch all` 构建 3 个 ZIP（仅 x86_64）→ 校验 `releases/SHA256SUMS` → `scripts/release_manifest.py --dir releases --sign` → `--verify`（仓库受信公钥）→ `scripts/publish_release.py --provider all --dir releases --public-key backend/app/domains/system/trusted_release_key.pub --tag v<version>`。成功后写 `.release-state/last-release.json`（6 个资产的名称/大小/SHA-256/URL/时间）并删除标记；任一阶段失败保留标记与状态，记录失败阶段与脱敏后的错误，退避 10 分钟后重试。
 - **标签与版本**：`sync_remotes.py` 在写标记前动态分配版本：目标 `vX.Y.Z` 已被任一远端占用时自动 patch 递增，绝不覆盖已有标签/Release；发布时若已有 Release 仅缺少部分资产，`publish_release.py` 按「名称+大小」对账后只补传缺失资产，同名资产大小不一致则 fail-closed。
 - **凭据与私钥**：令牌来自 `%USERPROFILE%\.sulan-release\release_tokens.json`（`--setup` 创建，POSIX 下目录 0700/文件 0600；Windows 通过 icacls 仅授予当前用户）或环境变量 `GITEE_TOKEN`/`GITHUB_TOKEN`；`release_auto.py` 只通过子进程环境变量注入，不进入命令行参数、日志或状态文件；POSIX 下读取时若令牌文件权限过宽会拒绝，缺失时失败并保留标记。私钥仅通过 `NDR_RELEASE_SIGNING_KEY` 传入路径（默认 `%USERPROFILE%\.sulan-release\sulan-release-ed25519.pem`），脚本只检查文件存在并把路径交给签名步骤，不读取、不打印、不复制私钥内容。`--dry-run` 不读取凭据、不上传、不修改标记/状态。
 - **日志与状态**：`.release-state/release.log`（1 MiB 轮转；令牌、签名、密码等敏感键值在写入前脱敏）、`.release-state/last-release.json`；跨进程文件锁保证同一时间仅一个发布实例（`--worker` 遇到已持有锁时安静退出 0；手动执行退出 1）。`--worker` 由后台任务/pcron 调度；POSIX 可用 `*/5 * * * * cd /path/to/repo && python3 scripts/release_auto.py --worker >/dev/null 2>&1`。
@@ -116,7 +113,7 @@ python scripts\release_auto.py --status
 ```bash
 # 0) 前端构建（若尚未构建）
 (cd src/frontend && npm ci --no-audit --no-fund && npm run build)
-# 1) 构建 5 个 ZIP + SHA256SUMS（产物在仓库根 releases/）
+# 1) 构建 3 个 ZIP（仅 x86_64）+ SHA256SUMS（产物在仓库根 releases/）
 bash src/scripts/build-release.sh --arch all
 (cd releases && sha256sum -c SHA256SUMS)
 # 2) 生成清单并签名（私钥路径只经环境变量传入）
@@ -145,7 +142,7 @@ python3 src/scripts/publish_release.py --provider github --dir releases \
 说明：
 
 - `--tag` 默认 `v<清单 version>` 且必须严格等于 `v<version>`；脚本先验签、再用 ZIP 重新计算清单并比对，全部一致才上传。
-- 上传顺序固定：5 个 ZIP → `SHA256SUMS` → `update-manifest.json` → `update-manifest.json.sig`；
+- 上传顺序固定：3 个 ZIP → `SHA256SUMS` → `update-manifest.json` → `update-manifest.json.sig`；
   因此升级源在任一资产上传完成前都不会看到缺失签名的完整清单，后端还会对缺失签名/资产 fail-closed。
 - 已存在同名 Release 时脚本不覆盖（Gitee/GitHub 均为先查 tag 再创建）：若同名 Release 已存在且已有资产，先按「名称+大小」对账，只补传缺失或中断的资产；同名资产大小不一致时 fail-closed 停止。远端额外资产保留不删。
 - 脚本输出的错误消息会隐藏 token/URL 中的 `access_token`；不会输出 token 或私钥内容。
@@ -156,7 +153,7 @@ python3 src/scripts/publish_release.py --provider github --dir releases \
 `.github/workflows/release.yml`：
 
 - **触发**：推送 `v*` tag（例如 `v1.0.0`），或手动 `workflow_dispatch` 输入已存在的 tag；标签必须等于 `v` + `src/VERSION`，否则失败。
-- **build job**：检出对应 tag → 校验 tag/VERSION → Node 22 构建前端 → Python 3.11 安装 `cryptography` → `bash src/scripts/build-release.sh --arch all` 生成 5 ZIP + SHA256SUMS → 校验 `SHA256SUMS` → 从 Secret 写临时签名私钥（0600，位于 `RUNNER_TEMP`，步骤结束及 `always()` 清理）→ `release_manifest.py --dir releases --sign` 并 `--verify`（使用仓库受信公钥）→ 上传 workflow artifact（保留 14 天）。
+- **build job**：检出对应 tag → 校验 tag/VERSION → Node 22 构建前端 → Python 3.11 安装 `cryptography` → `bash src/scripts/build-release.sh --arch all` 生成 3 ZIP（仅 x86_64）+ SHA256SUMS → 校验 `SHA256SUMS` → 从 Secret 写临时签名私钥（0600，位于 `RUNNER_TEMP`，步骤结束及 `always()` 清理）→ `release_manifest.py --dir releases --sign` 并 `--verify`（使用仓库受信公钥）→ 上传 workflow artifact（保留 14 天）。
 - **Secret 配置**（仓库 Settings → Secrets and variables → Actions）：
   - `NDR_RELEASE_SIGNING_KEY`（**必需，才能发布**）：Ed25519 私钥 PEM 文本（PKCS#8 未加密），直接作为 Secret 值保存；不要带 Base64 包装或额外引号。只在签名步骤中注入，写入临时文件后立即清理。
   - `GITEE_TOKEN`（可选，但要让 Gitee 主源可用以及在线升级生效，必须配置）：具备 Gitee 仓库 Releases 权限的受限令牌。未配置时工作流给出 warning 并跳过 Gitee 上传（此时只发布 GitHub 镜像，在线升级默认源仍不可用）。
@@ -193,9 +190,9 @@ PYTHONDONTWRITEBYTECODE=1 python -B -m pytest src/scripts/tests/test_release_scr
 ## 8. 发布检查清单
 
 - [ ] 本机/CI 前端构建与后端测试通过（见 `.github/workflows/ci.yml`）。
-- [ ] `releases/` 中 5 个 ZIP 与 `SHA256SUMS` 校验一致，且为经过验收的最终包。
+- [ ] `releases/` 中 3 个 ZIP（仅 x86_64）与 `SHA256SUMS` 校验一致，且为经过验收的最终包。
 - [ ] `src/backend/app/domains/system/trusted_release_key.pub` 已提交且与签名私钥匹配（`--verify` 通过）。
 - [ ] `update-manifest.json` 已用 `--sign` 生成，`.sig` 为 64 字节原始签名。
 - [ ] `publish_release.py --dry-run` 通过（验签 + 资产核对）。
 - [ ] 发布方已明确授权发布；token 只通过环境变量/受限文件提供。
-- [ ] 发布后确认 Gitee Releases 具备 8 个资产，控制台「系统升级」可检查到新版本，且管理员确认后才下载安装。
+- [ ] 发布后确认 Gitee Releases 具备 6 个资产，控制台「系统升级」可检查到新版本，且管理员确认后才下载安装；远端仓库只保留最新 Release。

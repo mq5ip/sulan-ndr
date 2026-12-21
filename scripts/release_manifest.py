@@ -5,7 +5,7 @@
 契约（与 src/backend/app/domains/system/online_upgrade.py 对齐）：
 - 清单文件名 update-manifest.json，分离签名 update-manifest.json.sig；
 - schema=1, product='Sulan NDR', version, build, edition='release', assets；
-- assets 仅包含可由在线升级选择的 NDR 升级包（x86_64 / aarch64 / all 各一个），
+- assets 仅包含可由在线升级选择的 NDR 升级包（x86_64 与 offline-all 各一个，仅 x86_64 架构），
   探针 ZIP（sulan-probe-*）随 Release 上传但不进入在线升级清单；
 - Ed25519 签名覆盖 update-manifest.json 的精确字节，.sig 为 64 字节原始签名。
 
@@ -47,7 +47,7 @@ FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.zip$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX128_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *]([^/\\]+)$")
-ALL_ARCHES = ("all", "x86_64", "aarch64")
+ALL_ARCHES = ("all", "x86_64", "aarch64")  # aarch64 仅兼容校验历史清单；新发布仅生成 x86_64/offline-all
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RELEASES_DIR = REPO_ROOT / "releases"
@@ -59,13 +59,11 @@ class ManifestError(Exception):
 
 
 def expected_zip_specs(version: str) -> list[dict[str, str]]:
-    """官方 Release 的五个 ZIP 规范（顺序固定）。"""
+    """官方 Release 的三个 ZIP 规范（顺序固定，仅 x86_64 架构）。"""
     return [
         {"name": f"sulan-ndr-{version}-linux-x86_64.zip", "product": PRODUCT, "arch": "x86_64", "kind": "ndr"},
-        {"name": f"sulan-ndr-{version}-linux-aarch64.zip", "product": PRODUCT, "arch": "aarch64", "kind": "ndr"},
         {"name": f"sulan-ndr-{version}-offline-all.zip", "product": PRODUCT, "arch": "all", "kind": "ndr"},
         {"name": f"sulan-probe-{version}-linux-x86_64.zip", "product": PROBE_PRODUCT, "arch": "x86_64", "kind": "probe"},
-        {"name": f"sulan-probe-{version}-linux-aarch64.zip", "product": PROBE_PRODUCT, "arch": "aarch64", "kind": "probe"},
     ]
 
 
@@ -154,7 +152,7 @@ def _zip_files(release_dir: Path, sums: dict[str, str]) -> list[str]:
 
 
 def collect_release_assets(release_dir: Path | str, version: str | None = None) -> dict[str, Any]:
-    """校验 5 个 ZIP、SHA256SUMS 与各包 RELEASE.json 一致，返回清单所需数据。"""
+    """校验 3 个 ZIP、SHA256SUMS 与各包 RELEASE.json 一致，返回清单所需数据。"""
     dirp = Path(release_dir)
     if not dirp.is_dir():
         raise ManifestError(f"发布目录不存在: {dirp}")
@@ -193,7 +191,7 @@ def collect_release_assets(release_dir: Path | str, version: str | None = None) 
             detail.append("缺少: " + ", ".join(missing))
         if extra:
             detail.append("多出: " + ", ".join(extra))
-        raise ManifestError(f"版本 {detected_version} 的五个发布 ZIP 不完整（" + "；".join(detail) + "）")
+        raise ManifestError(f"版本 {detected_version} 的三个发布 ZIP 不完整（" + "；".join(detail) + "）")
 
     hashes: dict[str, str] = {}
     sizes: dict[str, int] = {}

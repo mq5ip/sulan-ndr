@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # 溯澜 NDR 运行镜像（Python 3.11 + 单容器 uvicorn HTTPS 9443 + DNS/后端一体）
 # 构建参数：
-#   NDR_ARCH    x86_64 | aarch64（留空时按容器架构自动推导）
+#   NDR_ARCH    x86_64（仅支持 x86_64；留空时按容器架构自动推导并拒绝非 amd64）
 #   NDR_OFFLINE 0=在线 pip 安装 | 1=仅使用 deploy/wheelhouse/<arch>（需上下文内含 Linux wheelhouse）
 # 说明：容器内默认 root 运行（需要访问挂载的 data/certs，并可选 CAP_NET_RAW 做旁路采集）；
 #       不修改宿主机网卡/路由/防火墙；仅对外暴露 9443（HTTPS）、5514/udp+tcp（Syslog 接入）。
@@ -45,9 +45,11 @@ RUN set -eux; \
     if [ -z "$arch" ]; then \
         case "$(dpkg --print-architecture)" in \
             amd64) arch=x86_64 ;; \
-            arm64) arch=aarch64 ;; \
-            *) echo "不支持的容器架构: $(dpkg --print-architecture)（仅支持 amd64/arm64）" >&2; exit 1 ;; \
+            *) echo "不支持的容器架构: $(dpkg --print-architecture)（仅支持 amd64/x86_64）" >&2; exit 1 ;; \
         esac; \
+    fi; \
+    if [ "$arch" != "x86_64" ]; then \
+        echo "不支持的容器架构: $arch（仅支持 amd64/x86_64）" >&2; exit 1; \
     fi; \
     echo "Sulan NDR image arch=$arch offline=${NDR_OFFLINE}"; \
     if [ "${NDR_OFFLINE}" = "1" ]; then \

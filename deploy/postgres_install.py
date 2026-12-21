@@ -92,7 +92,7 @@ class Installer:
         self.offline_dir=Path(offline_dir).resolve() if offline_dir else None
         self.env_file=Path(env_file) if env_file else None
         self.skip_install=bool(skip_install); self.r=runner or Runner()
-        self.arch={"amd64":"x86_64","arm64":"aarch64","aarch64":"aarch64","x86_64":"x86_64"}.get(str(arch or platform.machine()).lower(),str(arch or platform.machine()).lower())
+        self.arch={"amd64":"x86_64","x86_64":"x86_64"}.get(str(arch or platform.machine()).lower(),str(arch or platform.machine()).lower())
         self.euid=getattr(os,"geteuid",lambda:1)() if euid is None else euid
         self.wait_seconds=max(1,int(wait_seconds)); self.family=""; self.os_id=""; self.codename=""
         self.packages_changed=False; self.installed_server_now=False; self.unit=""; self.ext_pkg=""
@@ -120,7 +120,7 @@ class Installer:
         if self.os_id in APT_IDS: self.family="apt"
         elif self.os_id in RPM_IDS: self.family="rpm"
         else: self.fail("不支持的发行版 ID="+(self.os_id or "unknown")+"；请提供 --pg-offline-dir 本地包、--mode docker 或外部库并 --skip-postgres-install")
-        if self.arch not in {"x86_64","aarch64"}: self.fail("自动安装仅支持 x86_64/aarch64，当前 "+self.arch)
+        if self.arch != "x86_64": self.fail("自动安装仅支持 x86_64，当前 "+self.arch)
         return info
 
     def known_bins(self):

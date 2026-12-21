@@ -1729,7 +1729,7 @@ def list_node_sync_states(db: Session, node_id: str) -> list[ProbeSyncState]:
 # ---------------------------------------------------------------------------
 # probe deployment metadata (read-only, additive for UI / docs)
 # ---------------------------------------------------------------------------
-PROBE_PACKAGE_ARCHES = ("x86_64", "aarch64")
+PROBE_PACKAGE_ARCHES = ("x86_64",)
 PROBE_CENTER_PLACEHOLDER = "https://<center-host>:9443"
 PROBE_DOCS_PATH = "deploy/probe/README.md"
 
@@ -1785,7 +1785,7 @@ def probe_deploy_info() -> dict[str, Any]:
         "install_command_template": install_command_template,
         "install_script": "install-probe.sh",
         "requirements": {
-            "os": "openEuler 24.03 LTS（Linux），x86_64 或 aarch64",
+            "os": "openEuler 24.03 LTS（Linux），x86_64",
             "python": "3.11（离线 wheelhouse 随探针包提供，无需联网 pip）",
             "privilege": "root（安装、systemd 注册与原始套接字采集需要 root 或 CAP_NET_RAW）",
             "disk_mb": 300,

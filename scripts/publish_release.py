@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 """将已签名发布产物上传到 Gitee Releases（主源）与 GitHub Releases（镜像）。
 
-发布资产：5 个 ZIP（sulan-ndr 3 个 + sulan-probe 2 个）、SHA256SUMS、
-update-manifest.json、update-manifest.json.sig。
+发布资产：3 个 ZIP（sulan-ndr x86_64、sulan-ndr offline-all、sulan-probe x86_64）、SHA256SUMS、
+update-manifest.json、update-manifest.json.sig（共 6 个，仅 x86_64 架构）。
 
 凭据只从环境变量或受限文件读取（不在 argv、URL 或日志中输出）：
 - Gitee：GITEE_TOKEN 或 GITEE_TOKEN_FILE
@@ -151,8 +151,8 @@ def verify_release_dir(release_dir: Path | str, public_key_path: Path | str, tag
         except OSError:
             raise PublishError(f"无法读取发布文件: {name}") from None
         files.append({"name": name, "path": path, "size": size, "content_type": _content_type(name)})
-    if len(files) != 8:
-        raise PublishError("发布资产数量异常（应为 5 个 ZIP + SHA256SUMS + 清单 + 签名）")
+    if len(files) != 6:
+        raise PublishError("发布资产数量异常（应为 3 个 ZIP + SHA256SUMS + 清单 + 签名）")
     published_at = manifest.get("published_at")
     if not isinstance(published_at, str) or not published_at:
         published_at = meta["build_time"]
@@ -194,7 +194,6 @@ def build_notes(ctx: dict[str, Any], notes_file: str | None) -> str:
         "- 渠道：release（正式版）",
         f"- 构建时间：{ctx['published_at']}",
         "- 许可：MPL-2.0",
-        "- 官网：https://www.iop-plat.cn/",
         "",
         "## 发布资产",
     ]
@@ -204,7 +203,7 @@ def build_notes(ctx: dict[str, Any], notes_file: str | None) -> str:
         "",
         "## 校验与升级说明",
         "- 发布包完整性：`sha256sum -c SHA256SUMS`。",
-        "- 在线升级清单：`update-manifest.json` 与 `update-manifest.json.sig`（Ed25519 签名覆盖清单精确字节）；仅 `sulan-ndr-*` 三个升级包属于在线升级清单资产，`sulan-probe-*` 为独立探针安装包。",
+        "- 在线升级清单：`update-manifest.json` 与 `update-manifest.json.sig`（Ed25519 签名覆盖清单精确字节）；仅 `sulan-ndr-*` 两个升级包（x86_64 与 offline-all，均仅含 x86_64 载荷）属于在线升级清单资产，`sulan-probe-*` 为独立探针安装包。",
         "- 在线升级默认从 Gitee Releases 获取最新正式版，需管理员确认并通过受信公钥校验清单签名后才下载升级。",
     ]
     return "\n".join(lines) + "\n"

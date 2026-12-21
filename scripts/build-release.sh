@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# 构建「溯澜 NDR」离线发布包（Linux / openEuler 24.03 LTS，x86_64 与 aarch64 双架构）
+# 构建「溯澜 NDR」离线发布包（Linux / openEuler 24.03 LTS，仅 x86_64 架构）
 #
 # 产出（默认输出到仓库根 releases/）：
 #   sulan-ndr-<version>-linux-x86_64.zip        x86_64 离线 ZIP 包（含 frontend/dist、x86_64 wheelhouse）
-#   sulan-ndr-<version>-linux-aarch64.zip       aarch64 离线 ZIP 包（含 frontend/dist、aarch64 wheelhouse）
-#   sulan-ndr-<version>-offline-all.zip         合并离线 ZIP 包（同时含 x86_64 与 aarch64 wheelhouse，probe/ 子目录内嵌探针 ZIP 包）
+#   sulan-ndr-<version>-offline-all.zip         合并离线 ZIP 包（含 x86_64 wheelhouse，probe/ 子目录内嵌 x86_64 探针 ZIP 包）
 #   sulan-probe-<version>-linux-x86_64.zip      独立探针安装 ZIP 包（x86_64；scripts/build-probe-release.sh 生成）
-#   sulan-probe-<version>-linux-aarch64.zip     独立探针安装 ZIP 包（aarch64）
 #   SHA256SUMS                                  以上文件的 SHA-256 清单
 # 每个离线 ZIP 解压后顶层目录为 sulan-ndr-<version>/，内含 install.sh、VERSION、LICENSE（MPL-2.0）、RELEASE.json、backend/、
 # frontend/dist/、deploy/（wheelhouse、Dockerfile、compose、migrate.py、backup.py、healthcheck.py、
@@ -15,7 +13,8 @@
 # 包名带版本号；RELEASE.json 记录 version / build / build_time / git_commit / license=MPL-2.0，安装后 /version、前端与安装清单一致。
 #
 # 用法：
-#   bash scripts/build-release.sh [--arch all|x86_64|aarch64] [--out DIR] [--docker] [--build-id ID]
+#   bash scripts/build-release.sh [--arch all|x86_64] [--out DIR] [--docker] [--build-id ID]
+#   --arch all（默认）构建 x86_64 中心包 + x86_64 合并离线包 offline-all + x86_64 探针包；x86_64 仅构建中心包 + 探针包。
 #   --docker：额外用本地 docker 构建镜像（按架构）并导出 deploy/images/sulan-ndr-<ver>-<arch>-image.tar 打进离线包；
 #             无 docker 时给出警告并跳过（离线安装时将由目标机 docker build 或改用原生模式）。
 # 注意：本脚本只打包源码 + 预构建前端 + Linux wheelhouse，可在 Windows（Git Bash/MSYS）或 Linux 上运行。
@@ -112,9 +111,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$ARCH_ARG" in
-  all) ARCHES="x86_64 aarch64" ;;
-  x86_64|aarch64) ARCHES="$ARCH_ARG" ;;
-  *) die "--arch 仅支持 all / x86_64 / aarch64（当前: $ARCH_ARG）" 2 ;;
+  all) ARCHES="x86_64"; BUILD_OFFLINE_ALL=1 ;;
+  x86_64) ARCHES="x86_64"; BUILD_OFFLINE_ALL=0 ;;
+  *) die "--arch 仅支持 all / x86_64（当前: $ARCH_ARG）；本版本仅支持 x86_64 架构" 2 ;;
 esac
 
 # ---- 构建机 Python（common.sh 内部部分函数调用 python3，这里保证 PATH 中有可用的 python3）----
@@ -408,24 +407,24 @@ else
   die "缺少 scripts/build-probe-release.sh，无法构建独立探针发布包" 2
 fi
 
-# ---- 合并双架构离线包（仅 --arch all 时生成）----
-if [ "$ARCH_ARG" = "all" ]; then
-  log_info "== 组装合并双架构离线包（offline-all）=="
+# ---- 合并单架构离线包（仅 --arch all 时生成；只含 x86_64）----
+if [ "$BUILD_OFFLINE_ALL" = 1 ]; then
+  log_info "== 组装合并离线包（offline-all，x86_64）=="
   dst="$STAGE_ROOT/$PKG_DIR"
   rm -rf "$dst"
   copy_common "$dst"
   mkdir -p "$dst/deploy/wheelhouse"
-  for arch in x86_64 aarch64; do cp -R "$ROOT/deploy/wheelhouse/$arch" "$dst/deploy/wheelhouse/$arch"; done
-  # 内嵌双架构探针安装包（位于解包目录 probe/，供目标机分发到探针主机）
+  cp -R "$ROOT/deploy/wheelhouse/x86_64" "$dst/deploy/wheelhouse/x86_64"
+  # 内嵌 x86_64 探针安装包（位于解包目录 probe/，供目标机分发到探针主机）
   mkdir -p "$dst/probe"
-  for parm in x86_64 aarch64; do cp "$OUT_DIR/sulan-probe-$VERSION-linux-$parm.zip" "$dst/probe/"; done
+  cp "$OUT_DIR/sulan-probe-$VERSION-linux-x86_64.zip" "$dst/probe/"
   ndr_write_json "$dst/RELEASE.json" \
     "product=$NDR_PRODUCT" "version=$VERSION" "build=$BUILD_ID" "build_time=$BUILD_TIME" "git_commit=$GIT_COMMIT" \
-    "arch=all" "architectures=x86_64,aarch64" "release=sulan-ndr-$VERSION-offline-all" "created_at=$BUILD_TIME" \
-    "package_format=1" "wheelhouse_arches=x86_64,aarch64" "edition=release" "license=MPL-2.0"
+    "arch=all" "architectures=x86_64" "release=sulan-ndr-$VERSION-offline-all" "created_at=$BUILD_TIME" \
+    "package_format=1" "wheelhouse_arches=x86_64" "edition=release" "license=MPL-2.0"
   if ! verify_payload_tree "$dst" "staging-offline-all"; then die "发布载荷自检未通过，阻止产出（offline-all 暂存目录）" 1; fi
   if [ "$DO_DOCKER" = 1 ]; then
-    for arch in x86_64 aarch64; do build_docker_image "$arch" "$dst"; done
+    build_docker_image x86_64 "$dst"
   fi
   if ! release_security_scan "$dst" "staging-offline-all"; then die "发布敏感扫描未通过，阻止产出（offline-all 暂存目录）" 1; fi
   pkg="$OUT_DIR/sulan-ndr-$VERSION-offline-all.zip"
@@ -454,6 +453,6 @@ for p in "${PACKAGES[@]}"; do
   sz="$(wc -c < "$OUT_DIR/$p" 2>/dev/null | tr -d ' ' || echo '?')"
   log_info "  产物: $OUT_DIR/$p（$sz 字节）"
 done
-log_info "安装示例：解压 sulan-ndr-$VERSION-linux-<arch>.zip 后进入 sulan-ndr-$VERSION 目录执行 sudo bash install.sh install --offline --yes"
+log_info "安装示例：解压 sulan-ndr-$VERSION-linux-x86_64.zip 后进入 sulan-ndr-$VERSION 目录执行 sudo bash install.sh install --offline --yes"
 log_info "升级示例：sudo bash install.sh upgrade --bundle sulan-ndr-$VERSION-offline-all.zip --yes"
-log_info "探针安装示例：解压 sulan-probe-$VERSION-linux-<arch>.zip 后执行 sudo ./install-probe.sh --center https://<中心>:9443 --token-file <令牌文件> --name <探针名> --interface <网卡>"
+log_info "探针安装示例：解压 sulan-probe-$VERSION-linux-x86_64.zip 后执行 sudo ./install-probe.sh --center https://<中心>:9443 --token-file <令牌文件> --name <探针名> --interface <网卡>"

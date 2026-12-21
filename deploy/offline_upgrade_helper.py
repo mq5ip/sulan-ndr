@@ -493,10 +493,10 @@ def validate_zip_package(zip_path: Path, job: dict) -> dict:
             raise JobError("RELEASE.json version 非法")
         if not isinstance(build, str) or not build or len(build) > 128:
             raise JobError("RELEASE.json build 非法")
-        if arch not in ("all", "x86_64", "aarch64"):
+        if arch not in ("all", "x86_64"):
             raise JobError("RELEASE.json arch 非法")
         machine = normalize_arch()
-        if machine not in ("x86_64", "aarch64"):
+        if machine != "x86_64":
             raise JobError("不支持的本机架构：" + machine)
         if arch not in ("all", machine):
             raise JobError("升级包架构与本机架构不匹配")

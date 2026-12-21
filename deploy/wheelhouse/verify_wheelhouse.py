@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Verify the offline Linux wheelhouses for Sulan NDR.
 
-For each architecture directory (deploy/wheelhouse/x86_64 and
-deploy/wheelhouse/aarch64) this script checks that:
+For the x86_64 wheelhouse directory (deploy/wheelhouse/x86_64) this script checks that:
 
   * every file is a .whl (no sdists, no Windows/macOS wheels, no samples);
   * wheel filename tags are installable on CPython 3.11 / manylinux2014_<arch>;
@@ -61,17 +60,6 @@ TARGETS = {
             "manylinux_2_5_x86_64",
         ],
         "suffix": "_x86_64",
-    },
-    "aarch64": {
-        "platforms": [
-            "manylinux2014_aarch64",
-            "manylinux_2_17_aarch64",
-            # psycopg-binary 3.3 publishes its aarch64 build for glibc 2.28
-            # (openEuler 24.03 uses glibc 2.38; it is not valid on 2.17/2.27).
-            "manylinux_2_27_aarch64",
-            "manylinux_2_28_aarch64",
-        ],
-        "suffix": "_aarch64",
     },
 }
 

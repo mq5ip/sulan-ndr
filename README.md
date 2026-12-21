@@ -1,14 +1,10 @@
 # 溯澜 NDR（Sulan NDR）
 
-> **综合运维管理平台 · IOP** ｜ 官网：<https://www.iop-plat.cn/>
->
-> **IOP 综合运维管理平台**统一纳管网络设备、主机、数据库、虚拟化、网站与机房，提供拓扑、大屏、3D 机柜、AI 智能体、巡检、堡垒机与工单闭环，支持私有化部署。溯澜 NDR 是我们在网络安全可观测方向的开源实践；如需了解平台能力、预约演示或获取商业支持，请访问 [https://www.iop-plat.cn/](https://www.iop-plat.cn/)。
-
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
 
 **溯澜 NDR**（流量分析追踪威胁检测系统，Network Detection & Response）以旁路镜像方式接入核心交换或边界链路，围绕「**采集 → 解析 → 检测 → 关联 → 响应 → 运营**」构建闭环：全流量采集与协议解析、IDS/AV/行为异常/流量异常/IOC 情报/沙箱静态分析多引擎检测、事件与攻击链关联、全流量回溯与 PCAP 取证、响应处置、资产与日志融合、AI 研判、通知播报与分布式探针。
 
-单机一体化架构，默认无需 Redis、Celery、Elasticsearch 等外部组件；支持 openEuler 24.03 LTS（x86_64 / aarch64）一键部署与离线运行。
+单机一体化架构，默认无需 Redis、Celery、Elasticsearch 等外部组件；支持 openEuler 24.03 LTS（仅 x86_64）一键部署与离线运行。
 
 ## 目录
 
@@ -83,9 +79,9 @@
 - **Gitee Releases（主发布源，国内推荐）**：<https://gitee.com/mq5ip/sulan-ndr/releases>
 - **GitHub Releases**：<https://github.com/mq5ip/sulan-ndr/releases>
 
-发布物包含：中心节点 x86_64 / aarch64 离线包、合并离线包 `offline-all`、独立探针 x86_64 / aarch64 包，以及 `SHA256SUMS`。请先校验 SHA-256，再按[部署说明](docs/DEPLOYMENT.md)安装。
+发布物包含：中心节点 x86_64 离线包、合并离线包 `offline-all`（仅含 x86_64 载荷）、独立探针 x86_64 包，以及 `SHA256SUMS`。请先校验 SHA-256，再按[部署说明](docs/DEPLOYMENT.md)安装。
 
-正式 Release 共 8 个资产：上述 5 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `2.0.0`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
+正式 Release 共 6 个资产：上述 3 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `2.0.1`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
 
 ```bash
 # 以合并离线包为例（版本号与校验值以 Releases 页面为准）
@@ -136,9 +132,8 @@ npm run dev
 | Gitee（主发布源） | <https://gitee.com/mq5ip/sulan-ndr> | <https://gitee.com/mq5ip/sulan-ndr/releases> |
 | GitHub（镜像） | <https://github.com/mq5ip/sulan-ndr> | <https://github.com/mq5ip/sulan-ndr/releases> |
 
-- **官网 / 落地页（LP）**：<https://www.iop-plat.cn/>（综合运维管理平台，非 NDR 升级源，仅作展示与引流）
-- **版本号**：`VERSION`（当前 2.0.0）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
-- **v2.0.0 主要改进（大版本）**：中心节点存储切换为 PostgreSQL 16 + TimescaleDB（`flows/dns_records/tls_sessions/log_entries` 超表；原生部署/升级支持官方源准备、复用预装 PG≥16 与完整本地包目录）；新增带 Ed25519 验签的在线升级与系统升级页；针对真机约 100k pps 镜像接口与 71M flows 大库的 T5 验收失败完成 r15 数据面修复：独立事件处理子进程与异步应用识别注解落库、IDS contains 合并正则桶、应用指纹倒排索引、实时写端组提交（默认 64）与队列高/低水位背压、pcap 配额/保留批量删除、启动快照预热与慢刷新保护、`/health` 与 writer 加性诊断字段。真机热补丁 522s 配对验收 T5-01/02/04 PASS（event_bus dropped=0、writer shed_chunks=0、同进程不重启），T5-03 功能矩阵 80/80 通过（原始探针固定 2s 容差/导航 abort 的 50 FAIL 已逐项披露）；本机后端全量 QA 结果见 Releases 发布说明。**边界**：真机证据为对 r14 release 目录的源码热补丁验收，不是 2.0.0 签名离线包的 `install.sh upgrade` 覆盖升级；主机历史 pcap 被告警引用导致配额无法释放空间，过载时内核 socket 层丢弃不计入应用层计数丢失；真实防火墙设备 0/11（仅协议级）、动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）、探针仅 WSL2 等价 Linux 验证（离线窗口 5/6 成流）、导入证书后的独立监听进程重启握手、生产 SSL 解密及真实 TTS 供应商或物理发声未验证等既有边界仍适用。详见 Releases 发布说明及 docs/PERFORMANCE.md、docs/DEPLOYMENT.md、docs/OPERATIONS.md。
+- **版本号**：`VERSION`（当前 2.0.1）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
+- **v2.0.1 变更**：仅支持 x86_64 架构，移除 aarch64 wheelhouse、构建目标与发布包；Release 资产精简为 x86_64 中心包、x86_64 合并离线包 `offline-all` 与 x86_64 探针包（共 6 个资产）；发行包、发布说明与仓库文档移除官网链接。v2.0.0 引入 PostgreSQL 16 + TimescaleDB 存储、带 Ed25519 验签的在线升级与 r15 数据面修复：独立事件处理子进程、异步应用识别注解落库、IDS contains 合并正则桶、应用指纹倒排索引、实时写端组提交与队列高/低水位背压、pcap 配额/保留批量删除、启动快照预热与慢刷新保护。真机热补丁 522s 配对验收 T5-01/02/04 PASS（event_bus dropped=0、writer shed_chunks=0、同进程不重启），T5-03 功能矩阵 80/80 通过（原始探针固定 2s 容差/导航 abort 的 50 FAIL 已逐项披露）；本机后端全量 QA 结果见 Releases 发布说明。**边界**：真机证据为对 r14 release 目录的源码热补丁验收，不是 2.0.0/v2.0.1 签名离线包的 `install.sh upgrade` 覆盖升级；主机历史 pcap 被告警引用导致配额无法释放空间，过载时内核 socket 层丢弃不计入应用层计数丢失；真实防火墙设备 0/11（仅协议级）、动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）、探针仅 WSL2 等价 Linux 验证（离线窗口 5/6 成流）、导入证书后的独立监听进程重启握手、生产 SSL 解密及真实 TTS 供应商或物理发声未验证等既有边界仍适用。详见 Releases 发布说明及 docs/PERFORMANCE.md、docs/DEPLOYMENT.md、docs/OPERATIONS.md。
 - **在线升级**：Gitee Releases 作为中心升级源，支持内置升级源检查、Ed25519 签名校验、管理员确认与失败回滚；管理员也可在控制台「系统升级」页上传离线 ZIP 完成系统内升级（SHA-256 校验 + 二次确认 + 失败自动回滚）。受信公钥位于 `backend/app/domains/system/trusted_release_key.pub`；签名缺失或无效时在线升级按 fail-closed 拒绝（页面显示不可用），离线升级不受影响。签名、密钥托管与发布步骤见 [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)。
 - **本仓库结构**：
 
@@ -160,12 +155,12 @@ LICENSE      MPL-2.0 完整许可原文
 - **沙箱只做静态分析/模拟**，不执行恶意样本；系统不提供主动扫描、漏洞利用、口令爆破或串接阻断；
 - **能力诚实标注**：非 Linux 或缺少权限时的特权操作、AI 远程模型不可用、探针无法抓包等场景均显式降级并在 UI 标注，不伪造成功；
 - **凭据与数据**：仓库不包含数据库、密钥、证书私钥、用户数据、日志或真实主机配置；文档中的主机地址均为 RFC 5737 示例地址；
-- **未验证边界**：真实 Docker 守护进程构建/运行、真实 aarch64 硬件、真实第三方 IM/SMTP/远程 AI/防火墙 live 外联、公网 GeoIP 升级源等已知边界详见 [docs/QA_REPORT.md](docs/QA_REPORT.md) 与 [docs/DEPLOYMENT_VERIFICATION.md](docs/DEPLOYMENT_VERIFICATION.md)。
+- **未验证边界**：真实 Docker 守护进程构建/运行、真实第三方 IM/SMTP/远程 AI/防火墙 live 外联、公网 GeoIP 升级源等已知边界详见 [docs/QA_REPORT.md](docs/QA_REPORT.md) 与 [docs/DEPLOYMENT_VERIFICATION.md](docs/DEPLOYMENT_VERIFICATION.md)。
 
 ## 许可
 
-本项目以 **Mozilla Public License Version 2.0（MPL-2.0）** 发布。完整英文许可原文见 [LICENSE](LICENSE)；每个正式发布 ZIP（中心 x86_64 / aarch64 / offline-all，以及探针 x86_64 / aarch64）解压后的顶层目录均包含同一份 `LICENSE`，包内 `RELEASE.json` 标注 `"license": "MPL-2.0"`。许可协议官方说明：<https://www.mozilla.org/en-US/MPL/2.0/>。
+本项目以 **Mozilla Public License Version 2.0（MPL-2.0）** 发布。完整英文许可原文见 [LICENSE](LICENSE)；每个正式发布 ZIP（中心 x86_64、offline-all、探针 x86_64）解压后的顶层目录均包含同一份 `LICENSE`，包内 `RELEASE.json` 标注 `"license": "MPL-2.0"`。许可协议官方说明：<https://www.mozilla.org/en-US/MPL/2.0/>。
 
 ---
 
-<p align="center">溯澜 NDR · 以镜观流，以鉴断链 ｜ <a href="https://www.iop-plat.cn/">综合运维管理平台 IOP</a></p>
+<p align="center">溯澜 NDR · 以镜观流，以鉴断链</p>

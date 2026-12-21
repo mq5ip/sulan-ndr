@@ -172,7 +172,7 @@ def build_zip(path, version="1.0.1", build="1.0.1.t75test", arch="all", product=
     release = {
         "product": product, "package_format": package_format, "edition": edition,
         "arch": arch, "version": version, "build": build,
-        "wheelhouse_arches": "x86_64,aarch64", "license": license_id,
+        "wheelhouse_arches": "x86_64", "license": license_id,
     }
     files = {
         "RELEASE.json": json.dumps(release, ensure_ascii=False, indent=2) + "\n",

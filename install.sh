@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 溯澜 NDR 一键部署入口（install / upgrade / uninstall / status / restart / backup / restore / doctor）
-# 支持：openEuler 24.03 LTS（x86_64 / aarch64）、原生 systemd 模式（默认）与 Docker 模式、在线与离线安装。
+# 支持：openEuler 24.03 LTS（仅 x86_64）、原生 systemd 模式（默认）与 Docker 模式、在线与离线安装。
 # 运行 install.sh --help 查看完整用法；详细说明见 docs/DEPLOYMENT.md。
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
@@ -57,10 +57,10 @@ usage() {
   -h, --help             显示本帮助
 
 架构与离线说明：
-  * 自动按 uname -m 选择架构（x86_64 或 aarch64），并使用对应目录 deploy/wheelhouse/<arch>
+  * 仅支持 x86_64 架构，使用 deploy/wheelhouse/x86_64
     （CPython 3.11、Linux manylinux2014/glibc>=2.17 的 wheel）。Windows/macOS wheel 不能用于 Linux。
   * 离线安装要求目标机 python3 为 3.11（openEuler 24.03 LTS 自带 Python 3.11.6）；在线安装要求 >= 3.11。
-  * 离线包由 scripts/build-release.sh 生成 .zip（可分别产出 x86_64 / aarch64 包与合并 all 包，命名带版本号）；
+  * 离线包由 scripts/build-release.sh 生成 .zip（x86_64 中心包、x86_64 合并离线包 offline-all、x86_64 探针包，命名带版本号）；
     离线 wheelhouse 重建脚本：scripts/build-wheelhouse.sh。
   * 解压 .zip 需要 python3 的 zipfile 模块（openEuler 24.03 自带 Python 3.11）或 unzip 命令；
     安装器 --bundle 直接支持 .zip，未安装 unzip 时自动使用 python3 zipfile 安全解压，也兼容 .tar.gz。
@@ -270,7 +270,7 @@ NDRCTL_PATH="${SYSROOT}/usr/local/bin/ndrctl"
 
 ARCH="$(ndr_arch)"
 case "$ARCH" in
-  unsupported:*) die "不支持的 CPU 架构: ${ARCH#unsupported:}（仅支持 x86_64 与 aarch64）" 2 ;;
+  unsupported:*) die "不支持的 CPU 架构: ${ARCH#unsupported:}（仅支持 x86_64）" 2 ;;
 esac
 
 cleanup_staging() {
@@ -2030,7 +2030,7 @@ cmd_doctor() {
   else
     _doc_warn "操作系统: ${osname:-未知}（目标为 openEuler 24.03 LTS；其他系统未验证）"
   fi
-  _doc_ok "CPU 架构: $ARCH（支持 x86_64 / aarch64，已匹配 wheelhouse 架构目录）"
+  _doc_ok "CPU 架构: $ARCH（仅支持 x86_64，已匹配 wheelhouse 架构目录）"
   _doc_ok "部署模式: $MODE    安装目录: $INSTALL_HOME    数据目录: $DATA_DIR    证书目录: $CERTS_DIR"
 
   local rel_ver="" manifest_ver="$STATE_VERSION" env_build="" fver_json=""

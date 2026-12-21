@@ -14,20 +14,20 @@
 | `migrate.py` | 数据库兼容迁移（自动补建缺失表、为已有表补缺失列，事务内完成） |
 | `healthcheck.py` | 健康检查（HTTPS /api/v1/health + 版本校验），用于 Docker HEALTHCHECK 与 doctor |
 | `systemd/sulan-ndr.service.in` | systemd 单元模板（安装时替换路径/端口/用户后写入 /etc/systemd/system） |
-| `Dockerfile` | 运行镜像构建（Python 3.11；支持在线 pip 与离线 wheelhouse，按 TARGETARCH 自动选架构） |
+| `Dockerfile` | 运行镜像构建（Python 3.11；支持在线 pip 与离线 wheelhouse，仅支持 x86_64/amd64） |
 | `docker-compose.yml` | bridge 模式 compose（`ndr-center`：9443 与 5514/udp+tcp，data 与 certs 卷） |
 | `docker-compose.host.yml` | host 网络模式 compose（可选；NET_RAW/NET_ADMIN，直接监听主机端口，适合旁路实时采集） |
 | `docker-entrypoint.sh` | 容器入口（确保数据目录；证书缺失时尝试生成自签证书） |
 | `certs/` | TLS 证书目录（运行时生成，不提交；见 `certs/README.md`） |
-| `wheelhouse/{x86_64,aarch64}/` | Linux manylinux 离线 Python wheel（CPython 3.11；含 MANIFEST/SHA256SUMS 与校验脚本） |
+| `wheelhouse/x86_64/` | Linux manylinux x86_64 离线 Python wheel（CPython 3.11；含 MANIFEST/SHA256SUMS 与校验脚本；v2.0.1 起移除 aarch64） |
 | `tests/verify_deploy.sh` | 部署脚本隔离模拟验证（Windows/MSYS 与 Linux 均可运行；不连接真实 systemd/docker） |
 
-完整部署说明（双架构、双模式、离线包、升级回滚、备份恢复、卸载、验证记录与未验证边界）见
+完整部署说明（仅 x86_64、双模式、离线包、升级回滚、备份恢复、卸载、验证记录与未验证边界）见
 [`docs/POSTGRESQL_DEPLOYMENT.md`](../docs/POSTGRESQL_DEPLOYMENT.md) 与 [`docs/DEPLOYMENT.md`](../docs/DEPLOYMENT.md)。
 
 离线包与 wheelhouse 构建脚本位于仓库 `scripts/`：
 
-- `scripts/build-release.sh`：生成 `sulan-ndr-<版本>-linux-<arch>.tar.gz` 与合并包 `sulan-ndr-<版本>-offline-all.tar.gz`（附 SHA256SUMS）；`--docker` 可额外构建并导出镜像 tar。
-- `scripts/build-wheelhouse.sh`：按架构重新下载 Linux manylinux wheel 并校验（`--arch all|x86_64|aarch64`）。
+- `scripts/build-release.sh`：生成 `sulan-ndr-<版本>-linux-x86_64.zip`、`sulan-ndr-<版本>-offline-all.zip`、`sulan-probe-<版本>-linux-x86_64.zip`（附 SHA256SUMS）；`--docker` 可额外构建并导出 x86_64 镜像 tar。
+- `scripts/build-wheelhouse.sh`：下载 Linux manylinux x86_64 wheel 并校验（`--arch all|x86_64`）。
 
 > 边界说明：当前仓库在 Windows 开发机上完成脚本编写与隔离模拟验证，**尚未在真实 openEuler 24.03 LTS 主机或真实 Docker 守护进程上实测**；首次部署请按 `docs/DEPLOYMENT.md` 的「实机验收步骤」执行并关注 `ndrctl doctor`。

@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# 构建「溯澜 NDR」独立探针发布包（Linux / openEuler 24.03 LTS，x86_64 与 aarch64）
+# 构建「溯澜 NDR」独立探针发布包（Linux / openEuler 24.03 LTS，仅 x86_64）
 #
 # 产出（默认输出到仓库根 releases/ 或 --out 指定目录）：
 #   sulan-probe-<version>-linux-x86_64.zip
-#   sulan-probe-<version>-linux-aarch64.zip
 # 每个 ZIP 解压后顶层目录 sulan-probe-<version>/，内含 install-probe.sh、README.md、VERSION、LICENSE（MPL-2.0）、
 # RELEASE.json、requirements.txt/lock、backend/app、backend/probe、deploy/probe/ 与
-# wheelhouse/<arch>/（离线依赖，Python 3.11 cp311）。包内零 __pycache__/*.pyc。
+# wheelhouse/x86_64/（离线依赖，Python 3.11 cp311）。包内零 __pycache__/*.pyc。
 #
 # 用法：
-#   bash scripts/build-probe-release.sh [--arch all|x86_64|aarch64] [--out DIR] [--no-checksum]
+#   bash scripts/build-probe-release.sh [--arch all|x86_64] [--out DIR] [--no-checksum]
 #        [--build-id ID] [--build-time TIME] [--git-commit SHA]
 # 通常由 scripts/build-release.sh 调用（传入同一 build id，--no-checksum），探针包同时嵌入
 # 合并离线包的 probe/ 子目录并由中心 SHA256SUMS 统一校验。
@@ -52,9 +51,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$ARCH_ARG" in
-  all) ARCHES="x86_64 aarch64" ;;
-  x86_64|aarch64) ARCHES="$ARCH_ARG" ;;
-  *) die "--arch 仅支持 all / x86_64 / aarch64（当前: $ARCH_ARG）" 2 ;;
+  all|x86_64) ARCHES="x86_64" ;;
+  *) die "--arch 仅支持 all / x86_64（当前: $ARCH_ARG）；本版本仅支持 x86_64 架构" 2 ;;
 esac
 
 if [ -z "$PYTHON_BIN" ]; then

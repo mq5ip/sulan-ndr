@@ -33,7 +33,7 @@
 | 发行版家族 | 使用的官方源 / 安装物 |
 |---|---|
 | Debian / Ubuntu（ID `debian`、`ubuntu`） | PGDG APT `https://apt.postgresql.org/pub/repos/apt` 的 `<codename>-pgdg main`；TimescaleDB `https://packagecloud.io/timescale/timescaledb/{debian\|ubuntu}/<codename> main`；包 `postgresql-16`、`postgresql-client-16`、`timescaledb-2-postgresql-16` |
-| openEuler（`ID=openeuler`） | **显式按 EL9 x86_64/aarch64** 下载 `https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-<arch>/pgdg-redhat-repo-latest.noarch.rpm`；TimescaleDB baseurl `https://packagecloud.io/timescale/timescaledb/el/9/$basearch`。不依赖 openEuler 的 `$releasever`，不是猜成原生 openEuler 仓库 |
+| openEuler（`ID=openeuler`） | **显式按 EL9 x86_64（v2.0.1 起仅支持 x86_64，不再支持 aarch64）** 下载 `https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm`；TimescaleDB baseurl `https://packagecloud.io/timescale/timescaledb/el/9/$basearch`。不依赖 openEuler 的 `$releasever`，不是猜成原生 openEuler 仓库 |
 | RHEL/CentOS/Rocky/AlmaLinux/Oracle Linux（`rhel`/`centos`/`rocky`/`almalinux`/`ol`） | 按 `VERSION_ID` 主版本仅 EL8/EL9 明示官方 PGDG RPM/Timescale `el/<8\|9>/$basearch`；RPM 包 `postgresql16-server`、`postgresql16`、`postgresql16-contrib` 及匹配主版本的 `timescaledb-2-postgresql-<major>` |
 
 - APT：先确保 `ca-certificates/curl/gnupg/lsb-release`，用 HTTPS 下载 PGDG、Timescale 公钥；`gpg --show-keys --with-colons` 取首条 `pub` 后的指纹，与固定值逐个字符比对后 dearmor 写入 root 的 `/etc/apt/keyrings/sulan-{pgdg,timescale}.gpg`；源条目写 `signed-by=`，不写 `trusted=yes`、`--allow-unauthenticated` 或跳过签名。
@@ -121,7 +121,7 @@ python3 -B deploy/migrate_sqlite_to_pg.py --sqlite COPY --env-file ENV --dry-run
 
 | 现象 | 检查与处置 |
 |---|---|
-| openEuler 自动安装失败/退出码 1 | 读 `POSTGRES_INSTALL_FAILED` 上方包管理器输出尾部；确认 x86_64/aarch64 与 EL9 官方源网络/DNS/签名/依赖。不要重复猜仓库或手动伪造成功；改用完整本地 RPM 目录 `--pg-offline-dir`、`--mode docker` 或预装后 `--skip-postgres-install`。 |
+| openEuler 自动安装失败/退出码 1 | 读 `POSTGRES_INSTALL_FAILED` 上方包管理器输出尾部；确认 x86_64（仅 x86_64 受支持）与 EL9 官方源网络/DNS/签名/依赖。不要重复猜仓库或手动伪造成功；改用完整本地 RPM 目录 `--pg-offline-dir`、`--mode docker` 或预装后 `--skip-postgres-install`。 |
 | `缺少命令 …` / GPG 指纹不匹配 / 无 .deb/.rpm | 补齐系统工具/网络或校验官方公钥；拒绝启用软件源是安全边界，不用跳过验签。离线确认目录存在、包名齐全且包含全部依赖。 |
 | 已有 PostgreSQL 15 或非16数据目录 | 不降级/不覆盖；安装独立 PG16 实例/外部兼容库或升级由 DBA 规划，必要时显式跳过辅助安装。 |
 | 只检测到部分二进制/无法定位 config_file | 检查包管理器与服务状态；确认 postgres peer 通道实际服务的版本 ≥16、`SHOW config_file` 可读；多集群用独立实例/外部 URL，不强行迁移。 |
