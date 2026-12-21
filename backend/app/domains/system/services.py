@@ -62,7 +62,7 @@ SERVICE_DEFS: tuple[ServiceDef, ...] = (
     ServiceDef(
         "postgresql",
         "PostgreSQL 数据库",
-        "后台数据库服务（可选，SQLite 部署时不存在）",
+        "后台数据库服务（PostgreSQL）",
         "postgresql.service",
         True,
         True,

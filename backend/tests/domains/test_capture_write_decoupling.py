@@ -5,6 +5,7 @@ import threading
 import time
 
 from sqlalchemy.exc import OperationalError
+from psycopg.errors import DeadlockDetected
 
 from app.core import utcnow
 from app.domains.capture import live_capture, service as capture_service
@@ -13,7 +14,7 @@ from app.models import CaptureTask
 
 
 def _lock_error() -> OperationalError:
-    return OperationalError("INSERT INTO flows ...", {}, Exception("database is locked"))
+    return OperationalError("INSERT INTO flows ...", {}, DeadlockDetected("deadlock detected"))
 
 
 def _live_task(db_session) -> int:
@@ -217,15 +218,15 @@ def test_live_write_env_settings_are_clamped(monkeypatch):
     assert capture_service._live_write_drain_seconds() == 30.0
 
 
-def test_writer_waits_out_a_real_sqlite_write_lock_and_commits(db_session, monkeypatch):
-    """A second connection holds BEGIN IMMEDIATE: the real writer waits and commits."""
-    import sqlite3
+def test_writer_waits_out_a_real_row_lock_and_commits(db_session, monkeypatch):
+    """A second connection holds the capture_tasks row lock: the writer waits and commits."""
     from sqlalchemy import update
 
+    from tests.conftest import pg_connection
+
     task_id = _live_task(db_session)
-    db_path = db_session.get_bind().url.database
-    holder = sqlite3.connect(db_path, timeout=5.0, isolation_level=None, check_same_thread=False)
-    holder.execute("BEGIN IMMEDIATE")
+    holder = pg_connection(str(db_session.get_bind().url))
+    holder.execute("SELECT id FROM capture_tasks WHERE id = %s FOR UPDATE", (int(task_id),))
     state = {"calls": 0}
 
     def fake_process(db, task_obj, **kwargs):
@@ -244,7 +245,7 @@ def test_writer_waits_out_a_real_sqlite_write_lock_and_commits(db_session, monke
 
     def release_later():
         time.sleep(1.2)
-        holder.execute("ROLLBACK")
+        holder.rollback()
         released.set()
 
     timer = threading.Thread(target=release_later, daemon=True)

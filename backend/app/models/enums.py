@@ -1,7 +1,7 @@
 """Canonical string constants used by models and API contracts.
 
 Columns store these as plain VARCHAR values (never native DB enums) so the
-schema works identically on SQLite and PostgreSQL. Import from here instead of
+schema stays portable across PostgreSQL versions. Import from here instead of
 hard-coding literals in domain code.
 """
 from __future__ import annotations

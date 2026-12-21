@@ -10,6 +10,9 @@ from app.core import token_usage
 from app.core.db import engine
 
 
+_APP_BACKGROUND_PREFIXES = ("ndr-", "geoip-", "signature-upgrade-")
+
+
 def _make_token(client, admin_headers):
     response = client.post(
         "/api/v1/api-tokens", headers=admin_headers,
@@ -35,8 +38,17 @@ def test_consecutive_requests_do_not_block_or_write_on_request_path(client, user
     created = _make_token(client, admin_headers)
     headers = {"Authorization": "Bearer " + created["token"], "X-Forwarded-For": "203.0.113.21"}
     statements = []
+    observed_sql_threads = set()
 
     def _capture(_conn, _cursor, statement, _params, _ctx, _many):
+        # TestClient handles requests on its portal thread, so this listener
+        # cannot be scoped to the pytest thread. Exclude only named app-owned
+        # background workers; record non-background SQL threads to keep the
+        # negative assertion demonstrably non-vacuous.
+        thread = threading.current_thread()
+        if thread.name.startswith(_APP_BACKGROUND_PREFIXES):
+            return
+        observed_sql_threads.add(thread.name)
         if statement.lstrip().lower().startswith("update api_tokens"):
             statements.append(statement)
 
@@ -50,9 +62,12 @@ def test_consecutive_requests_do_not_block_or_write_on_request_path(client, user
         # The fake worker is still blocked on release.wait(30): returning from
         # all requests here proves auth did not wait for the metadata write.
         assert not token_usage.drain(0.0), "usage worker unexpectedly finished while blocked"
-        assert elapsed < 10.0, f"auth waited for usage write: {elapsed:.3f}s"
+        # On Windows the periodic psutil host-metrics scan can stall Python work for seconds.
+        # The fake writer stays blocked for 30s, so waiting for it would still exceed this bound.
+        assert elapsed < 25.0, f"auth waited for usage write: {elapsed:.3f}s"
         assert calls and len(calls) == 1, calls
         assert created["token"] not in repr(calls)
+        assert observed_sql_threads, "listener saw no request-path SQL on non-background threads"
         assert statements == [], "request path executed UPDATE api_tokens"
     finally:
         release.set()

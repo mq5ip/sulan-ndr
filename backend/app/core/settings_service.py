@@ -6,8 +6,10 @@ update_settings; the registry lives in app/domains/system/settings_registry.py.
 from __future__ import annotations
 
 import copy
+import contextvars
 import logging
 import os
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import select
@@ -22,6 +24,26 @@ from .time import to_iso, utcnow
 logger = logging.getLogger("ndr.settings")
 
 _UNSET = object()
+_SETTING_READS: contextvars.ContextVar[list[int] | None] = contextvars.ContextVar(
+    "ndr_setting_reads", default=None
+)
+
+
+@contextmanager
+def setting_read_scope():
+    """Count get_setting calls in the current task/batch, not process-wide."""
+    counter = [0]
+    token = _SETTING_READS.set(counter)
+    try:
+        yield counter
+    finally:
+        _SETTING_READS.reset(token)
+
+
+def _note_setting_read() -> None:
+    counter = _SETTING_READS.get()
+    if counter is not None:
+        counter[0] += 1
 
 
 # Dual gates: a privileged switch is effective only when BOTH the process
@@ -184,6 +206,7 @@ def ensure_defaults(db: Session) -> int:
 
 def get_setting(db: Session, key: str, default: Any = _UNSET) -> Any:
     """Return the effective value of a registered key (default if unset)."""
+    _note_setting_read()
     hidden_keys, _hidden_categories = _release_hidden()
     if key in hidden_keys:
         # Demo-only settings are unavailable in release even if a historical row exists.

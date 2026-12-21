@@ -1,8 +1,8 @@
 """UTC time helpers shared by every domain.
 
 The API contract (docs/API.md 1.3) requires ISO-8601 UTC timestamps ending in
-`Z`. SQLite drops timezone information so naive datetimes read from the
-database are treated as UTC.
+`Z`. PostgreSQL returns timezone-aware datetimes; any legacy naive value read
+from the database is still treated as UTC.
 """
 from __future__ import annotations
 

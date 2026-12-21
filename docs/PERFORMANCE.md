@@ -334,3 +334,160 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 - **其余回归**：同文件的 fake 用例更新为断言写线程让 `_process_task` 跳过分析并接收预计算结果；一次锁失败后两次持久化调用收到**同一个** `analysis` 对象、分析器仅调用 1 次、`lock_retries==1` 且不重复计数；持久化非锁异常仍将已分析计入再记为丢弃，使有效 overlay 归零。该文件 **4 passed, 2 warnings in 13.03s**，退出码 0。
 - **定向复验**：cwd `src/backend`，`PYTHONUTF8=1 PYTHONDONTWRITEBYTECODE=1 python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short`，范围 `tests/capture`（全目录）+`tests/domains/test_capture_progress_t21.py`/`test_capture_write_decoupling.py`/`test_background_write_isolation.py`/`test_analytics_lock_retry.py`/`test_capture.py`+`tests/soc/test_incidents.py`/`test_correlation.py`+`tests/core/test_events_alerts.py`/`test_health.py`/`test_bytecode_hygiene.py`：**365 passed, 2 warnings in 167.67s**，退出码 0；日志 `output/bench/t6-storage/t24-targeted.log`（2 warnings 为既有 Starlette/httpx 弃用与 logs/parser.py 转义提示）。本节点未重跑完整后端全量；t24 未在真机/36s 外部锁场景复跑，也未复测其它数据库方言。
 - **剩余边界**：overlay 仍是每块分析完成后一次性前进，不是逐包实时计数；分析本身在后台写线程同步执行，若单块 CPU 分析很长，该块完成前不会显示部分进度。写线程在等锁前已分析的数据仍占内存队列；长期持锁下队列满时沿用 t18 丢弃最旧块策略，overlay 扣除丢弃块，仍不是无丢失承诺。SQLite WAL 的只读短会话不等写者、保证的是单机单写者；其它方言未走该取舍。`flows_parsed` 仍不加 overlay，持久值才是重启后的唯一依据。
+
+## 14. t27 采集写线程组提交、WAL 维护与快照调度（2026-12-18）
+
+真机 v1.0.14 反馈：约 12k pps、80 块/s 的实时采集在 8s 内 0 条 flow 提交，WAL 增长到 7662MB，24H 快照长期 stale。本轮定位到三类放大：每块一次事务/提交、逐行 ORM 插入，以及长读窗口期间 WAL 无界增长；另加自适应快照调度。全部为后端内部实现与加性观测字段，无破坏性 API 变更。
+
+### 14.1 合成基准方法
+
+- 数据集：临时 SQLite WAL 库（真实 `_LiveChunkWriter`、真实 `_process_task`/`persist_analysis_bulk`、真实事件总线与订阅者）；每块 200 包 ≈ 20 条合成 flow（按真机约 10 包/流折算），含 http/meta 等真实字段与子行（DNS/TLS/文件为空）。用 `output/bench/t6-storage/bench27_writer.py` 以固定速率提交，patch 掉 `_pre_analyze_live_chunk`（返回合成 `AnalysisResult`）与 `_store_generated_pcap`，只测分析后到提交的写链路。
+- 环境：本机（Windows、Python 3.14、SQLite 3.50）与团队其它任务共享 CPU/磁盘；所有数字是**合成负载**，不代表真机 SLA；真机数据面验收结果见第 17 节。
+
+### 14.2 改动与逐语句成本
+
+| 语句/阶段 | 优化前 | 优化后 | 说明 |
+| --- | --- | --- | --- |
+| `INSERT INTO flows`（20 行/块） | ORM `add_all` ≈ 102ms/块 | Core executemany ≈ 3.0ms/块 | `insert(Flow).returning(id, sort_by_parameter_order=True)`；`None` 且有服务端默认值的列跳过不写；子行仍 ORM flush |
+| `COMMIT` | 每块一次 | 每 8 块一次（`NDR_CAPTURE_GROUP_CHUNKS`，默认 8，夹取 1–64） | 组提交：单 `BEGIN IMMEDIATE` 内每块一个 SAVEPOINT |
+| 计数器 | 每块 `UPDATE capture_tasks` + 每块 status 事件 | 每组一次 Core `UPDATE ... +delta` + 一次事件 | `set_committed_value` 保持 identity map，不触发 ORM flush |
+| SAVEPOINT/RELEASE | 每块两层（外层 + `persist_analysis_bulk`） | 每块一层 | 外层冗余 savepoint 移除；每条编译开销约 0.22ms，节省 ≈1.2ms/块 |
+| 事件负载 | 每块 20 个事件逐条构建 | 不变 | `build_event`/`_flow_payload`/`topic_for_event` 合计约 0.6ms/块 |
+
+缺陷修复：SQLAlchemy 对 SAVEPOINT 回滚也会触发 `after_rollback`，而 `core/events.py` 的 `_discard_pending_events` 会清空整个 PENDING_EVENTS_KEY 列表，导致组内某块失败时把**已成功块**待提交事件一并丢弃。现每块失败前快照并恢复该列表，只丢弃失败块自己的事件（回归见 `tests/core/test_events_batch_t27.py` 与写线程失败块用例）。
+
+### 14.3 吞吐结果（同机、共享负载）
+
+| 场景 | 提交速率 | 实测提交速率 | shed | dropped | 事件 | 备注 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 组提交前（仅批量插入） | 170 块/s | 42.0 块/s | 7167 | 0 | 60660 received，dropped 0 | 队列积压来自提交慢 |
+| 组提交后 20s 采样 | 200 块/s | 166 块/s | 679 | 0 | 66836 dispatched，dropped 0 | 短窗口峰值 |
+| 组提交后 60s 持续 | 150 块/s | 115.3 块/s | 1562 | 0 | 149817 dispatched，dropped 0 | 60s 内库增长到约 14.9 万 flow，容量回落到约 115–124 块/s；未达 150 目标 |
+| 组提交后 60s 真机上限 | 80 块/s | 79.9 块/s | **0** | 0 | 98668 dispatched，dropped 0 | 零丢弃；drain 0.3s，commit_ms_avg 21.6 |
+
+日志：`output/bench/t6-storage/t27-bench-60s.log`、`t27-bench-60s-80.log`。`ok:false` 只是脚本内置“≥150 块/s”自检，不是写入失败。诚实结论：20 条 flow/块的合成负载下稳定容量约 **115–166 块/s**（随共享机负载波动），60s 持续未达 150；真机实际 50–80 块/s 区间**零丢弃**已验证。剩余成本是不可再压的 20 行 × 约 17 个索引插入（≈3ms）、组提交 fsync（≈3–4.5ms/组）与每块事件负载构建。
+
+### 14.4 WAL 与快照调度
+
+- `app/core/wal.py`：新连接持久设置 `PRAGMA journal_size_limit`，`NDR_SQLITE_JOURNAL_SIZE_LIMIT` 默认 268435456（256MiB），夹取 1KiB–1GiB；后台维护线程每 `NDR_SQLITE_CHECKPOINT_INTERVAL_SECONDS`（默认 30s，0.25–3600）执行 PASSIVE checkpoint，只有 `busy=0` 才尝试 TRUNCATE，专用连接 50ms busy timeout；`NDR_SQLITE_CHECKPOINT=0` 可关。失败仅记录，不阻塞业务会话、不抛错。
+- `/health` 的 `components.database.wal` 为加性字段：`{supported, enabled, path?, wal_size, journal_size_limit, interval_seconds, checkpoint:{last_attempt_at,last_checkpoint_at,last_success_at,last_mode,last_busy,log_frames,checkpointed_frames,last_error,attempts,successes,failures,truncate_attempts}}`。
+- `long_snapshots.py`：记录每个 key 最近成功/失败构建耗时；`min_refresh_for(key)=max(env, duration×factor)`、`cooldown_for(key)=max(env, failed_duration×factor)`，`NDR_DASHBOARD_SNAPSHOT_REFRESH_FACTOR` 默认 1.0（1.0–10.0），显式 0 禁用；构建仍全局串行（`concurrency=1`），失败冷却避免重建风暴。`snapshot_stale=true` 只在返回**旧**快照时出现，新快照不写该键。
+- `/health` 的 `components.event_bus` 保留原订阅者并新增批量消费统计：`batch_subscribers, batches, high_water, failed, last_error, queue_capacity, max_batch`，连同 `queued/published/dispatched/dropped` 与 `queue_depth`。
+
+### 14.5 回归与边界
+
+- 定向回归：`tests/core/test_events_batch_t27.py`、`tests/core/test_snapshot_schedule_t27.py`、`tests/core/test_wal_t27.py`、`tests/domains/test_capture_batch_persist_t27.py`、`tests/domains/test_capture_progress_t21.py`、`tests/domains/test_capture_write_decoupling.py` → 合计 **15 passed, 2 warnings**（写线程相关三文件 15 passed / 35.56s，退出码 0）；全部 `python -B`，无 skip/xfail。
+- 综合定向（含 `tests/capture`、`tests/core/test_events_alerts.py`/`test_health.py`、`tests/soc/test_dashboards.py`、`tests/core/test_dashboard_long_snapshots.py`）：**384 passed, 2 warnings in 290.18s**，退出码 0；日志 `output/bench/t6-storage/t27-final-targeted.log`（2 warnings 为既有 Starlette/httpx 弃用与 logs/parser.py 转义提示）。
+- 边界：未在真机复跑 12k pps / WAL 7662MB 场景；未验证 TimescaleDB/PostgreSQL 路径（后续 t31/t32）；合成 flow 不含真实 DNS/TLS/文件还原与 PCAP 落盘成本；组提交意味着进程崩溃时最多丢一组提交前数据（内存队列语义不变，队列满仍按 t18 丢弃最旧块并计数）；`commit_ms_*` 是含等待写锁与组内所有块的墙钟时间，不是纯 fsync 时间。
+
+## 15. t31 后端迁移到 PostgreSQL（psycopg 3，2026-12-18）
+
+用户需求把存储从 SQLite 迁到 PostgreSQL + TimescaleDB；TimescaleDB 的 hypertable/压缩/保留策略由 t32 单独落地。t31 只做关系型后端与回归：移除 SQLite 运行路径，不新增业务表/列，不改版本、不发布，依赖清单/wheelhouse/安装部署与旧库数据迁移工具属 t33。
+
+### 15.1 配置、驱动与边界
+
+- 连接：`DATABASE_URL` 优先于 `NDR_DATABASE_URL`（同一 AliasChoices）；都未设置时由 `NDR_PG_HOST`（默认 127.0.0.1）/`NDR_PG_PORT`（5432）/`NDR_PG_USER`（postgres）/`NDR_PG_PASSWORD`（空）/`NDR_PG_DB`（sulan_ndr）经 `quote()` 拼出 `postgresql+psycopg://...`。显式 `sqlite://`、`sqlite+pysqlite://`、`sqlite+aiosqlite://` URL 在 `Settings.model_post_init` 直接抛 `ValueError`，没有静默回退。新增回归 `tests/core/test_pg_only_config.py`（4 passed, 0.49s）覆盖拒绝 SQLite、NDR_PG_* 默认值与凭据转义、显式 URL 优先。
+- 引擎：`app/core/db.py` 只建 psycopg 3 连接池（pre-ping），`is_locked_error` 识别 PG serialization_failure 40001、deadlock_detected 40P01、lock_not_available 55P03；旧的 SQLite `PRAGMA`/WAL 后台线程随 `app/core/wal.py` 与 `tests/core/test_wal_t27.py` 删除；`/health components.database` 改为 `dialect/driver=postgresql/psycopg`，不再有 `wal` 对象（t27 的 SQLite WAL 字段为历史口径）。
+- 扫描结果：`grep -R sqlite src/backend/app` 只剩配置拒绝分支与"上传文件头识别"（`SQLite format 3` 魔数，用于还原文件类型展示），无 SQLite 方言 SQL。
+- 本地验证环境：Windows、Python 3.14.3、PostgreSQL 16.2（便携 pgserver 目录，监听 127.0.0.1:55432，trust）、psycopg 3.3.10。未安装 TimescaleDB 扩展，测试全程 `NDR_TSDB_ENABLED=0`。`tests/conftest.py` 默认连接共享的 `sulan_ndr_test` 库（可由 `NDR_TEST_DATABASE_URL` 指向另一个具体数据库），每个浏览器/API 用例通过 `TRUNCATE ... RESTART IDENTITY CASCADE` 清表；迁移类用例使用 `pg_database_url` fixture 创建并删除独立临时库。并行运行 pytest 时应各自指定不同的 `NDR_TEST_DATABASE_URL`，否则会因 `TRUNCATE` 等锁超时。本轮首轮全量在 TTS 段出现 13 个 setup LockNotAvailable：根因是 `tests/domains/test_tts.py` 写 `raw = SessionLocal().get(...)` 后误关了另一个 `SessionLocal()`，前一个连接及其事务一直未归还；t31 改为同一 session 在 `finally` 关闭（是测试代码缺陷，不是产品连接泄漏，也不是单纯并发干扰）。测试不读写部署/生产库。
+- 不是"只换连接串"：迁移中暴露并修复了以下 PG 语义差异（15.2）。迁移前 SQLite 数据不会自动搬运；无 SQLite 兼容双跑模式。
+
+### 15.2 方言差异修复与证据
+
+| 位置 | SQLite 时代假设 | PostgreSQL 下观察到的问题 | 修复与回归 |
+| --- | --- | --- | --- |
+| `dashboards/service.py::_bucket_sql_expr` | `CAST(... AS INTEGER)` 截断 | PG 的 numeric→integer 是四舍五入：`24h` 中落在某小时后半段的告警被推到下一桶，最后一个桶被 `bucket < n` 过滤（seed 测试 `sum(alerts)=2!=3`） | 先减窗口起点再 `floor(epoch/step)`；dashboards 回归恢复 3/3 |
+| `dashboards/service.py::_db_stamp` | `UNION ALL` 混用 `max(alerts.id)` int 与 `max(probe_nodes.node_id)` text，SQLite 可容忍 | `DatatypeMismatch: UNION types integer and text cannot be matched`，异常被兜底吞掉后数据版本戳恒定，缓存 TTL 内新增告警不失效（断言 `alerts_total 4` 得 3） | 各分支在 `max()` **之后** `cast(..., String)`（先转文本再取 max 会让 id 按字典序）；缓存失效恢复 |
+| `capture/batch_persist.py` | 批量 Core `INSERT`/lastrowid | 多行插入需要显式主键规避 RETURNING 的排序限制 | `nextval(pg_get_serial_sequence('flows','id'))` 预分配 id 后再批量插入；组提交 + 每块 SAVEPOINT 保留 |
+| `capture/service.py` 写锁 | `BEGIN IMMEDIATE` 是库级单写者 | 语义依赖 SQLite 文件锁 | 写线程对同一任务的 `capture_tasks` 行 `SELECT ... FOR UPDATE`，同任务仍串行，不同任务不再被库级锁绑死；t27 组提交/丢块计数不变 |
+| `detection/service.py::identify_apps`、`distributed/service.py::_merge_flow` | `json_set` 整列读写可能覆盖并发键 | 仅换连接后仍是"读-改-整列写"，`app_identification` 与 `extra` 并发互相覆盖 | 改为 JSONB 的键级原子合并（`merge_jsonb_columns` / `||`），保留双方键；已有 stale-session 并发回归 |
+| 覆盖索引下推 SQL（geo/topology/traffic） | SQL 文本内 `INDEXED BY ix_...` 强制走索引 | PG 无此 hint，留存会直接语法错误；planner 会在多个覆盖索引间自选 | 移除 hint 与文本断言；`test_dashboard_query_pushdown.py` 改为检查覆盖索引仍在模型/目录中、SQL 不含 `INDEXED BY`、8 条聚合 + 1 条 IN 查询的语句数不变；fallback 用 monkeypatch `_traffic_pushdown` 抛 `OperationalError` 验证回退 Python 流式路径结果一致。300 行 scratch 实测 `enable_seqscan/bitmapscan=off` 下 PG 对 8 条查询均选 Index Only Scan（kpi/protocol/direction/timeline 用 `ix_flows_topology_cover`，app 用 `ix_flows_start_app`，ports/conversations/assets 用 `ix_flows_traffic_cover`）——这是 planner 选择，不是固定单索引承诺。 |
+
+补充 PG 严格类型暴露并已修的列/参数：`alerts.rule_id` Integer→String(64)（IDS `alert_kwargs` 把数字 id 转十进制字符串；`/alerts?q=` 的 ILIKE、`incident` 关联和分布式探针字符串 id 都用文本）；`broadcasts.duration_seconds` Integer→Float（7.5 秒不被舍为 8）；`notification_deliveries/broadcasts.ref_id` 保持 String(64)，通知路由与 service 的整型入参在比较/赋值前转 str，避免 PG `character varying = integer`。`capture/batch_persist.py::persist_analysis_bulk` 恢复 `attr_values` 名单并使其与预分配 id 的 `SimpleNamespace` 一一配对（此前异常被吞导致批量 id 为 None 的测试失败）。
+
+### 15.3 测试结果与未验证边界
+
+- 初始 PG smoke：18 failed → 修模型/SQL/测试的 PG 方言问题；第二轮 53 项中 51 passed / 2 failed（log `t31-smoke2.log`），两失败即上表的 bucket 取整与 `_db_stamp` UNION 类型。修复后 `tests/soc/test_dashboards.py` + `tests/core/test_dashboard_query_pushdown.py` → **18 passed, 2 warnings in 42.19s**（`python -B`，退出码 0）；`tests/core/test_pg_only_config.py` → **4 passed**。warning 为既有 Starlette/httpx 弃用与 `app/domains/logs/parser.py:905` SyntaxWarning。
+- 全量后端：见 15.4（最终口径）。历史 SQLite 基准（§9、§12、§13、§14 带宽/吞吐数字）仍可追溯，但**不能**当作 PostgreSQL 的运行基线。
+- 未验证/不做承诺：未在真实主机或 700 万行数据上测 PG 的 24h geo/topology/traffic 延迟与查询计划，未做 PG 的吞吐压测；未安装/验证 TimescaleDB 扩展（t32）；旧 SQLite→PG 的数据搬迁与类型转换由 t33 迁移工具负责（其独立实测与复验见 t33 证据，不在 t31 执行）；未验证远程/生产网络下的连接池与 TLS 参数。真机/独立验收仍待完成。
+
+### 15.4 修复后全量回归（最终口径，2026-12-18 20:40）
+
+- 第一次全量（`t31-full.log`）暴露 **24 failed / 1326 passed / 33 deselected / 3 warnings / 13 errors**，全部收敛后重跑。根因不是放宽断言：① `detection/service.py`、`distributed/service.py` 调用了 `merge_jsonb_columns` 但缺 import（NameError）；② 3 个后台锁隔离测试的假异常仍用 SQLite 的 `"database is locked"` 文本，PG 下改用 psycopg `DeadlockDetected`，保留重试路径；③ 旧表兼容测试把 `0/1` 整型绑定给 `capture_tasks.is_simulated boolean`，改绑 `bool`；④ `capture/batch_persist.py::persist_analysis_bulk` 缺 `attr_values` 导致被吞异常/批量 id 为 None；⑤ PG 严格类型：`alerts.rule_id` 改 String(64)、`broadcasts.duration_seconds` 改 Float，通知 `ref_id` 整型入参转 str，IDS `alert_kwargs` 的 `rule_id` 输出字符串；⑥ `tests/domains/test_tts.py` 的 13 个 setup `LockNotAvailable` 是测试误关另一个 `SessionLocal()` 泄漏连接/事务，改为同一 session `finally` 关闭（测试缺陷，不是产品连接泄漏）。
+- 定向证据：`tests/domains/test_tts.py` → **83 passed, 2 warnings in 165.67s**，EXIT=0（`t31-tts-fixed.log`）；修复后测试集合的前 128 个连续通过覆盖 capture health、app_signatures、distributed、background_write_isolation、batch_persist、capture_progress/write_decoupling、notifications broadcasts/routing、alerts（`t31-targeted-fixed.log` 的 TTS 段是修 TTS 泄漏之前的旧跑，不作为最终全量）；`tests/soc/test_dashboards.py` + `tests/core/test_dashboard_query_pushdown.py` → **18 passed**；`tests/core/test_pg_only_config.py` → **4 passed**。
+- 最终全量（本地 PostgreSQL 16.2，普通 PG、无 TimescaleDB，conftest 置 `NDR_TSDB_ENABLED=0`；显式 `NDR_TEST_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:55432/sulan_ndr_t31_full`，`python -B -m pytest -o addopts="" -q -p no:cacheprovider --tb=short`，wrapper `output/bench/t6-storage/run_pytest_target.py`）：**1367 passed, 33 deselected, 3 warnings in 2725.56s (45:25)**，wrapper `EXIT=0 elapsed_s=2732.0`，stderr 0 字节；日志 `output/bench/t6-storage/t31-full-fixed.log`（无 Bearer 凭据匹配）。3 warnings 为既有 Starlette/httpx 弃用、`logs/parser.py:905` `\S` SyntaxWarning、离线升级测试 zip 重名 UserWarning，不是失败；33 deselected 是项目原有 pytest 标记选择，不是新增 skip/xfail。
+- 收口边界：通过的是本机单进程 PostgreSQL 测试，不冒充实机/700 万行/多 worker/TimescaleDB 验收；t32 负责 hypertable/压缩/保留，t33 负责部署依赖与 SQLite→PG 迁移。类型对齐已由 backend-system 在 t33 迁移 converter 中落实（String 精确十进制/UFT-8、Float，t33 报 66 deploy tests passed；t41 复验 PASS），t31 未重复执行 t33 的测试。真机仍需独立复验。
+
+## 16. t32 TimescaleDB 集成（配置 / DDL / 压缩保留 / 兼容，2026-12-18）
+
+> 承接 `15（t31 已把后端迁到 PostgreSQL 16 + psycopg 3）。t32 在同一个库里接入 TimescaleDB：启动时幂等把 4 张遥测大表转为 hypertable，注册压缩与可选保留策略，并暴露只读状态。**本节只记录已实际取得的测试证据，不包含 TimescaleDB 基准数字**：本地只有普通 PostgreSQL 16.2（无 timescaledb 扩展），真实扩展路径未验证（见 16.5）。
+
+### 16.1 配置默认值与启动顺序
+
+| 环境变量 | 默认 | 合法范围 | 说明 |
+|---|---|---|---|
+| `NDR_TSDB_ENABLED` | `1`（true） | bool | 生产必须 1；开启时缺扩展/DDL 失败使启动 fail fast，不静默回退普通表；无扩展的普通 PG 测试/开发库显式设 `0`（`ensure_tsdb` 纯 noop） |
+| `NDR_TSDB_CHUNK_DAYS` | `1` | 1–3650 | 四表共用 `chunk_time_interval => INTERVAL 'N days'` |
+| `NDR_TSDB_COMPRESS_AFTER_DAYS` | `7` | 0–3650 | >0 设置压缩并注册 `add_compression_policy(compress_after => INTERVAL 'N days')`；0 移除压缩策略（不清已有压缩选项） |
+| `NDR_TSDB_RETENTION_DAYS` | `0`（关闭） | 0–36500 | 0 `remove_retention_policy(if_exists => TRUE)`；>0 `add_retention_policy(drop_after => INTERVAL 'N days')` |
+
+`init_db` 顺序变为：`Base.metadata.create_all` → `_ensure_schema_compat()`（t31 既有补列/性能索引）→ `ensure_tsdb(engine)` → 默认设置/管理员 seed。`ensure_tsdb` 在一个 `engine.begin()` 事务内：`CREATE EXTENSION IF NOT EXISTS timescaledb` → 逐表删会被 Timescale 拒绝的约束 → `create_hypertable(...)` → `CREATE INDEX IF NOT EXISTS` → 校验/设置压缩 → 应用压缩/保留策略。任何一步异常包装为 `RuntimeError("TimescaleDB initialization failed (t32)...")` 并向上抛出（原始异常仅以 `from exc` 保留在进程内，日志只记类名，不输出 DSN/口令），启动失败；开启成功的日志含 extversion 与四个配置值。关闭时在开事务前返回，不发任何 DDL。
+
+### 16.2 Hypertable、索引与约束兼容
+
+| 表 | 分区列（非空） | `segmentby` | `orderby` | t32 非唯一索引 |
+|---|---|---|---|---|
+| `flows` | `start_time` | `protocol, direction` | `start_time DESC, id DESC` | `ix_tsdb_flows_id_start_time(id, start_time)` |
+| `dns_records` | `query_time` | `query_type, response_code` | `query_time DESC, id DESC` | `ix_tsdb_dns_records_id_query_time(id, query_time)` |
+| `tls_sessions` | `created_at`（摄入时间；`handshake_time` 可空） | `tls_version` | `created_at DESC, id DESC` | `ix_tsdb_tls_sessions_id_created_at(id, created_at)`、`ix_tsdb_tls_sessions_created_at_id(created_at, id)` |
+| `log_entries` | `event_time` | `severity, log_type` | `event_time DESC, id DESC` | `ix_tsdb_log_entries_id_event_time(id, event_time)` |
+
+- **DDL**：`create_hypertable(CAST(:relation AS regclass), CAST(:time_column AS name), chunk_time_interval => INTERVAL '1 days', if_not_exists => TRUE, migrate_data => TRUE)`（实际天数为 `NDR_TSDB_CHUNK_DAYS`）；`migrate_data => TRUE` 要求把已有普通表数据迁入 chunk。再次启动 `if_not_exists` 使转换 no-op，仍会重跑删约束/建索引/策略（幂等）。
+- **约束取舍（有意偏离“含分区列的复合唯一索引”）**：Timescale 的唯一约束/主键必须含分区列。`ensure_tsdb` 在转换前从 `pg_constraint`（`contype IN ('p','f')`，约束属于该表或外键引用该表，按 `contype` 先外键后主键）读出并 `DROP CONSTRAINT IF EXISTS`。在本地普通 PG16 上对 `Base.metadata.create_all` 建出的 schema 实测共 8 条：`flows_pkey`、`dns_records_pkey`、`tls_sessions_pkey`、`log_entries_pkey` 4 个单列主键；`dns_records_flow_id_fkey`、`tls_sessions_flow_id_fkey`、`recovered_files_flow_id_fkey`（普通表 `recovered_files` 也引用 `flows`）、`log_entries_source_id_fkey` 4 个外键。`flow_id`/`source_id` 保留为普通可空列，既有索引（`ix_dns_records_flow_id`、`ix_tls_sessions_flow_id`、`ix_recovered_files_flow_id`、`ix_log_entries_source_id`）保留；没有建 `UNIQUE(id, 分区列)`，数据库不再强制 `id` 唯一（由 sequence 与应用写入保证），也未见 `ON CONFLICT` 用法。
+- **ORM/批量写入兼容**：模型仍声明 `id` 主键与 `ForeignKey`（映射/查询用）；DB 级约束删除后 `session.get(Flow, id)`、`db.get`、ORM `add`/`flush`/`update`、关系加载与 `order_by(start_time.desc(), id.desc())` 保持原 SQL。实测 `pg_get_serial_sequence('flows','id')` 仍非空。`capture/batch_persist.py` 的 `SELECT nextval(pg_get_serial_sequence('flows','id')) FROM generate_series(...)` 预分配 + `insert(Flow.__table__)` Core executemany 显式带 `id` 的路径未改代码；真实普通 PG 契约测试模拟了两行批量写入并按 id 查回。其余常用查询（时间窗、geo/topology/traffic 聚合、search 分页、dns/tls/log、聚合 `GROUP BY`、倒序 `LIMIT`）在 t32 未改 SQL；本地全量测试（`NDR_TSDB_ENABLED=0`、普通表）覆盖其功能等价，真实 hypertable 上执行/执行计划未验证。
+- **应用层引用完整性**：去掉 FK 后，`capture/service.py::run_retention` 先 `UPDATE` 子表（`dns_records`/`tls_sessions`/`recovered_files`）`flow_id=NULL` 再批量 `DELETE flows`；`logs/service.py` 删日志源先 `DELETE log_entries WHERE source_id=...` 再删 `log_sources`，日志保留按 `event_time` 删除。绕过服务直接删 `flows`/`log_sources` 可能留下孤儿引用（已披露限制）。外键原本也不会自动删历史子表记录，行为语义保留。
+- **hypertable 兼容性测试文字断言**：`tests/core/test_tsdb.py` 对上述 SQL/索引/策略做文本与参数断言（伪连接/记录 SQL），`tests/core/test_tsdb_pg.py` 在 `pg_database_url` 临时库上对真实 `pg_constraint`/`pg_indexes` 做约束替换、索引列序与非 UNIQUE 验证（详 16.4）。
+
+### 16.3 压缩 / 保留策略与运维边界
+
+- **压缩**：`compress_after_days>0` 时，若 `timescaledb_information.hypertables` 显示该表未启用压缩（或表不在目录中即失败），执行 `ALTER TABLE "schema"."table" SET (timescaledb.compress, timescaledb.compress_segmentby = '…', timescaledb.compress_orderby = '…')` 再 `SELECT add_compression_policy(CAST(:relation AS regclass), compress_after => INTERVAL 'N days', if_not_exists => TRUE)`；默认 7 天 → 预期 4 个压缩 job（由 Timescale 后台调度）。若已启用压缩则不重复 ALTER（保留既有表级设置）。`compress_after_days=0` 不发 ALTER，执行 `remove_compression_policy(..., if_exists => TRUE)`；不会解压已压缩 chunk。
+- **保留**：默认 `retention_days=0` → `remove_retention_policy(CAST(:relation AS regclass), if_exists => TRUE)`，无数据库级保留 job；>0 → `add_retention_policy(..., drop_after => INTERVAL 'N days', if_not_exists => TRUE)`（Timescale job 按 chunk 删除超龄数据）。应用层保留清理仍独立运行，两者并存；数据库级 retention 会按整 chunk 删除，边界 chunk 内未超龄行也可能被删，启用前须确认业务保留目标。
+- **配置变更边界**：策略调用用 `if_not_exists => TRUE`/`if_exists => TRUE` 保证幂等，但**不会** `alter_job` 或 `set_chunk_time_interval`。修改 chunk 天数、压缩阈值或 segmentby 后，既有 hypertable/压缩选项/job 不会随重启自动更新；需运维按部署文档确认并手工调整（未在真实扩展上实测）。重复启动不 `DROP TABLE`、不清数据。
+- **`NDR_TSDB_ENABLED=0` 不是回滚**：只跳过应用启动 DDL；已转换的 hypertable 与后台压缩/保留 job 仍在数据库里运行；删除 retention 策略不恢复已删数据。上线/关闭前按 `POSTGRESQL_DEPLOYMENT.md` 备份。
+
+### 16.4 本地证据与结果
+
+环境：Windows、Python 3.14.3、PostgreSQL 16.2（127.0.0.1:55432，trust）、psycopg 3.3.10，**无 timescaledb 扩展**（`pg_available_extensions` 只有 plpgsql）。所有命令设 `NDR_TSDB_ENABLED=0`、`PYTHONDONTWRITEBYTECODE=1`、`python -B`；日志位于 `output/bench/t6-storage/`。
+
+| 检查 | 命令 | 结果 | 日志 |
+|---|---|---|---|
+| TSDB 定向：配置/目录/SQL 文本/策略/`ensure_tsdb`/状态/`/health`/`/system/info` | `python -B -m pytest tests/core/test_tsdb.py -o addopts='' -q -p no:cacheprovider --tb=short` | **26 passed, 2 warnings, 14.37s**, exit 0 | `t32-tsdb-targeted.log` |
+| 真实普通 PG16 契约测试（不 skip；`pg_database_url` 临时库） | `python -B -m pytest tests/core/test_tsdb_pg.py -o addopts='' -q -p no:cacheprovider --tb=short` | **1 passed, 2 warnings, 2.14s**, exit 0 | `t32-tsdb-pg-targeted.log` |
+| 受影响批：test_tsdb、test_tsdb_pg、test_health、test_perf_indexes、test_perf_improvements、test_settings_env_gates、test_pg_only_config、test_system_info_geoip、test_system_capabilities | `python -B -m pytest <9 files> -o addopts='' -q -p no:cacheprovider --tb=short` | **70 passed, 2 warnings, 72.98s**, exit 0 | `t32-affected.log` |
+| 后端全量（普通 PG16，`NDR_TSDB_ENABLED=0`、`PYTHONUTF8=1`；新建隔离空库 `sulan_ndr_t32_full`，`NDR_TEST_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:55432/sulan_ndr_t32_full`） | `python -B ../../output/bench/t6-storage/run_pytest_target.py`（wrapper 内 `-o addopts='' -q -p no:cacheprovider --tb=short`） | **1 failed, 1393 passed, 33 deselected, 3 warnings, 2642.44s (0:44:02)**，exit 1（唯一失败为测试端口 helper，见下；不是 t32 回归） | `t32-full.log` |
+
+- **测试库状态说明（失败归属）**：本轮首次全量误在长期共享的 `sulan_ndr_test`（`Tee-Object` 日志，默认 `NDR_TSDB_ENABLED=0`）上启动，约前 216 条中 21 条 F，于 15% 附近中止并保留日志 `t32-full-shared-db-attempt.log`。抽查复现 `tests/ai/test_ai_chat.py::test_remote_chat_success_payload_auth_and_context_privacy`（`t32-shared-db-failure-probe.log`）显示 `alerts.rule_id` 在该库仍是 `integer`，而 t31 修复后的 ORM 已为 `varchar(64)`，插入报 `DatatypeMismatch`——这是旧共享库未随 `create_all` 更新列类型的 schema 漂移，不是 t32 代码回归。随后按 t31 最终口径改为新建独立空库 `sulan_ndr_t32_full`（`NDR_TEST_DATABASE_URL` 指向它）重跑；上表“后端全量”只填这次隔离库的最终结果，其日志为被中止共享库日志的另存，未删除任何旧证据。
+- **全量唯一失败（如实记录，不改写成通过）与 helper 修复**：隔离空库全量中唯一失败是 `tests/logs/test_sources.py::test_udp_and_tcp_can_share_same_port`（第 244 行调用 `_free_udp_tcp_port` 抛 `RuntimeError("no loopback port bindable for both UDP and TCP")`）；该用例同库孤立复测 **1 passed, 2 warnings, 18.31s, exit 0**（`t32-port-failure-retest.log`）。根因在测试私有端口选择 helper，不在 t32 代码或数据库：旧 helper 只做至多 128 次 `udp.bind(("127.0.0.1", 0))` 取系统临时端口再尝试 `tcp.bind(("127.0.0.1", port))`。`netsh int ipv4 show dynamicport tcp/udp` 显示本机 TCP/UDP 动态段均为 49152–65535（16384 个）；全量尾段该池被占用/排除时 UDP 临时分配会连续给出 TCP 不可绑的端口。受控探针 `t32_port_helper_probe.py`（`t32-port-helper-probe.log`，首轮崩溃日志保留 `t32-port-helper-probe-run1.log`）实测：空闲时旧 helper 5/5 一次成功；占住 4000 个临时 TCP 端口后旧 helper 6/6 在 128 次内耗尽并失败；占 8000 个时 1/6 失败、12000 个时 3/6 失败（耗时/失败样本见日志）。这支持“动态端口池压力下 UDP bind(0) 反复撞上 TCP 已占/排除端口”的根因判断；无法回看失败瞬间的端口快照，故归属结论基于复现实验而非当时监控。
+- **修复范围仅 `src/backend/tests/logs/test_sources.py::_free_udp_tcp_port`（及模块顶部 `import random`）**：不再依赖 UDP bind(0) 临时端口，改为随机洗牌扫描 20000–60000 普通非特权端口；每个候选必须 UDP 与 TCP 在 `127.0.0.1` 同一数值端口都 bind 成功才返回（仍同时持有两 socket 验证，失败逐个关闭），全部失败以最后一个 `OSError` 为 `__cause__` 抛原 `RuntimeError`。原测试断言（UDP/TCP 可共享同数值端口、同传输重复端口 409 `port_in_use`）与 helper 双绑定判据未改，无 skip/xfail。压测 `t32_port_helper_stress.py`（`t32-port-helper-stress.log`）：直接加载实际 helper 连续调用——空闲 300/300 成功（2.63s，unique 299），占住 8000 个临时 TCP 端口时 50/50 成功（0.914s），占住 12000 个时 50/50 成功（1.017s），释放后 100/100（1.858s）；合计 500/500，且每次另行复核返回端口可同时 UDP+TCP 双绑定。该测试文件回归 **12 passed, 2 warnings, 43.13s, exit 0**（`t32-logs-sources-fixed.log`）。**修复后未重跑 44 分钟全量**：全量复核交 t2 分片 runner 在新库执行，作为最终门槛；此节保留 t1 实际全量 1 failed 的原始记录。
+- 两个既有 warning：Starlette/httpx `DeprecationWarning` 与 `app/domains/logs/parser.py:905` 的 `SyntaxWarning`（无效转义），不是失败。t32 未新增 skip/xfail/删弱断言。t31 全量基线（1367 passed, 33 deselected, 3 warnings, 2725.56s，`t31-full-fixed.log`）仅作对照，本轮全量结果见上表与任务 t1 交付。
+- `tests/core/test_tsdb.py` 26 条覆盖：settings 默认/环境别名/布尔文本与范围；hypertable 目录；`create_hypertable` 幂等/migrate 参数；压缩设置；替换索引非唯一且含分区列；策略阈值与 0 关闭/移除；`ensure_tsdb` disabled noop、全量转换两次幂等、0 压缩不发 ALTER、已压缩保持设置、缺扩展/未注册版本 fail fast、中途异常包装；`tsdb_status` disabled/ok/degraded/error/extension_installable/探针不泄密；`/health` 与 `/system/info` 同形 tsdb 字段（client fixture）。
+- `tests/core/test_tsdb_pg.py` 覆盖：真实 `pg_constraint` 枚举 8 条 → `_drop_replaced_constraints` 首次 8、再次 0；`create_index_statements` 5 条并在 `pg_indexes` 验证非 UNIQUE 与列顺序；`pg_get_serial_sequence`；ORM get/add/update、`GROUP BY protocol` 聚合、时间窗 sum、倒序 limit、子表置 NULL 后删父表、日志先子后父、`nextval` 预分配 + Core executemany 批量插入且按 id 查回。该测试证明普通 PostgreSQL 表上的兼容行为，不等于 hypertable 已验证。
+- 受影响批与全量：除单元/契约测试外，其余业务测试在普通 PG 上回归（`NDR_TSDB_ENABLED=0`），证明 t32 配置/启动分支在关闭路径不回归；enabled=1 成功/失败路径仅由伪连接单测断言。
+
+### 16.5 未验证边界与性能口径
+
+- **未执行真实 TimescaleDB**：`CREATE EXTENSION`、`create_hypertable`（含 `migrate_data=>TRUE` 的数据迁移/锁/耗时/磁盘）、`timescaledb_information.hypertables`/`jobs` 真实行为、`ALTER TABLE ... SET (timescaledb.compress, ...)`、`add/remove_compression_policy`、`add/remove_retention_policy` 的真实签名/幂等/调度、chunk 创建与 `NDR_TSDB_CHUNK_DAYS`、重复启动幂等、压缩对 `JSON/JSONB` 列（flows `metadata`、`extra` 等）兼容性、压缩/保留 job 触发与 `scheduled`、压缩后查询/DML、不同 TimescaleDB 版本的差异，全部未验证。SQL 文本断言只证明发出字符串符合设计，不能证明目标版本接受。
+- **无真实 hypertable 查询/计划证据**：未在 hypertable 上执行时间窗/geo/topology/traffic 聚合/search 分页/dns/tls/log 查询，未做 EXPLAIN、索引可用/命中或与普通表逐项结果对比；t31 在普通 PG 上的 `enable_seqscan` 结论不能外推 chunk。未做任何吞吐、延迟、压缩率、磁盘节省或迁移时长量测，不给出收益百分比；历史 `9/`12/`13/`14 的 SQLite 基准与 `15 的普通 PG 全量通过时间只是回归耗时，不能当作 TSDB 性能基线。
+- **其他**：`reset_db` 的 `TRUNCATE ... RESTART IDENTITY CASCADE` 与 `drop_all` 在已转换 hypertable 上未验证；多 worker 并发启动 `ensure_tsdb` 的 DDL 竞态/并发写入压缩未验证；真实主机/容器安装与 `--require-timescale` 由 t33 负责，t32 未改 deploy/依赖；真实 Redis、多 worker、Kafka 的边界见 `5/`6 与 STORAGE `7。t34 独立终验应在具备 TimescaleDB 的环境实际启用扩展后重跑上述路径并补性能/计划证据，不得以本轮普通 PG 绿灯替代。
+
+
+## 17. r15 真机数据面性能修复（2026-12-21，真机热补丁验证）
+
+真机 r14 验收 T5-01 FAIL 的根因：单进程 Python/GIL 事件总线在真实流量（约 100k pps 镜像接口，AF_PACKET 采集产出随 GIL 争用波动）下被检测/OIC/告警处理器占满，event_bus 队列顶满并丢弃；写端 8-chunk 组提交在 75–79GB / 71M flows / 每 chunk 约 20 索引的库上仅 3–16 chunks/s，队列 512 长期顶满并 shed >85%；pcap 配额任务逐行 `DELETE+flush+SELECT count(*) WHERE storage_path`（无索引）导致每轮数千次全表扫描，放大 DB/IO/GIL；启动 24h 快照预热在 71M 行库上大扫描抢占资源。
+
+修复要点与验证摘要：
+- **事件处理子进程**（`app/core/event_worker.py`，production+release 默认）：父进程采集/写端/API 与子进程事件消费隔离 GIL；子进程 per-event 告警/事件处理器经 post-commit observer 移入独立 FIFO 线程，IOC 批处理移入独立线程；`NDR_EVENT_MAX_BATCH` production+release 默认 1024；真机 522.024s 配对探针 event_bus `dropped=0`、`failed=0`、queued max 1715/20000（8.58%）。
+- **写端**：组默认 64（1..512 可调）、新增 `NDR_CAPTURE_CHUNK_PACKETS` 与队列高/低水位背压（`NDR_CAPTURE_BACKPRESSURE_RATIO=0.5`）；真机同窗 writer `shed_chunks=0`、dropped chunks/packets/bytes=0、queue max 256/512（50%，0 次满）、持续 commit progress；522s 内 submitted 8214 / committed 8192。
+- **检测 CPU**：IDS contains 合并正则桶（2000 规则/277 模式）flow_ids 1108→139ms/1024 flows（本机）；应用指纹倒排索引 app_identify 252→26ms/1024 flows；本机同构负载单进程 590→2252 ev/s，worker 子进程 2870–2975 ev/s（5 轮/256 批，dropped=0）。
+- **配额/快照/GeoIP**：pcap 配额批量删除 + 单次路径查询；启动预热默认跳过 >5M flows 库；慢快照不主动刷新；GeoIP 目录与 upgrade meta 缓存。
+- 边界：真机验证是对 r14 release 目录的热补丁而非 2.0.0 离线包覆盖升级；主机磁盘 91%+、历史 pcap 被 alerts 引用导致配额无法释放足够空间；接口镜像流量超出 Python 采集能力时由背压/内核 socket 丢弃吸收，应用层已接受 chunk 零丢失（详见 output/reports/sulan-ndr-v115-r15-perf-fix.md 与真机验收报告）。

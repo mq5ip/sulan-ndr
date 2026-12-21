@@ -13,8 +13,12 @@ from app.domains.dashboards import service as dashboards
 
 def _record_statements() -> tuple[list[str], object]:
     statements: list[str] = []
+    owner = threading.get_ident()
 
     def on_before_cursor(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        # The engine is process-global; exclude statements made by background threads.
+        if threading.get_ident() != owner:
+            return
         statements.append(statement)
 
     listener = on_before_cursor
@@ -124,6 +128,7 @@ def test_realtime_threat_stats_uses_two_aggregate_statements(db_session) -> None
         event.remove(engine, "before_cursor_execute", listener)
     assert set(counts) >= {"alerts_new", "incidents_active", "incidents_new"}
     selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+    assert selects, "the test's own aggregate statements were not observed"
     assert len(selects) <= 2
 
 
@@ -184,4 +189,3 @@ def test_singleflight_wait_is_configurable_and_times_out_then_rebuilds(monkeypat
     assert value == {"fallback": True}
     assert results == [{"leader": True}]
     assert not [k for k in dashboards._INFLIGHT if k == key]
-

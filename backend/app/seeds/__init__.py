@@ -93,7 +93,7 @@ def _load_step(spec: str) -> Callable[[], dict[str, Any]]:
 def clear_demo_runtime_files(data_dir: str | Path | None = None) -> dict[str, int]:
     """Delete runtime files that belong to the demo data set (for `--reset`).
 
-    Keep the SQLite database, `.secret`, certs and other non-demo files. Call this
+    Keep the database contents, `.secret`, certs and other non-demo files. Call this
     together with `app.core.db.reset_db()` and BEFORE the app lifespan starts, so
     startup hooks re-create builtin signature packages and correlation rules.
     Returns a mapping of `removed_files` / `removed_dirs` counts.

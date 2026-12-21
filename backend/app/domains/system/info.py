@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.core.pagination import MAX_PAGE_SIZE
 from app.core.settings_service import get_env_gates, get_setting
 from app.core.time import to_iso, utcnow
+from app.core.tsdb import tsdb_status
 from app.core.version import APP_NAME_ZH, API_VERSION, STARTED_AT, get_version, uptime_seconds
 
 from . import hostops
@@ -274,6 +275,9 @@ def get_system_info(db: Session) -> dict[str, Any]:
         "features": features,
         "capabilities": capabilities,
         "limits": limits,
+        # t32: additive topology profile (never throws; error/degraded is
+        # reported honestly when the extension or hypertables are absent).
+        "tsdb": tsdb_status(db),
         "time": {
             "server_time": to_iso(now),
             "timezone": timezone_name,

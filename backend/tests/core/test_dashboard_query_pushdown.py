@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import threading
 
 from sqlalchemy import delete, event
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.exc import OperationalError
 
 from app.core.db import engine
 from app.domains.dashboards import service as dashboards
@@ -17,7 +20,10 @@ END = "2026-01-02T00:00:00Z"
 
 def _record():
     statements: list[str] = []
+    owner_thread = threading.get_ident()
     def listener(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        if threading.get_ident() != owner_thread:
+            return
         statements.append(statement)
     event.listen(engine, "before_cursor_execute", listener)
     return statements, listener
@@ -197,14 +203,22 @@ def test_traffic_single_scan_preserves_totals_rankings_and_self_pairs(db_session
         {"asset_id": a.id, "ip": "10.0.0.1", "hostname": "alpha", "bytes_out": 160, "bytes_in": 10, "flows": 3},
         {"asset_id": b.id, "ip": "10.0.0.2", "hostname": "beta", "bytes_out": 0, "bytes_in": 150, "flows": 2},
     ]
-    # t21: eight bounded covering-index aggregates (kpi, protocol, app,
+    # t21/t31: eight bounded covering-index aggregates (kpi, protocol, app,
     # direction, ports, conversations, assets, timeline) replace the single
     # Python streaming pass; one small IN lookup resolves top asset ids.
+    # PostgreSQL has no textual INDEXED BY hint: the planner chooses the best
+    # covering index, and the former SQLite hint must be gone from every query.
     flow_reads = [s for s in statements if "FROM flows" in s]
     assert len(flow_reads) == 8, flow_reads
-    assert all("ix_flows_traffic_cover" in s for s in flow_reads)
+    assert all("INDEXED BY" not in s.upper() for s in statements)
     assert len([s for s in statements if "GROUP BY" in s.upper()]) == 7  # kpi has none
     assert len(statements) == 9, statements
+    # The covering indexes the PG pushdown relies on are still declared on the model.
+    indexes = {ix["name"]: set(ix["column_names"]) for ix in sa_inspect(db_session.get_bind()).get_indexes("flows")}
+    assert {"start_time", "protocol", "app_protocol", "direction", "dst_port", "bytes_total",
+            "packets_total", "src_ip", "dst_ip", "src_asset_id", "dst_asset_id"} <= indexes["ix_flows_traffic_cover"]
+    assert {"start_time", "src_ip", "dst_ip", "protocol", "app_protocol", "direction", "bytes_total",
+            "packets_total", "alert_count"} <= indexes["ix_flows_topology_cover"]
 
 
 def test_traffic_covering_index_missing_falls_back_and_empty_window_is_zero(db_session, monkeypatch) -> None:
@@ -223,11 +237,12 @@ def test_traffic_covering_index_missing_falls_back_and_empty_window_is_zero(db_s
     assert pushed["kpi"]["flows"] == 2 and pushed["kpi"]["bytes"] == 7
     assert {"protocol": "unknown", "bytes": 0, "flows": 1} in pushed["protocol_distribution"]
     assert {"port": 53, "flows": 1} in pushed["top_ports"]
-    bad = dict(dashboards._TRAFFIC_AGG_SQL)
-    bad["kpi"] = dashboards._traffic_bound_sql(
-        dashboards._TRAFFIC_AGG_SQL["kpi"].text.replace("ix_flows_traffic_cover", "ix_missing_t21_cover")
-    )
-    monkeypatch.setattr(dashboards, "_TRAFFIC_AGG_SQL", bad)
+    # Simulate a database where the covering-index plan is unavailable (for
+    # example after a plan/catalog problem): traffic() must roll back and fall
+    # back to the Python streaming path with identical results.
+    def _broken_pushdown(*_args, **_kwargs):
+        raise OperationalError("EXPLAIN-fallback-test", {}, Exception("forced pushdown failure"))
+    monkeypatch.setattr(dashboards, "_traffic_pushdown", _broken_pushdown)
     fallback = dashboards.traffic(db_session, start=START, end=END)
     for field in ("kpi", "protocol_distribution", "app_protocol_distribution", "direction_distribution", "top_conversations", "top_assets", "top_ports"):
         assert fallback[field] == pushed[field], field

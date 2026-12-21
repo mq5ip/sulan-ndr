@@ -1396,8 +1396,7 @@ def export_entries(
 # stats
 # ---------------------------------------------------------------------------
 def _epoch_expr(dialect: str):
-    if dialect == "sqlite":
-        return func.cast(func.strftime("%s", LogEntry.event_time), Integer)
+    # t31: PostgreSQL is the only supported dialect (epoch seconds as bigint).
     if dialect in ("postgresql", "postgres"):
         return func.cast(func.extract("epoch", LogEntry.event_time), Integer)
     return None

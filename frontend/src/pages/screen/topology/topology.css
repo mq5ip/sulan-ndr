@@ -708,6 +708,23 @@ html[data-reduce-motion='true'] .tj-topology-expand {
 .tj-screen-grid.tj-topology-layout-grid > * {
   min-width: 0;
 }
+/* ---------- v1.0.15 大屏充盈（r3）：宽屏让网格行轨吃满页面剩余高度 ----------
+   <1280 单列（上方 media）仍沿用 auto 行轨 + 网格滚动；宽屏不再限定 851px 高度：
+   可视区够高时 1fr 拉伸行轨吃满剩余空间；1280×720、1366×768 等宽而矮的窗口里
+   负剩余空间使 1fr 回落为 min-content 下限（约 687px），整行超出网格可视高度
+   由网格自身滚动，主面板随行拉伸，画布不再被面板的 overflow 裁掉底部。 */
+@media (min-width: 1280px) {
+  .tj-screen-grid.tj-topology-layout-grid {
+    grid-auto-rows: minmax(min-content, 1fr);
+    align-content: stretch;
+  }
+  /* 右侧详情列里 flex 子项的内容高度和（约 718px）会抬高整行 min-content，令 1440x900 等
+     本已合身的宽屏多出无谓的网格滚动。size containment 让该列不参与行轨的内在尺寸计算，
+     行轨下限回归主画布面板的最小高度（约 687px）；列宽由 12 栏栅格给定，高度仍由行轨拉伸。 */
+  .tj-topology-page .tj-topology-layout-grid > .tj-topology-side {
+    contain: size;
+  }
+}
 
 .tj-topology-viewport.tj-topology-viewport--3d {
   position: relative;

@@ -38,3 +38,8 @@ python-dotenv==1.2.4
 opentelemetry-api==1.46.1
 cffi==2.1.1
 pycparser==3.12
+
+# PostgreSQL driver + binary implementation for Linux x86_64/aarch64 (t33)
+psycopg==3.3.10
+psycopg-binary==3.3.10
+tzdata==2026.6

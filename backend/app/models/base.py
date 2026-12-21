@@ -1,8 +1,8 @@
 """Shared SQLAlchemy 2 declarative base, mixins and helpers.
 
-All timestamps are stored as timezone-aware UTC datetimes. SQLite drops the
-timezone flag, so the application layer must treat naive values read from
-SQLite as UTC (see docs/API.md, "时间格式").
+All timestamps are stored as timezone-aware UTC datetimes. PostgreSQL returns
+timestamptz values with their offset; the application layer still treats any
+legacy naive value as UTC (see docs/API.md, "时间格式").
 """
 from __future__ import annotations
 

@@ -1,9 +1,9 @@
 """Process-local one-time tickets for WebSocket authentication (t19).
 
 Tickets used to be inserted into the ``ws_tickets`` table in the same request
-that issued them.  Under a SQLite write lock that INSERT (and the following
-audit write) waited for the full 30 second ``busy_timeout`` and the ticket
-endpoint returned HTTP 500, leaving the browser UI in a reconnect loop.
+that issued them.  Under a database write lock that INSERT (and the following
+audit write) waited for the full busy timeout and the ticket endpoint returned
+HTTP 500, leaving the browser UI in a reconnect loop.
 
 Tickets now live only in bounded process memory for their short TTL: issuing
 is just a random-token generation and an OrderedDict insert, and consuming is

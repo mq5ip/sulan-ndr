@@ -16,7 +16,7 @@ export function UpdateNoticeBanner() {
       <ArrowUpCircle size={13} className="shrink-0 text-cyan-400" aria-hidden />
       <span>
         发现新版本 <span className="font-mono font-semibold text-ink-1">v{notice.version}</span>
-        {notice.build ? <span className="ml-1 text-ink-4">({notice.build})</span> : null}，可前往升级中心查看并启动在线升级。
+        ，可前往升级中心查看并启动在线升级。
       </span>
       <Link
         to="/system/upgrade"

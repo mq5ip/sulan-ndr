@@ -239,7 +239,9 @@ describe('UpgradePage', () => {
     expect(screen.queryByTestId('upgrade-jobs-refresh')).toBeNull();
     expect(screen.queryByText('升级历史')).toBeNull();
     expect(vi.mocked(systemOpsApi.offlineUpgradeJobs)).not.toHaveBeenCalled();
-    expect(screen.getByText(/当前版本：/).textContent).toContain('v1.0.0');
+    expect(screen.getByText(/当前版本：/).textContent).toBe('当前版本：v1.0.0');
+    expect(screen.queryByText(/构建：/)).toBeNull();
+    expect(screen.getByTestId('upgrade-page').textContent).not.toContain('b1');
   });
 
   it('不支持站内升级（如 Windows）：展示原因、服务端 guidance 与 CLI 命令，禁用上传入口', async () => {
@@ -497,7 +499,9 @@ describe('UpgradePage', () => {
       expect(vi.mocked(systemOpsApi.onlineUpgradeCheck)).toHaveBeenCalledWith({});
       const banner = screen.getByTestId('online-update-available').textContent ?? '';
       expect(banner).toContain('发现新版本 v1.1.0');
-      expect(banner).toContain('20261216.2');
+      expect(banner).toContain('目标版本：1.1.0');
+      expect(banner).not.toContain('20261216.2');
+      expect(banner).not.toContain('构建');
       expect(banner).toContain('v1.1.0');
       expect(screen.getByTestId('online-release-notes').textContent).toContain('新增在线自动升级与 Ed25519 签名校验');
       expect(screen.getByTestId('online-signature-status').textContent).toContain('Ed25519 签名校验通过');
@@ -506,7 +510,10 @@ describe('UpgradePage', () => {
       expect(detail).toContain('product=Sulan NDR');
       expect(detail).toContain('version=1.1.0');
       expect(detail).toContain('edition=release');
+      expect(detail).not.toContain('build=');
+      expect(detail).not.toContain('20261216.2');
       expect(detail).toContain(ONLINE_HASH);
+      expect(screen.getByTestId('upgrade-page').textContent).not.toContain('20261216.2');
       await waitFor(() => expect((screen.getByTestId('online-upgrade-now-btn') as HTMLButtonElement).disabled).toBe(false));
       expect(screen.queryByTestId('online-upgrade-blocked-note')).toBeNull();
     });
@@ -626,7 +633,8 @@ describe('UpgradePage', () => {
       expect(vi.mocked(systemOpsApi.onlineUpgradeSubmit)).toHaveBeenCalledTimes(1);
       expect(vi.mocked(systemOpsApi.onlineUpgradeSubmit).mock.calls[0][0]).toBeUndefined();
       const dialog = screen.getByRole('dialog');
-      expect(dialog.textContent).toContain('版本 1.1.0 · 构建 20261216.2 · v1.1.0');
+      expect(dialog.textContent).toContain('版本 1.1.0 · v1.1.0');
+      expect(dialog.textContent).not.toContain('20261216.2');
       expect(dialog.textContent).toContain('确认令牌有效');
       expect(dialog.textContent).toContain('action=system.online_upgrade');
       fireEvent.click(within(dialog).getByRole('button', { name: '确认升级' }));

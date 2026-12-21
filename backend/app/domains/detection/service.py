@@ -4,11 +4,16 @@ from __future__ import annotations
 import logging
 import json
 import time
+import contextvars
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import func, inspect as sa_inspect, select, update
+from sqlalchemy import func, inspect as sa_inspect, select, text
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core import (
@@ -25,15 +30,144 @@ from app.core import (
     upsert_alert,
     utcnow,
 )
+from app.core.db import merge_jsonb_columns
 from app.models.alert import Alert
 from app.domains.incidents.mitre import infer_mitre
 from app.models.signature import AppSignature, AvSignature, IdsRule
+from app.models.system import SystemSetting
 from app.models.traffic import Flow, RecoveredFile
 
-from . import app_engine, av_engine, ids_engine
+from . import app_engine, av_engine, ids_engine, prepared_cache
 from .ids_engine import ScanContext
 
 logger = logging.getLogger("ndr.detection")
+
+# t50: fixed text for set-based app annotations.  Keeping the statement shape
+# independent of batch size lets psycopg reuse its prepared statement and the
+# server reuse one plan; all row data is still a single typed bind input.
+_APP_PERSIST_GUARDED_SQL = text(
+    """
+    UPDATE flows
+       SET metadata = CAST(CAST(flows.metadata AS JSONB) || app_updates.patch AS JSON)
+      FROM jsonb_to_recordset(CAST(:payload AS JSONB))
+           AS app_updates(id INTEGER, patch JSONB, guard BOOLEAN)
+     WHERE flows.id = app_updates.id
+       AND (
+           app_updates.guard IS FALSE
+           OR ((CAST(flows.metadata AS JSONB) -> 'app_identification') - 'identified_at')
+              IS DISTINCT FROM
+              ((app_updates.patch -> 'app_identification') - 'identified_at')
+       )
+    """
+)
+
+_APP_PERSIST_PLAIN_SQL = text(
+    """
+    UPDATE flows
+       SET metadata = CAST(CAST(flows.metadata AS JSONB) || app_updates.patch AS JSON)
+      FROM jsonb_to_recordset(CAST(:payload AS JSONB))
+           AS app_updates(id INTEGER, patch JSONB)
+     WHERE flows.id = app_updates.id
+    """
+)
+
+# Small sample reads on Windows spend most of their time in per-open filesystem
+# latency.  Reading independent, immutable sample bytes concurrently preserves
+# the exact hash algorithm while bounding worker and memory use.  Only hashing
+# is offloaded; ORM changes and alert writes remain on the caller's thread.
+_AV_HASH_POOL_STATE: dict[str, Any] = {"pool": None}
+_AV_HASH_POOL_LOCK = threading.Lock()
+
+
+def _av_hash_pool() -> ThreadPoolExecutor:
+    pool = _AV_HASH_POOL_STATE["pool"]
+    if pool is None:
+        with _AV_HASH_POOL_LOCK:
+            pool = _AV_HASH_POOL_STATE["pool"]
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ndr-av-hash")
+                _AV_HASH_POOL_STATE["pool"] = pool
+    return pool
+
+
+def prefetch_record_hashes(records: Iterable[Any]) -> dict[int, Any]:
+    """Return per-record hashes (or the OSError) for the ambient AV batch."""
+    items: list[tuple[int, str]] = []
+    result: dict[int, Any] = {}
+    for record in records:
+        try:
+            path = _resolve_record_path(record)
+            if not path.is_file():
+                continue
+            items.append((int(record.id), str(path)))
+        except (OSError, AppError) as exc:
+            result[int(record.id)] = exc
+    if not items:
+        return result
+    paths = [path for _, path in items]
+    if len(items) == 1:
+        values = []
+        try:
+            values.append(av_engine.file_hashes(paths[0]))
+        except OSError as exc:
+            values.append(exc)
+    else:
+        def _one(path: str):
+            try:
+                return av_engine.file_hashes(path)
+            except OSError as exc:
+                return exc
+        values = list(_av_hash_pool().map(_one, paths))
+    for (rid, _), value in zip(items, values):
+        result[rid] = value
+    return result
+
+
+class _FrozenDict(dict):
+    """JSON-shaped dict accepted by isinstance checks, but immutable to callers."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def _immutable(*_args, **_kwargs):
+        raise TypeError("prepared detection snapshots are immutable")
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = _immutable
+
+    def __ior__(self, _other):
+        return self._immutable()
+
+
+def _freeze_value(value: Any) -> Any:
+    """Recursively make rule JSON containers immutable; datetimes/scalars stay."""
+    if isinstance(value, dict):
+        return _FrozenDict({key: _freeze_value(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(item) for item in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze_value(item) for item in value)
+    return value
+
+
+class _FrozenNamespace:
+    """Read-only attribute row without __dict__; shared safely across batches."""
+
+    __slots__ = ("_fields",)
+
+    def __init__(self, **values):
+        object.__setattr__(self, "_fields", MappingProxyType({key: _freeze_value(value) for key, value in values.items()}))
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self._fields[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, _name: str, _value: Any) -> None:
+        raise AttributeError("prepared detection snapshots are immutable")
+
+    def __delattr__(self, _name: str) -> None:
+        raise AttributeError("prepared detection snapshots are immutable")
 
 _ENGINE_DEFS: list[dict[str, Any]] = [
     {
@@ -102,6 +236,184 @@ def _engine_config(db) -> dict:
             if k in cfg:
                 out[k] = bool(cfg[k])
     return out
+
+
+@dataclass
+class DetectionBatchContext:
+    """Plain rule/config snapshot scoped to one drained capture batch.
+
+    Batch paths may reuse a content-validated prepared payload from
+    prepared_cache (t56); each call returns a fresh context whose mutable
+    per-batch fields (dedup window settings) start empty. Single-event/
+    fallback calls keep the original fresh-query semantics and opt out.
+    """
+
+    engine_config: dict
+    ids_rules: Optional[list] = None
+    ids_prepared: Optional[list] = None
+    app_rules: Optional[list] = None
+    app_prepared: Optional[list] = None
+    av_signatures: Optional[list] = None
+    app_version: Optional[str] = None
+    dedup_window_seconds: Optional[int] = None
+    dedup_window_setting: Optional[int] = None
+
+
+# The IDS batch context is deliberately detached: one drained dispatch batch
+# shares it across three short transactions.  Keep every attribute read by
+# prepare_scan_rules/alert_kwargs as plain Python values so commit expiry or
+# session close can never trigger a lazy load.
+_IDS_RULE_SNAPSHOT_FIELDS = (
+    "id", "sid", "name", "description", "category", "severity", "enabled",
+    "action", "protocol", "pattern_type", "pattern", "match", "cve",
+    "mitre_tactic", "mitre_technique", "kill_chain_phase", "alert_type",
+    "confidence", "tags", "references", "is_builtin", "source", "version",
+    "created_by",
+)
+
+
+def _snapshot_ids_rule(rule: IdsRule) -> _FrozenNamespace:
+    return _FrozenNamespace(**{field: getattr(rule, field) for field in _IDS_RULE_SNAPSHOT_FIELDS})
+
+
+# App/AV snapshots include every column so a cached plain projection never
+# relies on an ORM instance after prepare returns or its Session closes.
+_APP_RULE_SNAPSHOT_FIELDS = (
+    "id", "app_id", "name", "description", "category", "protocol", "severity",
+    "enabled", "confidence", "match", "tags", "is_builtin", "source", "version",
+    "created_by", "created_at", "updated_at",
+)
+_AV_SIGNATURE_SNAPSHOT_FIELDS = (
+    "id", "signature_id", "name", "description", "malware_family", "severity",
+    "enabled", "match_type", "pattern", "pattern_encoding", "offset",
+    "case_sensitive", "min_file_size", "max_file_size", "file_types",
+    "alert_type", "confidence", "tags", "is_builtin", "source", "version",
+    "created_by", "created_at", "updated_at",
+)
+
+
+def _snapshot_app_rule(rule: AppSignature) -> _FrozenNamespace:
+    return _FrozenNamespace(**{field: getattr(rule, field) for field in _APP_RULE_SNAPSHOT_FIELDS})
+
+
+def _snapshot_av_signature(signature: AvSignature) -> _FrozenNamespace:
+    return _FrozenNamespace(**{field: getattr(signature, field) for field in _AV_SIGNATURE_SNAPSHOT_FIELDS})
+
+
+def _plain_signature_rows(db, model, order_by):
+    """Select columns directly: no ORM hydration or identity-map refresh ambiguity."""
+    rows = db.execute(
+        select(*model.__table__.c).where(model.enabled == True).order_by(order_by.asc())  # noqa: E712
+    ).all()
+    return tuple(_FrozenNamespace(**row._mapping) for row in rows)
+
+
+def _load_prepared_kind(db, kind: str):
+    """Build only plain, read-only inputs for one cache kind (no Session state)."""
+    if kind == "ids":
+        rules = _plain_signature_rows(db, IdsRule, IdsRule.sid)
+        return rules, tuple(ids_engine.prepare_scan_rules(rules))
+    if kind == "app":
+        rules = _plain_signature_rows(db, AppSignature, AppSignature.app_id)
+        prepared = tuple(app_engine.prepare_scan_rules(rules))
+        # Scalar column read bypasses any stale ORM SystemSetting identity too.
+        value = db.scalar(
+            select(SystemSetting.__table__.c.value).where(SystemSetting.key == "signature.app_version")
+        )
+        version = "0.0.0" if value is None else str(value)
+        return rules, prepared, version
+    if kind == "av":
+        return _plain_signature_rows(db, AvSignature, AvSignature.signature_id)
+    raise ValueError("unknown prepared-context kind: %r" % (kind,))
+
+
+def prepare_batch_context(
+    db,
+    *,
+    ids: bool = False,
+    app: bool = False,
+    av: bool = False,
+    cache: bool = False,
+    engine_config: Optional[dict] = None,
+) -> DetectionBatchContext:
+    """Load enabled rules/signatures once for a batch, preserving query order.
+
+    cache=True is for the drained-batch paths only: each kind is checked against
+    the database content token before reuse. The shared cached rows/prepared
+    matchers are deeply immutable; each context gets fresh outer lists and
+    dedup-window fields. Direct/fallback callers also get immutable rows from
+    their own fresh queries. Neither path shares mutable rule state or dedup
+    lookups between batches.
+    """
+    # A drained detection batch reads detection.engines once and passes that
+    # same value to the flow/DNS/TLS/app/AV phase preparations.  Direct and
+    # fallback callers keep the original fresh-read behaviour.
+    if engine_config is not None:
+        ctx = DetectionBatchContext(engine_config=dict(engine_config))
+    else:
+        ctx = DetectionBatchContext(engine_config=_engine_config(db))
+    use_cache = bool(cache and prepared_cache.supported(db))
+    if ids:
+        if ctx.engine_config.get("ids", True):
+            if use_cache:
+                rules, prepared = prepared_cache.acquire(db, "ids", lambda: _load_prepared_kind(db, "ids"))
+                ctx.ids_rules = list(rules)
+                ctx.ids_prepared = list(prepared) if prepared else None
+            else:
+                rows = db.scalars(select(IdsRule).where(IdsRule.enabled == True).order_by(IdsRule.sid.asc())).all()  # noqa: E712
+                ctx.ids_rules = [_snapshot_ids_rule(rule) for rule in rows]
+                if ctx.ids_rules:
+                    ctx.ids_prepared = ids_engine.prepare_scan_rules(ctx.ids_rules)
+        else:
+            ctx.ids_rules = []
+    if app:
+        if ctx.engine_config.get("app", True):
+            if use_cache:
+                rules, prepared, version = prepared_cache.acquire(db, "app", lambda: _load_prepared_kind(db, "app"))
+                ctx.app_rules = list(rules)
+                ctx.app_prepared = list(prepared)
+                ctx.app_version = version
+            else:
+                from app.domains.signatures.package_service import get_version_setting
+                rows = db.scalars(select(AppSignature).where(AppSignature.enabled == True).order_by(AppSignature.app_id.asc())).all()  # noqa: E712
+                ctx.app_rules = [_snapshot_app_rule(rule) for rule in rows]
+                ctx.app_version = get_version_setting(db, "app")
+                ctx.app_prepared = app_engine.prepare_scan_rules(ctx.app_rules)
+        else:
+            ctx.app_rules = []
+            ctx.app_version = "0.0.0"
+            ctx.app_prepared = []
+    if av:
+        if ctx.engine_config.get("av", True):
+            if use_cache:
+                signatures = prepared_cache.acquire(db, "av", lambda: _load_prepared_kind(db, "av"))
+                ctx.av_signatures = list(signatures)
+            else:
+                rows = db.scalars(select(AvSignature).where(AvSignature.enabled == True).order_by(AvSignature.signature_id.asc())).all()  # noqa: E712
+                ctx.av_signatures = [_snapshot_av_signature(row) for row in rows]
+        else:
+            ctx.av_signatures = []
+    return ctx
+
+
+def _batch_dedup_window(db, ctx: Optional[DetectionBatchContext]) -> int:
+    if ctx is not None and ctx.dedup_window_seconds is not None:
+        return ctx.dedup_window_seconds
+    window_raw = get_setting(db, "detection.dedup_window_seconds", 300)
+    try:
+        window = int(window_raw)
+    except Exception:  # noqa: BLE001
+        window = 300
+    if ctx is not None:
+        # Preserve the raw value for core.alerts.upsert_alert: zero/negative
+        # disables its dedup lookup, while alert_kwargs uses the normalized
+        # positive window below for its time bucket.
+        ctx.dedup_window_setting = window
+    if window <= 0:
+        window = 300
+    if ctx is not None:
+        ctx.dedup_window_seconds = window
+    return window
 
 
 def _enabled_count(db, name: str) -> Optional[int]:
@@ -258,33 +570,43 @@ def identify_apps(
     dns_records: Optional[Iterable[Any]] = None,
     tls_sessions: Optional[Iterable[Any]] = None,
     now: Optional[datetime] = None,
+    batch_context: Optional[DetectionBatchContext] = None,
+    persist: bool = True,
 ) -> dict:
     """Match enabled AppSignature rules against flow metadata and store the result.
 
-    The result is written to flow.meta["app_identification"].  On SQLite a
-    persistent ORM flow is updated with JSON_SET so only this annotation key is
-    replaced: concurrent writers that already merged other metadata keys (for
-    example probe metadata) are preserved instead of being overwritten by a
-    stale full-document ORM assignment.  Other flow-like objects still receive
+    The result is written to flow.meta["app_identification"].  A persistent ORM
+    flow is updated with a JSONB concatenation (merge_jsonb_columns) so only
+    this annotation key is replaced: concurrent writers that already merged
+    other metadata keys (for example probe metadata) are preserved instead of
+    being overwritten by a stale full-document ORM assignment.  Other flow-like
+    objects still receive
     the in-memory annotation.  This is an identification annotation, not an
     alert; callers own the transaction.  When the app engine is disabled the
     existing metadata is left untouched.
     """
-    if not _engine_config(db).get("app", True):
+    cfg = batch_context.engine_config if batch_context is not None else _engine_config(db)
+    if not cfg.get("app", True):
         return {"engine": "app", "status": "disabled", "rules_count": 0, "matched_count": 0, "matches": []}
     from app.domains.signatures.package_service import get_version_setting
 
-    rules = list(
-        db.scalars(
-            select(AppSignature).where(AppSignature.enabled == True).order_by(AppSignature.app_id.asc())  # noqa: E712
-        ).all()
-    )
+    if batch_context is not None:
+        rules = batch_context.app_rules
+    else:
+        rules = list(
+            db.scalars(
+                select(AppSignature).where(AppSignature.enabled == True).order_by(AppSignature.app_id.asc())  # noqa: E712
+            ).all()
+        )
     ctx = app_engine.build_context(flow=flow, dns_records=dns_records, tls_sessions=tls_sessions)
-    matches = app_engine.scan_rules(rules, ctx)
+    if batch_context is not None and batch_context.app_prepared is not None:
+        matches = app_engine.scan_prepared_rules(batch_context.app_prepared, ctx)
+    else:
+        matches = app_engine.scan_rules(rules, ctx)
     result = {
         "engine": "app",
         "status": "matched" if matches else "no_match",
-        "signature_version": get_version_setting(db, "app"),
+        "signature_version": (batch_context.app_version if batch_context is not None else get_version_setting(db, "app")),
         "identified_at": to_iso(now or utcnow()),
         "rules_count": len(rules),
         "matched_count": len(matches),
@@ -293,6 +615,10 @@ def identify_apps(
         "observed": {"protocols": sorted(ctx.protocols), "dst_ports": sorted(ctx.dst_ports)},
     }
     if flow is None:
+        return result
+    if not persist:
+        # Batch callers write the collected annotations in one set-based
+        # statement (persist_app_annotations) after all rules have run.
         return result
     if isinstance(flow, dict):
         meta = flow.get("meta")
@@ -311,33 +637,94 @@ def identify_apps(
             and state.session is db
             and getattr(flow, "id", None) is not None
         )
-        if is_persistent_flow and db.get_bind().dialect.name == "sqlite":
-            # Persist only our key in one UPDATE.  SQLite evaluates JSON_SET
-            # against the latest committed row while holding the write lock,
-            # so keys added to metadata by a concurrent writer survive even if
-            # this ORM object was loaded before that writer committed.
+        if is_persistent_flow:
+            # Persist only our key in one UPDATE.  PostgreSQL evaluates the
+            # JSONB concatenation against the latest committed row while
+            # holding the row lock, so keys added to metadata by a concurrent
+            # writer survive even if this ORM object was loaded before it.
             db.flush()  # keep any unrelated pending ORM values, without writing meta
-            payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-            stmt = (
-                update(Flow)
-                .where(Flow.id == flow.id)
-                .values(
-                    meta=func.json_set(
-                        func.coalesce(Flow.meta, func.json("{}")),
-                        "$.app_identification",
-                        func.json(payload),
-                    )
-                )
-                .execution_options(synchronize_session=False)
-            )
-            updated = db.execute(stmt)
-            if updated.rowcount:
+            updated = merge_jsonb_columns(db, Flow, flow.id, {"app_identification": result})
+            if updated:
                 # Clear the ORM's stale snapshot; the next read sees DB keys.
                 set_committed_value(flow, "meta", new_meta)
                 db.expire(flow, ["meta"])
                 return result
         setattr(flow, "meta", new_meta)
     return result
+
+
+# r20: the batch orchestrator already holds the hydrated Flow annotations it
+# used during identification.  Pass them through a ContextVar instead of
+# changing persist_app_annotations' two-argument call contract (existing
+# fallback hooks monkeypatch that exact signature).
+_APP_PERSIST_SNAPSHOT: contextvars.ContextVar[Optional[dict[int, Any]]] = contextvars.ContextVar(
+    "ndr_app_persist_snapshot", default=None
+)
+
+
+def _annotation_without_timestamp(result: Any) -> Any:
+    """Comparison view of an app result; identified_at changes on every scan."""
+    if not isinstance(result, dict):
+        return result
+    return {key: value for key, value in result.items() if key != "identified_at"}
+
+
+def persist_app_annotations(db, updates: Iterable[tuple[int, dict]]) -> int:
+    """Merge a drained batch's app results into flows with one UPDATE (t29).
+
+    Each patch still uses PostgreSQL JSONB concatenation against the latest
+    row version, so keys owned by other concurrent writers survive.  Repeating
+    a flow id in one batch keeps the last result, matching sequential calls.
+
+    r20: a stable flow need not be rewritten forever.  When the stored
+    ``app_identification`` differs from the new result only in the volatile
+    ``identified_at`` timestamp, skip that row inside the same UPDATE.  All
+    other keys (matches/version/observed/status) must compare equal exactly;
+    the database predicate also sees concurrent committed row versions.
+    """
+    latest: dict[int, dict] = {}
+    for flow_id, result in updates:
+        if flow_id is not None:
+            latest[int(flow_id)] = result
+    if not latest:
+        return 0
+    snapshot = _APP_PERSIST_SNAPSHOT.get()
+    rows = []
+    for flow_id, result in latest.items():
+        if snapshot is None:
+            # Standalone callers have no prefetched snapshot.  Guard every row
+            # against the database's current annotation in the same UPDATE;
+            # no extra SELECT and no optimistic decision on stale Python data.
+            guard = isinstance(result, dict)
+        elif (
+            isinstance(snapshot.get(flow_id), dict)
+            and isinstance(result, dict)
+            and _annotation_without_timestamp(snapshot.get(flow_id)) == _annotation_without_timestamp(result)
+        ):
+            # Optimistic guard: skip only if the database row still carries the
+            # same semantic annotation this decision was based on.
+            guard = True
+        else:
+            # The prefetched snapshot says there is no annotation yet or it
+            # really changed: update unconditionally, exactly like pre-r20.
+            guard = False
+        rows.append((flow_id, {"app_identification": result}, guard))
+    guarded = any(guard for _, _, guard in rows)
+    if guarded:
+        payload = [
+            {"id": flow_id, "patch": patch_value, "guard": guard}
+            for flow_id, patch_value, guard in rows
+        ]
+        statement = _APP_PERSIST_GUARDED_SQL
+    else:
+        # First/real-change batches never evaluate the annotation comparison.
+        payload = [
+            {"id": flow_id, "patch": patch_value}
+            for flow_id, patch_value, _ in rows
+        ]
+        statement = _APP_PERSIST_PLAIN_SQL
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return int(db.execute(statement, {"payload": encoded}).rowcount or 0)
 
 
 # ---------------------------------------------------------------------------
@@ -349,12 +736,16 @@ def run_ids(
     flow=None,
     dns_records: Optional[Iterable[Any]] = None,
     tls_sessions: Optional[Iterable[Any]] = None,
+    batch_context: Optional[DetectionBatchContext] = None,
 ) -> tuple[list[ids_engine.RuleMatch], int, int]:
     """Run enabled IDS rules over the supplied records. Returns (matches, created, updated)."""
-    cfg = _engine_config(db)
+    cfg = batch_context.engine_config if batch_context is not None else _engine_config(db)
     if not cfg.get("ids", True):
         return [], 0, 0
-    rules = list(db.scalars(select(IdsRule).where(IdsRule.enabled == True).order_by(IdsRule.sid.asc())).all())  # noqa: E712
+    if batch_context is not None:
+        rules = batch_context.ids_rules
+    else:
+        rules = list(db.scalars(select(IdsRule).where(IdsRule.enabled == True).order_by(IdsRule.sid.asc())).all())  # noqa: E712
     if not rules:
         return [], 0, 0
     flow_obj = flow
@@ -363,22 +754,23 @@ def run_ids(
     if flow_obj is None and not dns_list and not tls_list:
         return [], 0, 0
     ctx: ScanContext = ids_engine.build_context(flow=flow_obj, dns_records=dns_list, tls_sessions=tls_list)
-    matches = ids_engine.scan_rules(rules, ctx)
+    if batch_context is not None and batch_context.ids_prepared is not None:
+        matches = ids_engine.scan_prepared_rules(batch_context.ids_prepared, ctx)
+    else:
+        matches = ids_engine.scan_rules(rules, ctx)
     if not matches:
         return [], 0, 0
-    window_raw = get_setting(db, "detection.dedup_window_seconds", 300)
-    try:
-        window = int(window_raw)
-    except Exception:  # noqa: BLE001
-        window = 300
-    if window <= 0:
-        window = 300
+    window = _batch_dedup_window(db, batch_context)
     now = utcnow()
     created_count = 0
     updated_count = 0
     top_rank = -1
     for match in matches:
         kwargs = ids_engine.alert_kwargs(match.rule, match, ctx, now=now, window_seconds=window)
+        if batch_context is not None and batch_context.dedup_window_setting is not None:
+            # Supply the already-read batch snapshot so upsert_alert does not
+            # issue the same settings SELECT once per match.
+            kwargs["dedup_window_seconds"] = batch_context.dedup_window_setting
         alert, created = upsert_alert(db, **kwargs)
         if created:
             created_count += 1
@@ -423,7 +815,10 @@ def _verdict_for(severity: str) -> str:
     return "malicious" if str(severity).lower() in ("high", "critical") else "suspicious"
 
 
-def scan_record(db, record: Any, *, signatures: Optional[list] = None, now: Optional[datetime] = None) -> dict:
+def scan_record(
+    db, record: Any, *, signatures: Optional[list] = None, now: Optional[datetime] = None,
+    prefetched_hashes: Any = None,
+) -> dict:
     """Scan one recovered file. Updates the record, upserts alerts (no commit)."""
     now = now or utcnow()
     path = _resolve_record_path(record)
@@ -431,10 +826,17 @@ def scan_record(db, record: Any, *, signatures: Optional[list] = None, now: Opti
         raise AppError(409, "FILE_UNAVAILABLE", "样本文件在磁盘上不存在或已被清理", details={"file_id": getattr(record, "id", None)})
     if signatures is None:
         signatures = list(db.scalars(select(AvSignature).where(AvSignature.enabled == True).order_by(AvSignature.signature_id.asc())).all())  # noqa: E712
-    try:
-        hashes = av_engine.file_hashes(str(path))
-    except OSError as exc:
-        raise AppError(409, "FILE_UNAVAILABLE", "样本文件无法读取: " + str(exc)) from exc
+    if prefetched_hashes is not None:
+        if isinstance(prefetched_hashes, OSError):
+            raise AppError(409, "FILE_UNAVAILABLE", "样本文件无法读取: " + str(prefetched_hashes)) from prefetched_hashes
+        if isinstance(prefetched_hashes, AppError):
+            raise prefetched_hashes
+        hashes = prefetched_hashes
+    else:
+        try:
+            hashes = av_engine.file_hashes(str(path))
+        except OSError as exc:
+            raise AppError(409, "FILE_UNAVAILABLE", "样本文件无法读取: " + str(exc)) from exc
     filename = str(getattr(record, "filename", None) or path.name)
     file_type = getattr(record, "file_type", None) or getattr(record, "extension", None)
     matches = av_engine.scan_signatures(

@@ -27,23 +27,25 @@ export function useRuntimeVersion() {
 
 export interface RuntimeVersionLabelProps {
   layout?: 'inline' | 'stacked';
+  /** @deprecated 构建号不再在界面展示；保留此 prop 以兼容既有调用方。 */
   showBuild?: boolean;
   testId?: string;
   className?: string;
 }
 
 /**
- * 运行时版本标签：优先展示 GET /version 返回的后端版本与构建编号；
- * 接口不可达或字段缺失时回退到前端构建版本，并通过 data-version-source 标明来源。
+ * 运行时版本标签：只展示 GET /version 返回的短版本号（如 v1.0.15），不在界面渲染构建号；
+ * build 仍保留在 data-build 与 useRuntimeVersion 中供诊断使用。接口不可达或字段缺失时回退到前端版本，
+ * 并通过 data-version-source 标明来源。
  */
-export function RuntimeVersionLabel({ layout = 'inline', showBuild = true, testId = 'runtime-version', className }: RuntimeVersionLabelProps) {
+export function RuntimeVersionLabel({ layout = 'inline', testId = 'runtime-version', className }: RuntimeVersionLabelProps) {
   const { version, build, source, isLoading } = useRuntimeVersion();
   const title =
     source === 'runtime'
-      ? `运行时版本 v${version}${build ? ` · build ${build}` : ''}（来自 GET /version）`
+      ? `运行时版本 v${version}（来自 GET /version）`
       : isLoading
         ? '正在读取运行时版本（/version）…'
-        : `后端 /version 暂不可用，显示前端构建版本 v${version}`;
+        : `后端 /version 暂不可用，显示前端版本 v${version}`;
   if (layout === 'stacked') {
     return (
       <span
@@ -57,10 +59,6 @@ export function RuntimeVersionLabel({ layout = 'inline', showBuild = true, testI
           <span>{APP_NAME_EN}</span>
           <span className="text-ink-2">v{version}</span>
         </span>
-        <span className="flex items-center justify-between gap-3 text-ink-4">
-          <span>build</span>
-          <span>{build ?? '—'}</span>
-        </span>
       </span>
     );
   }
@@ -73,7 +71,6 @@ export function RuntimeVersionLabel({ layout = 'inline', showBuild = true, testI
       className={cn('inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap', className)}
     >
       <span>v{version}</span>
-      {showBuild && build ? <span className="text-ink-4">build {build}</span> : null}
     </span>
   );
 }

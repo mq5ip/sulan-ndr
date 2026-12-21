@@ -64,15 +64,15 @@
                      多引擎检测（IDS/AV/行为异常/流量异常/IOC/沙箱静态）──► 告警 ──► 关联规则/事件/攻击链
                                                                   │                              │
                                                                   ▼                              ▼
-     运营控制台 / 态势大屏 ◄── HTTPS REST + WebSocket ── 中心（FastAPI + SQLite WAL + 进程内事件总线/调度器）
+     运营控制台 / 态势大屏 ◄── HTTPS REST + WebSocket ── 中心（FastAPI + PostgreSQL 16/TimescaleDB + 进程内事件总线/独立事件工作进程）
                                                                   │
                       响应处置（模拟/live 审批回滚）· 通知播报 · AI 研判（远程/本地降级）· 特征库与 GeoIP 升级
 ```
 
-- **中心节点**：Python 3.11、FastAPI、SQLAlchemy 2、Pydantic v2、SQLite WAL；React 18 + TypeScript + Vite + Tailwind CSS + ECharts 控制台，构建产物由后端在 9443 端口同源托管；
+- **中心节点**：Python 3.11、FastAPI、SQLAlchemy 2、Pydantic v2、PostgreSQL 16 + TimescaleDB（`flows/dns_records/tls_sessions/log_entries` 超表）；React 18 + TypeScript + Vite + Tailwind CSS + ECharts 控制台，构建产物由后端在 9443 端口同源托管；
 - **接口**：统一 `/api/v1`，短期 Access JWT（15 分钟）+ 旋转 Refresh Token，或带 Scope 的 API Token；WebSocket 使用一次性票据鉴权；
 - **分布式探针**：运行在边缘主机，主动出站连接中心 9443（HTTPS/WSS）；离线期间本地 SQLite 队列持续缓存采集结果，恢复后按批次幂等补传；
-- **存储**：`<data_dir>/ndr.db`、PCAP、日志、GeoIP、队列与审计等，全部本地文件化，便于备份与离线迁移。
+- **存储**：中心节点业务数据存储于 PostgreSQL 16 + TimescaleDB，PCAP、日志、GeoIP 等文件位于 `<data_dir>`；探针离线队列使用本地 SQLite。
 
 ## 快速开始
 
@@ -85,7 +85,7 @@
 
 发布物包含：中心节点 x86_64 / aarch64 离线包、合并离线包 `offline-all`、独立探针 x86_64 / aarch64 包，以及 `SHA256SUMS`。请先校验 SHA-256，再按[部署说明](docs/DEPLOYMENT.md)安装。
 
-正式 Release 共 8 个资产：上述 5 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `1.0.14`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
+正式 Release 共 8 个资产：上述 5 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `2.0.0`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
 
 ```bash
 # 以合并离线包为例（版本号与校验值以 Releases 页面为准）
@@ -99,7 +99,7 @@ sudo bash install.sh install --bundle sulan-ndr-<版本>-offline-all.zip --offli
 
 ### 2. 从源码本地运行（开发 / 演示）
 
-环境要求：Python 3.11（推荐；其他 3.x 版本可能遇到依赖兼容问题）、Node.js 20+。
+环境要求：Python 3.11（推荐；其他 3.x 版本可能遇到依赖兼容问题）、Node.js 20+；中心节点需可用 PostgreSQL 16+（含 TimescaleDB 扩展，详见 `docs/POSTGRESQL_DEPLOYMENT.md`）。
 
 ```bash
 cd backend
@@ -137,8 +137,8 @@ npm run dev
 | GitHub（镜像） | <https://github.com/mq5ip/sulan-ndr> | <https://github.com/mq5ip/sulan-ndr/releases> |
 
 - **官网 / 落地页（LP）**：<https://www.iop-plat.cn/>（综合运维管理平台，非 NDR 升级源，仅作展示与引流）
-- **版本号**：`VERSION`（当前 1.0.14）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
-- **v1.0.14 主要改进**：修复真机验收暴露的高并发读与写锁问题：API 令牌最近使用时间异步节流、长窗口快照重建串行、分布式聚合 SQL 下推；采集分析前移到写事务锁外，持锁期间实时计数与进度持续可见且不重复累计。仅本机隔离验证（真实采集写入者/分析路径、36s 外部 SQLite 写锁、Windows 合成帧，非 AF_PACKET），365 项定向测试通过；未重跑全量后端，未复验真机长窗口/高并发/混合负载，无生产 SLA。**发布验证边界**：v1.0.13 真机验收仍为 FAIL，v1.0.14 实机复验待执行，不得据此宣称真机通过；继承 v1.0.13 的能力边界：R1 真机防火墙 0/11（仅协议级）；R8 动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）；R2 探针仅为 WSL2 等价 Linux 验证（离线窗口 5/6 成流）；R9 未验证导入证书后的独立监听进程重启握手；R11 未验证真实 TTS 供应商或物理发声。详见 Release 说明及 docs/PERFORMANCE.md、docs/OPERATIONS.md。
+- **版本号**：`VERSION`（当前 2.0.0）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
+- **v2.0.0 主要改进（大版本）**：中心节点存储切换为 PostgreSQL 16 + TimescaleDB（`flows/dns_records/tls_sessions/log_entries` 超表；原生部署/升级支持官方源准备、复用预装 PG≥16 与完整本地包目录）；新增带 Ed25519 验签的在线升级与系统升级页；针对真机约 100k pps 镜像接口与 71M flows 大库的 T5 验收失败完成 r15 数据面修复：独立事件处理子进程与异步应用识别注解落库、IDS contains 合并正则桶、应用指纹倒排索引、实时写端组提交（默认 64）与队列高/低水位背压、pcap 配额/保留批量删除、启动快照预热与慢刷新保护、`/health` 与 writer 加性诊断字段。真机热补丁 522s 配对验收 T5-01/02/04 PASS（event_bus dropped=0、writer shed_chunks=0、同进程不重启），T5-03 功能矩阵 80/80 通过（原始探针固定 2s 容差/导航 abort 的 50 FAIL 已逐项披露）；本机后端全量 QA 结果见 Releases 发布说明。**边界**：真机证据为对 r14 release 目录的源码热补丁验收，不是 2.0.0 签名离线包的 `install.sh upgrade` 覆盖升级；主机历史 pcap 被告警引用导致配额无法释放空间，过载时内核 socket 层丢弃不计入应用层计数丢失；真实防火墙设备 0/11（仅协议级）、动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）、探针仅 WSL2 等价 Linux 验证（离线窗口 5/6 成流）、导入证书后的独立监听进程重启握手、生产 SSL 解密及真实 TTS 供应商或物理发声未验证等既有边界仍适用。详见 Releases 发布说明及 docs/PERFORMANCE.md、docs/DEPLOYMENT.md、docs/OPERATIONS.md。
 - **在线升级**：Gitee Releases 作为中心升级源，支持内置升级源检查、Ed25519 签名校验、管理员确认与失败回滚；管理员也可在控制台「系统升级」页上传离线 ZIP 完成系统内升级（SHA-256 校验 + 二次确认 + 失败自动回滚）。受信公钥位于 `backend/app/domains/system/trusted_release_key.pub`；签名缺失或无效时在线升级按 fail-closed 拒绝（页面显示不可用），离线升级不受影响。签名、密钥托管与发布步骤见 [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)。
 - **本仓库结构**：
 

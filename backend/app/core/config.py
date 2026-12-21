@@ -46,6 +46,25 @@ class Settings(BaseSettings):
     database_url: str | None = Field(
         None, validation_alias=AliasChoices("DATABASE_URL", "NDR_DATABASE_URL")
     )
+    # PostgreSQL connection components (t31). Only used when no explicit
+    # DATABASE_URL/NDR_DATABASE_URL is configured; the URL always wins.
+    pg_host: str = Field("127.0.0.1", validation_alias="NDR_PG_HOST")
+    pg_port: int = Field(5432, validation_alias="NDR_PG_PORT")
+    pg_user: str = Field("postgres", validation_alias="NDR_PG_USER")
+    pg_password: str = Field("", validation_alias="NDR_PG_PASSWORD")
+    pg_db: str = Field("sulan_ndr", validation_alias="NDR_PG_DB")
+    # TimescaleDB (t32). Enabled by default: startup creates the extension and
+    # converts the four large telemetry tables to hypertables. Plain PostgreSQL
+    # deployments (for example a test database without the extension) opt out
+    # explicitly with NDR_TSDB_ENABLED=0.
+    tsdb_enabled: bool = Field(True, validation_alias="NDR_TSDB_ENABLED")
+    tsdb_chunk_days: int = Field(1, ge=1, le=3650, validation_alias="NDR_TSDB_CHUNK_DAYS")
+    tsdb_compress_after_days: int = Field(
+        7, ge=0, le=3650, validation_alias="NDR_TSDB_COMPRESS_AFTER_DAYS"
+    )
+    tsdb_retention_days: int = Field(
+        0, ge=0, le=36500, validation_alias="NDR_TSDB_RETENTION_DAYS"
+    )
     secret_key: str | None = Field(None, validation_alias="NDR_SECRET_KEY")
     http_host: str = Field("0.0.0.0", validation_alias="NDR_HTTP_HOST")
     http_port: int = Field(8000, validation_alias="NDR_HTTP_PORT")
@@ -96,8 +115,13 @@ class Settings(BaseSettings):
             # Release forces demo off, even if NDR_DEMO_MODE/NDR_SEED_DEMO ask for it.
             self.demo_mode = False
         if not self.database_url:
-            db_path = self.data_dir / "ndr.db"
-            self.database_url = "sqlite:///" + db_path.as_posix()
+            self.database_url = self._postgres_url_from_components()
+        if str(self.database_url).startswith("sqlite"):
+            raise ValueError(
+                "SQLite is no longer supported (t31): set DATABASE_URL / "
+                "NDR_DATABASE_URL to a postgresql+psycopg:// URL, or configure "
+                "NDR_PG_HOST/NDR_PG_PORT/NDR_PG_USER/NDR_PG_PASSWORD/NDR_PG_DB."
+            )
         if self.seed_demo is None:
             self.seed_demo = bool(self.demo_mode) or self.ndr_env.lower() in (
                 "demo",
@@ -131,13 +155,25 @@ class Settings(BaseSettings):
             )
             return secrets.token_urlsafe(48)
 
+    def _postgres_url_from_components(self) -> str:
+        """Build the psycopg URL from NDR_PG_* components (URL wins when set)."""
+        from urllib.parse import quote
+
+        user = quote(str(self.pg_user), safe="")
+        auth = user
+        if self.pg_password:
+            auth += ":" + quote(str(self.pg_password), safe="")
+        host = str(self.pg_host).strip() or "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return (
+            f"postgresql+psycopg://{auth}@{host}:{int(self.pg_port)}/"
+            f"{quote(str(self.pg_db).strip() or 'sulan_ndr', safe='')}"
+        )
+
     @property
     def is_linux(self) -> bool:
         return sys.platform.startswith("linux")
-
-    @property
-    def is_sqlite(self) -> bool:
-        return bool(self.database_url) and self.database_url.startswith("sqlite")
 
     @property
     def allowed_origin_list(self) -> list[str]:

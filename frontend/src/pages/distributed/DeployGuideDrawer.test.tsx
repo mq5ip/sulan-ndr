@@ -61,6 +61,8 @@ describe('DeployGuideDrawer', () => {
     const root = await screen.findByTestId('deploy-guide-meta');
     expect(root.textContent).toContain('Sulan NDR Probe');
     expect(root.textContent).toContain('1.2.0');
+    expect(root.textContent).not.toContain('20261215');
+    expect(root.textContent).not.toContain('构建');
     const origin = window.location.origin;
     expect(screen.getByTestId('deploy-guide-origin').textContent).toBe(origin);
     expect(screen.getByTestId('deploy-guide-step-tokens').textContent).toContain('创建注册令牌');

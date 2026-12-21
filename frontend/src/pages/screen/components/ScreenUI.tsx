@@ -32,9 +32,9 @@ export interface ScreenHeaderProps {
 
 export function ScreenHeader({ eyebrow, title, description, children }: ScreenHeaderProps) {
   return (
-    <div className="flex h-[52px] shrink-0 items-center justify-between gap-6" data-testid="screen-header">
-      <div className="flex min-w-0 items-center gap-5">
-        <div className="shrink-0">
+    <div className="tj-screen-header-row flex h-[52px] shrink-0 items-center justify-between gap-6" data-testid="screen-header">
+      <div className="tj-screen-header-main flex min-w-0 items-center gap-5">
+        <div className="tj-screen-header-title shrink-0">
           <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-[0.32em] text-gold-500">
             <span className="inline-block h-px w-5 bg-gold-500/60" aria-hidden />
             {eyebrow}
@@ -42,10 +42,10 @@ export function ScreenHeader({ eyebrow, title, description, children }: ScreenHe
           <h1 className="mt-1 font-display text-[28px] font-semibold leading-none tracking-[0.1em] text-ink-1">{title}</h1>
         </div>
         {description ? (
-          <p className="mt-3 max-w-[760px] truncate border-l border-line-2 pl-4 text-screen-small text-ink-3">{description}</p>
+          <p className="tj-screen-header-desc mt-3 max-w-[760px] truncate border-l border-line-2 pl-4 text-screen-small text-ink-3">{description}</p>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-2.5">{children}</div>
+      <div className="tj-screen-header-actions flex shrink-0 items-center gap-2.5">{children}</div>
     </div>
   );
 }
@@ -95,8 +95,8 @@ export function ScreenPanel({
       )}
     >
       {title || eyebrow || actions ? (
-        <header className="flex shrink-0 items-start justify-between gap-3 px-4 pb-1.5 pt-3">
-          <div className="min-w-0">
+        <header className="tj-screen-panel-header flex shrink-0 items-start justify-between gap-3 px-4 pb-1.5 pt-3">
+          <div className="tj-screen-panel-heading min-w-0">
             {eyebrow ? (
               <div className="mb-0.5 font-mono text-[10px] uppercase tracking-[0.24em] text-ink-4">{eyebrow}</div>
             ) : null}
@@ -108,7 +108,7 @@ export function ScreenPanel({
               {subtitle ? <span className="truncate text-caption text-ink-4">{subtitle}</span> : null}
             </div>
           </div>
-          {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+          {actions ? <div className="tj-screen-panel-actions flex shrink-0 items-center gap-2">{actions}</div> : null}
         </header>
       ) : null}
       <div className={cn('min-h-0 min-w-0 flex-1', bodyClassName)}>
@@ -139,21 +139,21 @@ export function ScreenKpi({ label, value, unit, sub, icon, color = 'var(--tj-cya
     <>
       <span className="absolute inset-y-0 left-0 w-[2px] bg-[color:var(--kpi)]" aria-hidden />
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-caption tracking-[0.14em] text-ink-3">{label}</span>
+        <span className="tj-screen-kpi-label truncate text-caption tracking-[0.14em] text-ink-3">{label}</span>
         {icon ? (
           <span
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-[color-mix(in_srgb,var(--kpi)_35%,transparent)] bg-[color-mix(in_srgb,var(--kpi)_12%,transparent)] text-[color:var(--kpi)]"
+            className="tj-screen-kpi-icon flex h-6 w-6 shrink-0 items-center justify-center rounded-sm border border-[color-mix(in_srgb,var(--kpi)_35%,transparent)] bg-[color-mix(in_srgb,var(--kpi)_12%,transparent)] text-[color:var(--kpi)]"
             aria-hidden
           >
             {icon}
           </span>
         ) : null}
       </div>
-      <div className="mt-1.5 flex min-w-0 items-baseline gap-1.5">
-        <span className="tj-nums truncate font-mono text-[30px] font-semibold leading-none tracking-[0.01em] text-ink-1">{value}</span>
-        {unit ? <span className="shrink-0 text-small text-ink-3">{unit}</span> : null}
+      <div className="tj-screen-kpi-value-row mt-1.5 flex min-w-0 items-baseline gap-1.5">
+        <span className="tj-screen-kpi-value tj-nums truncate font-mono text-[30px] font-semibold leading-none tracking-[0.01em] text-ink-1">{value}</span>
+        {unit ? <span className="tj-screen-kpi-unit shrink-0 text-small text-ink-3">{unit}</span> : null}
       </div>
-      {sub ? <div className="mt-2 truncate text-caption text-ink-3">{sub}</div> : null}
+      {sub ? <div className="tj-screen-kpi-sub mt-2 truncate text-caption text-ink-3">{sub}</div> : null}
     </>
   );
   const baseClass = cn(

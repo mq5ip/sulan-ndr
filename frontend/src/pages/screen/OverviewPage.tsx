@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { BackendFreshness } from './components/BackendFreshness';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -49,7 +50,6 @@ import {
   ScreenBadge,
   ScreenEmpty,
   ScreenError,
-  ScreenFreshness,
   ScreenHeader,
   ScreenKpi,
   ScreenPanel,
@@ -567,7 +567,7 @@ export default function OverviewPage() {
   const isReleaseEdition = useIsReleaseEdition();
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="overview-page" data-motion={reduced ? 'off' : 'on'}>
+    <div className="tj-overview-page flex h-full min-h-0 flex-col gap-3" data-testid="overview-page" data-motion={reduced ? 'off' : 'on'}>
       <ScreenHeader
         eyebrow="SCREEN · 01 / OVERVIEW"
         title="态势总览"
@@ -578,8 +578,9 @@ export default function OverviewPage() {
             降级数据
           </ScreenBadge>
         ) : null}
-        <ScreenFreshness
-          updatedAt={overviewQ.dataUpdatedAt || null}
+        <BackendFreshness
+          sources={[overview, traffic]}
+          fallbackUpdatedAt={overviewQ.dataUpdatedAt || null}
           isError={overviewQ.isError || trafficQ.isError}
           loading={overviewQ.isLoading}
         />
@@ -596,7 +597,7 @@ export default function OverviewPage() {
       </ScreenHeader>
 
       {/* KPI 条 */}
-      <div className="grid shrink-0 grid-cols-6 gap-3" data-testid="overview-kpi-row">
+      <div className="grid shrink-0 grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6 xl:gap-3" data-testid="overview-kpi-row">
         <ScreenKpi
           data-testid="kpi-traffic"
           label="总流量"
@@ -661,9 +662,9 @@ export default function OverviewPage() {
           <ScreenError message={overviewError} onRetry={() => void overviewQ.refetch()} retrying={overviewQ.isFetching} />
         </ScreenPanel>
       ) : (
-      <div className="tj-screen-grid grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12">
+      <div className="tj-screen-grid tj-overview-main grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-12">
           {/* 左栏 */}
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
+        <div className="tj-overview-col col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
             <ScreenPanel
               title="告警等级分布"
               subtitle="按严重级"
@@ -757,7 +758,7 @@ export default function OverviewPage() {
           </div>
 
           {/* 中栏 */}
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-5">
+        <div className="tj-overview-col col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-5">
             <ScreenPanel
               title="流量趋势"
               eyebrow="TRAFFIC TREND"
@@ -867,7 +868,7 @@ export default function OverviewPage() {
           </div>
 
           {/* 右栏 */}
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
+        <div className="tj-overview-col col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
             <ScreenPanel
               title="实时告警流"
               eyebrow="LIVE ALERT STREAM"

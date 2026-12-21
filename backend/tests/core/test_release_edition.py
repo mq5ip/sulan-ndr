@@ -281,7 +281,7 @@ def test_release_seed_hook_is_skipped(release_edition, monkeypatch):
     assert calls == []
 
 
-def test_release_startup_without_seeds_or_demo_pcap(tmp_path):
+def test_release_startup_without_seeds_or_demo_pcap(tmp_path, pg_database_url):
     script = tmp_path / "startup_without_demo.py"
     script.write_text(
         "\n".join([
@@ -306,6 +306,14 @@ def test_release_startup_without_seeds_or_demo_pcap(tmp_path):
         encoding="utf-8",
     )
     data_dir = tmp_path / "data"
+    from sqlalchemy.engine import make_url
+
+    from tests.conftest import create_database, drop_database
+
+    base = make_url(pg_database_url)
+    release_db = create_database(
+        base.set(database=f"{base.database}_release").render_as_string(hide_password=False)
+    )
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("NDR_") or key == "DATABASE_URL":
@@ -318,25 +326,30 @@ def test_release_startup_without_seeds_or_demo_pcap(tmp_path):
         "NDR_SEED_DEMO": "true",
         "NDR_ENV": "test",
         "NDR_DATA_DIR": str(data_dir),
-        "DATABASE_URL": "sqlite:///" + (data_dir / "release.db").as_posix(),
+        "DATABASE_URL": release_db,
+        "NDR_DATABASE_URL": release_db,
+        "NDR_TSDB_ENABLED": "0",
         "NDR_SECRET_KEY": "release-startup-secret-0123456789abcdef0123456789",
         "NDR_CAPTURE_AUTO_CREATE": "0",
         "NDR_LOG_LEVEL": "CRITICAL",
         "NDR_RESPONSE_LIVE_ENABLED": "false",
         "NDR_HOST_OPS_ENABLED": "false",
     })
-    proc = subprocess.run(
-        [sys.executable, "-B", str(script)],
-        env=env,
-        cwd=str(tmp_path),
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert proc.returncode == 0, (proc.stdout + "\n" + proc.stderr)[-4000:]
-    assert "STARTUP_OK" in proc.stdout
-    assert "No module named 'app.seeds'" not in proc.stderr
-    assert "No module named 'app.domains.capture.demo_pcap'" not in proc.stderr
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script)],
+            env=env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert proc.returncode == 0, (proc.stdout + "\n" + proc.stderr)[-4000:]
+        assert "STARTUP_OK" in proc.stdout
+        assert "No module named 'app.seeds'" not in proc.stderr
+        assert "No module named 'app.domains.capture.demo_pcap'" not in proc.stderr
+    finally:
+        drop_database(release_db)
 
 
 def test_standard_edition_keeps_demo_features(client, admin_headers):

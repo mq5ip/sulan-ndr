@@ -87,13 +87,35 @@ def _load_active_iocs(db: Session, ioc_type: str, values: Iterable[str], now) ->
     wanted = {v for v in values if v}
     if not wanted:
         return {}
-    rows = db.scalars(
-        select(Ioc).where(
-            Ioc.ioc_type == ioc_type,
-            Ioc.normalized_value.in_(sorted(wanted)),
-            Ioc.is_active.is_(True),
-        )
-    ).all()
+    # During one capture batch remember both hits and candidate misses on
+    # this short-lived Session.  Only values actually observed by the batch
+    # are selected; an unrelated active IOC must never be loaded or cached.
+    # The cache is discarded after the batch commit/rollback.
+    batch_cache = db.info.get("_ndr_ioc_batch_cache")
+    if batch_cache is not None:
+        cached: dict[str, Ioc | None] = batch_cache.setdefault(ioc_type, {})
+        missing = sorted(v for v in wanted if v not in cached)
+        if missing:
+            rows = db.scalars(
+                select(Ioc).where(
+                    Ioc.ioc_type == ioc_type,
+                    Ioc.is_active.is_(True),
+                    Ioc.normalized_value.in_(missing),
+                )
+            ).all()
+            found: dict[str, Ioc] = {}
+            for ioc in rows:
+                if ioc.expires_at is not None and ensure_utc(ioc.expires_at) <= now:
+                    continue
+                found[ioc.normalized_value] = ioc
+            # None is a negative-cache entry: do not re-query this candidate
+            # later in the same batch (nor treat it as an IOC hit).
+            for value in missing:
+                cached[value] = found.get(value)
+        return {v: cached[v] for v in wanted if cached[v] is not None}
+    stmt = select(Ioc).where(Ioc.ioc_type == ioc_type, Ioc.is_active.is_(True))
+    stmt = stmt.where(Ioc.normalized_value.in_(sorted(wanted)))
+    rows = db.scalars(stmt).all()
     found: dict[str, Ioc] = {}
     for ioc in rows:
         if ioc.expires_at is not None and ensure_utc(ioc.expires_at) <= now:
@@ -217,14 +239,19 @@ def _emit_ioc_alerts(
 # ---------------------------------------------------------------------------
 # Entity matchers
 # ---------------------------------------------------------------------------
-def match_flow(db: Session, flow: Any) -> int:
-    """Match an IOC against a flow's src/dst IPs. Returns alerts upserted."""
-    now = utcnow()
+def _flow_candidates(flow: Any) -> list[tuple[str, str, str]]:
     candidates: list[tuple[str, str, str]] = []
     for field, attr in (("src_ip", "src_ip"), ("dst_ip", "dst_ip")):
         val = _norm("ip", getattr(flow, attr, None))
         if val:
             candidates.append(("ip", field, val))
+    return candidates
+
+
+def match_flow(db: Session, flow: Any) -> int:
+    """Match an IOC against a flow's src/dst IPs. Returns alerts upserted."""
+    now = utcnow()
+    candidates = _flow_candidates(flow)
     matches = _query_iocs(db, candidates, now)
     src_ip = getattr(flow, "src_ip", None)
     dst_ip = getattr(flow, "dst_ip", None)
@@ -243,14 +270,20 @@ def match_flow(db: Session, flow: Any) -> int:
     )
 
 
-def match_dns(db: Session, record: Any) -> int:
-    now = utcnow()
+def _dns_candidates(record: Any) -> list[tuple[str, str, str]]:
     candidates: list[tuple[str, str, str]] = []
     query_name = getattr(record, "query_name", None)
     for field, value in _domain_candidates(query_name):
         candidates.append(("domain", field, value))
     for ioc_type, field, value in _answer_candidates(getattr(record, "answers", None)):
         candidates.append((ioc_type, field, value))
+    return candidates
+
+
+def match_dns(db: Session, record: Any) -> int:
+    now = utcnow()
+    candidates = _dns_candidates(record)
+    query_name = getattr(record, "query_name", None)
     matches = _query_iocs(db, candidates, now)
     qname = (str(query_name) if query_name else "?")[:200]
     qtype = getattr(record, "query_type", None) or "A"
@@ -268,8 +301,7 @@ def match_dns(db: Session, record: Any) -> int:
     )
 
 
-def match_tls(db: Session, session: Any) -> int:
-    now = utcnow()
+def _tls_candidates(session: Any) -> list[tuple[str, str, str]]:
     candidates: list[tuple[str, str, str]] = []
     sni = getattr(session, "sni", None)
     for field, value in _domain_candidates(sni):
@@ -285,6 +317,13 @@ def match_tls(db: Session, session: Any) -> int:
         val = _norm("ip", getattr(session, attr, None))
         if val:
             candidates.append(("ip", field, val))
+    return candidates
+
+
+def match_tls(db: Session, session: Any) -> int:
+    now = utcnow()
+    candidates = _tls_candidates(session)
+    sni = getattr(session, "sni", None)
     matches = _query_iocs(db, candidates, now)
     src_ip = getattr(session, "src_ip", None)
     dst_ip = getattr(session, "dst_ip", None)
@@ -302,8 +341,7 @@ def match_tls(db: Session, session: Any) -> int:
     )
 
 
-def match_file(db: Session, rfile: Any) -> int:
-    now = utcnow()
+def _file_candidates(rfile: Any) -> list[tuple[str, str, str]]:
     candidates: list[tuple[str, str, str]] = []
     for attr, ioc_type in (("sha256", "sha256"), ("md5", "md5"), ("sha1", "sha1")):
         val = _norm(ioc_type, getattr(rfile, attr, None))
@@ -328,6 +366,12 @@ def match_file(db: Session, rfile: Any) -> int:
         val = _norm("ip", getattr(rfile, attr, None))
         if val:
             candidates.append(("ip", field, val))
+    return candidates
+
+
+def match_file(db: Session, rfile: Any) -> int:
+    now = utcnow()
+    candidates = _file_candidates(rfile)
     matches = _query_iocs(db, candidates, now)
     prefix = f"样本文件 {getattr(rfile, 'filename', None) or '?'} (sha256={getattr(rfile, 'sha256', None) or '?'})"
     src_ip = getattr(rfile, "source_ip", None) or getattr(rfile, "dest_ip", None)
@@ -388,6 +432,22 @@ _EVENT_TOPICS: list[tuple[str, str]] = [
     ("recovered_file.created", "recovered_file"),
 ]
 
+# Only the columns each matcher reads are loaded for a batch.  In particular a
+# flow alert does not need its large http/metadata JSON or other UI columns.
+_BATCH_COLUMNS: dict[str, tuple[str, ...]] = {
+    "flow": ("id", "src_ip", "src_port", "dst_ip", "dst_port", "src_asset_id", "dst_asset_id"),
+    "dns_record": ("id", "query_name", "query_type", "answers", "src_ip", "dst_ip", "asset_id"),
+    "tls_session": ("id", "sni", "ja3", "ja3s", "cert_sha256", "src_ip", "dst_ip", "dst_port", "asset_id"),
+    "recovered_file": ("id", "filename", "sha256", "md5", "sha1", "source_url", "source_ip", "dest_ip"),
+}
+
+_CANDIDATE_BUILDERS: dict[str, Callable[[Any], list[tuple[str, str, str]]]] = {
+    "flow": _flow_candidates,
+    "dns_record": _dns_candidates,
+    "tls_session": _tls_candidates,
+    "recovered_file": _file_candidates,
+}
+
 
 def _extract_payload(data: Any, spec: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(data, dict):
@@ -416,36 +476,145 @@ def _find_id(payload: dict[str, Any], id_keys: tuple[str, ...]) -> int | None:
     return None
 
 
-def _handle_entity_event(event: Any, entity: str) -> None:
+def _match_entity_in_session(db: Session, event: Any, entity: str) -> None:
     spec = _ENTITY_SPECS[entity]
+    if not isinstance(event, dict):
+        return
+    etype = str(event.get("type") or "")
+    data = event.get("data")
+    payload = _extract_payload(data, spec)
+    if payload is None:
+        return
+    entity_id = _find_id(payload, spec["id_keys"])
+    matcher: Callable[[Session, Any], int] = spec["matcher"]
+    row: Any = None
+    if entity_id is not None:
+        try:
+            row = db.get(spec["model"], entity_id)
+        except Exception:  # noqa: BLE001
+            row = None
+    if row is None:
+        # tolerate inline payloads (no persisted row / id yet)
+        shim_fields = dict(spec["defaults"])
+        shim_fields.update(payload)
+        shim_fields["id"] = entity_id
+        shim_fields["type"] = etype
+        row = SimpleNamespace(**shim_fields)
+    matcher(db, row)
+    db.flush()
+
+
+def _handle_entity_event(event: Any, entity: str) -> None:
     try:
         if not isinstance(event, dict):
             return
-        etype = str(event.get("type") or "")
-        data = event.get("data")
-        payload = _extract_payload(data, spec)
-        if payload is None:
-            return
-        entity_id = _find_id(payload, spec["id_keys"])
-        matcher: Callable[[Session, Any], int] = spec["matcher"]
         with session_scope() as db:
-            row: Any = None
-            if entity_id is not None:
-                try:
-                    row = db.get(spec["model"], entity_id)
-                except Exception:  # noqa: BLE001
-                    row = None
-            if row is None:
-                # tolerate inline payloads (no persisted row / id yet)
-                shim_fields = dict(spec["defaults"])
-                shim_fields.update(payload)
-                shim_fields["id"] = entity_id
-                shim_fields["type"] = etype
-                row = SimpleNamespace(**shim_fields)
-            matcher(db, row)
-            db.flush()
+            _match_entity_in_session(db, event, entity)
     except Exception:  # pragma: no cover - background safety
         logger.exception("intel IOC matcher failed for %s event", entity)
+
+
+def _prefetch_batch_rows(
+    db: Session, wanted: dict[str, set[int]]
+) -> dict[str, dict[int, Any]]:
+    """Load each entity kind once using only matcher-relevant columns."""
+    maps: dict[str, dict[int, Any]] = {}
+    for entity, ids in wanted.items():
+        if not ids:
+            continue
+        model = _ENTITY_SPECS[entity]["model"]
+        columns = [getattr(model, name) for name in _BATCH_COLUMNS[entity]]
+        rows = db.execute(select(*columns).where(model.id.in_(sorted(ids)))).all()
+        maps[entity] = {row.id: SimpleNamespace(**dict(row._mapping)) for row in rows}
+    return maps
+
+
+def _prepare_batch_rows(
+    db: Session, events: list[dict[str, Any]], by_type: dict[str, str]
+) -> list[tuple[str, Any]]:
+    """Resolve payloads/ids once, in event order, with inline fallback intact."""
+    pending: list[tuple[str, dict[str, Any], int | None, str]] = []
+    wanted: dict[str, set[int]] = {}
+    for event in events:
+        entity = by_type.get(str(event.get("type") or ""))
+        if entity is None:
+            continue
+        spec = _ENTITY_SPECS[entity]
+        payload = _extract_payload(event.get("data"), spec)
+        if payload is None:
+            continue
+        entity_id = _find_id(payload, spec["id_keys"])
+        etype = str(event.get("type") or "")
+        pending.append((entity, payload, entity_id, etype))
+        if entity_id is not None:
+            wanted.setdefault(entity, set()).add(entity_id)
+
+    maps = _prefetch_batch_rows(db, wanted)
+    prepared: list[tuple[str, Any]] = []
+    for entity, payload, entity_id, etype in pending:
+        row = maps.get(entity, {}).get(entity_id) if entity_id is not None else None
+        if row is None:
+            # Same inline-payload fallback as _match_entity_in_session: a
+            # missing persisted row must not discard an event's payload.
+            spec = _ENTITY_SPECS[entity]
+            shim_fields = dict(spec["defaults"])
+            shim_fields.update(payload)
+            shim_fields["id"] = entity_id
+            shim_fields["type"] = etype
+            row = SimpleNamespace(**shim_fields)
+        prepared.append((entity, row))
+    return prepared
+
+
+def _prefetch_batch_iocs(
+    db: Session, prepared: list[tuple[str, Any]], now
+) -> None:
+    """One candidate-value SELECT per IOC type for the whole batch.
+
+    The populated per-batch cache, rather than a second matching path, is what
+    the ordinary entity matchers consume: hits and negative misses therefore
+    keep the exact expiry/typing semantics of _load_active_iocs.
+    """
+    by_type: dict[str, set[str]] = {}
+    for entity, row in prepared:
+        for ioc_type, _field, value in _CANDIDATE_BUILDERS[entity](row):
+            by_type.setdefault(ioc_type, set()).add(value)
+    for ioc_type, values in by_type.items():
+        _load_active_iocs(db, ioc_type, values, now)
+
+
+def _handle_capture_batch(events: list[dict[str, Any]]) -> None:
+    """Match a drained capture batch in one session (t27/t43).
+
+    With no active IOC the batch avoids opening a session at all.  Otherwise
+    entity rows and observed IOC candidates are prefetched once per kind/type
+    for the short-lived batch session; alerts, hit counters, flush ordering
+    and commit still use the ordinary matcher/upsert path.  A failure rolls
+    back and falls back to per-event handlers.
+    """
+    by_type = {topic: entity for topic, entity in _EVENT_TOPICS}
+    try:
+        with session_scope() as db:
+            has_ioc = db.scalar(select(Ioc.id).where(Ioc.is_active.is_(True)).limit(1))
+            if has_ioc is None:
+                return
+            db.info["_ndr_ioc_batch_cache"] = {}
+            try:
+                prepared = _prepare_batch_rows(db, events, by_type)
+                if prepared:
+                    _prefetch_batch_iocs(db, prepared, utcnow())
+                    for entity, row in prepared:
+                        _ENTITY_SPECS[entity]["matcher"](db, row)
+                        db.flush()
+                db.flush()
+            finally:
+                db.info.pop("_ndr_ioc_batch_cache", None)
+    except Exception:
+        logger.warning("intel IOC batch failed; retrying events individually", exc_info=True)
+        for event in events:
+            entity = by_type.get(str(event.get("type") or ""))
+            if entity:
+                _handle_entity_event(event, entity)
 
 
 def handle_flow_event(event: Any) -> None:
@@ -480,7 +649,7 @@ def install_hooks(app: Any = None) -> None:
             event_bus.unsubscribe(topic, handler)
         except Exception:  # noqa: BLE001
             pass
-        event_bus.subscribe(topic, handler)
+    event_bus.subscribe_batch([topic for topic, _ in _EVENT_TOPICS], _handle_capture_batch)
     try:
         from .lookup import cleanup_cache_job
 

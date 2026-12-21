@@ -1,7 +1,6 @@
-"""t19: ws tickets stay usable while SQLite is write-locked, audit is bounded."""
+"""t19/t31: ws tickets stay usable while the database is write-locked, audit is bounded."""
 from __future__ import annotations
 
-import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +14,7 @@ from app.core.db import SessionLocal, engine
 from app.core.time import utcnow
 from app.domains.auth import service as auth_service
 from app.models.auth import AuditLog, User, WsTicket
-from tests.conftest import recv_json
+from tests.conftest import pg_connection, recv_json
 
 
 @pytest.fixture(autouse=True)
@@ -148,63 +147,60 @@ def test_ws_ticket_issue_persists_audit_without_db_ticket(client, viewer_token):
     assert server["ticket_store"]["outstanding"] >= 1
 
 
-def test_ticket_audit_restores_pooled_busy_timeout_on_failure(client, users, monkeypatch):
+def test_ticket_audit_uses_transaction_local_lock_timeout(client, users, monkeypatch):
     seen = {}
     original_audit = auth_service._audit
 
     def failing_audit(db, request, *args, **kwargs):
-        seen["during"] = int(
-            db.connection().exec_driver_sql("PRAGMA busy_timeout").scalar() or 0
-        )
+        seen["during"] = db.connection().exec_driver_sql("SHOW lock_timeout").scalar()
         raise RuntimeError("simulated audit failure")
 
     monkeypatch.setattr(auth_service, "_audit", failing_audit)
     with SessionLocal() as db:
         user = db.get(User, users["viewer"].id)
         assert user is not None
-        initial = int(db.connection().exec_driver_sql("PRAGMA busy_timeout").scalar() or 0)
-        assert initial > 0
+        initial = db.connection().exec_driver_sql("SHOW lock_timeout").scalar()
         plain, _ = auth_service.create_ws_ticket(
             db, user=user, auth_kind="jwt", role="viewer", scopes=["*"],
             api_token_id=None, token_version=0, access_exp=None, request=None,
         )
         assert plain.startswith("wst_")
-        assert seen["during"] == auth_service._WS_TICKET_AUDIT_BUSY_TIMEOUT_MS
-        restored = int(db.connection().exec_driver_sql("PRAGMA busy_timeout").scalar() or 0)
+        # The audit INSERT runs with a bounded lock wait inside its transaction.
+        assert seen["during"] == f"{auth_service._WS_TICKET_AUDIT_BUSY_TIMEOUT_MS}ms"
+        db.rollback()
+        # SET LOCAL must not leak into the pooled connection.
+        restored = db.connection().exec_driver_sql("SHOW lock_timeout").scalar()
         assert restored == initial
+        db.rollback()
     monkeypatch.setattr(auth_service, "_audit", original_audit)
 
 
-def test_ticket_issue_and_ws_handshake_survive_sqlite_write_lock(client, viewer_token):
+def test_ticket_issue_and_ws_handshake_survive_database_lock(client, viewer_token):
     headers = _auth_headers(viewer_token)
     first = client.post("/api/v1/auth/ws-ticket", headers=headers)
     assert first.status_code == 201, first.text
     baseline_audits = _audit_count()
     assert baseline_audits >= 1
-    db_file = engine.url.database
-    assert db_file and db_file != ":memory:"
-    holder = sqlite3.connect(db_file, timeout=1.0, isolation_level=None, check_same_thread=False)
-    holder.execute("PRAGMA busy_timeout=1000")
+    # A separate connection blocks every write to audit_logs.  The request path
+    # itself only reads users, so ticket issuance must still answer quickly.
+    holder = pg_connection(str(engine.url))
     try:
-        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("LOCK TABLE audit_logs IN ACCESS EXCLUSIVE MODE")
         started = time.perf_counter()
         locked = client.post("/api/v1/auth/ws-ticket", headers=headers)
         elapsed = time.perf_counter() - started
         assert locked.status_code == 201, locked.text
-        # Old code blocked on the ticket INSERT for the 30s busy_timeout and
-        # returned 500.  A healthy response must not wait for lock release.
+        # The old code waited for the 30s busy timeout and returned 500.
         assert elapsed < 8.0, f"ws-ticket waited {elapsed:.2f}s behind a write lock"
         ticket = locked.json()["ticket"]
-        # Audit is best effort under this lock: the response still succeeds
-        # and the bounded audit attempt is skipped rather than stalling.
-        assert _audit_count() == baseline_audits
         with client.websocket_connect(f"/api/v1/ws?ticket={ticket}") as ws:
             ws.send_json({"action": "ping"})
             assert recv_json(ws, timeout=8.0)["type"] == "pong"
     finally:
-        if holder.in_transaction:
-            holder.execute("ROLLBACK")
+        holder.rollback()
         holder.close()
+    # The bounded audit attempt gave up, so the ticket was issued without one.
+    assert _audit_count() == baseline_audits
     after = client.post("/api/v1/auth/ws-ticket", headers=headers)
     assert after.status_code == 201, after.text
     assert _audit_count() == baseline_audits + 1

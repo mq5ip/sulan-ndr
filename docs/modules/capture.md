@@ -89,3 +89,19 @@
 - `backend/tests/capture/`：`test_pcap_io.py`、`test_parsers.py`、`test_analyzer.py`、`test_demo_pcap.py`、`test_capture_api.py`、`test_capture_health_recovery.py`、`test_capture_bytecode_hygiene.py`、`test_tls_decrypt.py`、`test_tls_decrypt_api.py`（测试支撑 `tls_test_support.py`）。
 - `backend/tests/domains/test_capture.py` 为聚合包装（星号导入上述模块），便于按域运行。
 - 运行：`cd backend && python -B -m pytest tests/capture -q -p no:warnings`；所有测试不使用 skip/xfail。
+## 10. 批量持久化、组提交与写线程观测量（t27）
+
+- `batch_persist.py` 的 `persist_analysis_bulk` 用 Core executemany + `RETURNING id` 一次插入整块 flow 主行（`None` 且有服务端默认值的列跳过不写），DNS/TLS/文件子行仍由 ORM 批量 flush；返回的 flow id 顺序与 flow 列表一致，子行据此回填。
+- `_LiveChunkWriter._run` 一次取出最多 `NDR_CAPTURE_GROUP_CHUNKS` 块组成一个组：先逐块预分析（t24 语义不变，分析失败只计丢弃），再单次 `BEGIN IMMEDIATE`、任务行读取一次、每块一个 SAVEPOINT 调用 `_process_task(..., commit=False, counters=False)`，最后统一提交；计数器与状态事件每组各一次。锁错误重试整组，非锁错误只回滚该块并计丢弃。
+- 失败块的事件隔离：SQLAlchemy 的 SAVEPOINT 回滚会触发 `after_rollback`，`_discard_pending_events` 会清空整个待提交列表；写线程在每块前快照该列表、失败时恢复，只丢失败块自己的事件。
+- 观测：`live_writer_snapshot(task_id)` 提供队列深度/容量、提交/已提交/丢弃/挤出块数、锁重试、持久化次数、组提交数、平均组大小、`commit_ms_avg/max`、已分析/已提交/丢弃的包与字节、线程存活；附加到任务详情、任务列表与 `/health` 的活动任务行（加性字段）。
+- WAL：`core/wal.py` 持久设置 `journal_size_limit`（默认 256MiB，`NDR_SQLITE_JOURNAL_SIZE_LIMIT`），后台线程按 `NDR_SQLITE_CHECKPOINT_INTERVAL_SECONDS`（默认 30s）做 PASSIVE，只有不忙时 TRUNCATE，失败只记录。
+- 回归：`tests/domains/test_capture_batch_persist_t27.py`、`tests/domains/test_capture_progress_t21.py`、`tests/domains/test_capture_write_decoupling.py`、`tests/core/test_events_batch_t27.py`、`tests/core/test_wal_t27.py`、`tests/core/test_snapshot_schedule_t27.py`；吞吐与边界见 `PERFORMANCE.md` §14。
+
+## 11. r15 实时写端背压与批量配额删除
+
+- `_LIVE_GROUP_CHUNKS` 默认 64（`NDR_CAPTURE_GROUP_CHUNKS` 可覆盖，夹取 1..512），在 512-chunk 队列容量内尽量摊销每组 DB 提交固定开销；`_LIVE_CHUNK_PACKETS` 默认 200 可由 `NDR_CAPTURE_CHUNK_PACKETS` 覆盖（10..100000）。
+- 采集读取循环在 `flush()` 提交 chunk 前检查 writer 队列水位：`NDR_CAPTURE_BACKPRESSURE_RATIO` 默认 0.5，达到 `capacity*ratio` 后等待 writer 排空到低水位（`high - capacity//8`，最多等待 15s / stop_event）再提交；`ratio=0` 恢复旧行为。该过载保护避免真实高流量下进入 `shed_chunks` 计数丢弃路径，内核 socket 缓冲对超量帧的丢弃不属于应用计数；已接受 chunk 仍全部持久化、事件顺序不变。
+- `_LiveChunkWriter.snapshot()` 在既有字段基础上加性提供 `prepare_ms_avg/prepare_ms_max/lock_ms_avg/process_ms_avg/commit_only_ms_avg/committed_flows`，用于区分准备、行锁等待、chunk 处理与纯 COMMIT/fsync 时间。
+- pcap 配额/保留删除：`_delete_pcap_rows` 批量删除入选行并在 PostgreSQL 用单个 `storage_path = ANY($1)` distinct 查询判断是否仍被其他行引用；`_apply_pcap_quota` 只拾取 `id,size_bytes` 列并仅加载最终选中的 PcapFile ORM 行，避免每行 `db.flush()+SELECT count(*) WHERE storage_path` 的 N+1 全表扫描。
+- 相关回归：`tests/domains/test_capture_write_decoupling.py`、`tests/domains/test_capture_progress_t21.py`、`tests/capture/test_pcap_quota.py`、`tests/core/test_event_batch_dml_r17.py`。

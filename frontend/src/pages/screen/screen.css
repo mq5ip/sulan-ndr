@@ -475,3 +475,75 @@ html[data-reduce-motion='true'] .tj-ac-edge--flow {
 }
 html[data-reduce-motion='true'] .tj-geo-flow-dot { display: none; }
 html[data-reduce-motion='true'] .tj-geo-arc-arrow { transition: none; }
+
+/* ---------- 地理态势双视角：3D 地球 / 平面世界地图（t30） ---------- */
+.tj-geo-viewbar {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--tj-cyan-500) 5%, transparent), transparent 55%);
+}
+.tj-geo-view-toggle { box-shadow: inset 0 1px 0 color-mix(in srgb, var(--tj-ink-1) 6%, transparent); }
+.tj-geo-view-btn {
+  border: 0;
+  background: transparent;
+  color: var(--tj-ink-3);
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+.tj-geo-view-btn:hover { color: var(--tj-ink-1); }
+.tj-geo-view-btn.is-active {
+  color: var(--tj-cyan-500);
+  background: color-mix(in srgb, var(--tj-cyan-500) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tj-cyan-500) 38%, transparent);
+}
+.tj-geo-view-btn:focus-visible { outline: 1px solid var(--tj-cyan-500); outline-offset: 1px; }
+.tj-geo-map--flat {
+  cursor: grab;
+  min-height: 520px;
+  touch-action: none;
+  background-image:
+    linear-gradient(180deg, color-mix(in srgb, var(--tj-cyan-700) 10%, transparent), transparent 34%),
+    radial-gradient(ellipse 72% 66% at 50% 44%, color-mix(in srgb, var(--tj-cyan-500) 11%, transparent), transparent 72%),
+    repeating-linear-gradient(90deg, transparent 0 39px, color-mix(in srgb, var(--tj-cyan-500) 3%, transparent) 39px 40px);
+}
+.tj-geo-map--flat.is-dragging-pan { cursor: move; }
+.tj-geo-map--flat .tj-geo-land--flat {
+  fill: color-mix(in srgb, var(--tj-cyan-500) 13%, transparent);
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 48%, transparent);
+  stroke-width: 0.7;
+}
+.tj-geo-map--flat .tj-geo-graticule--flat path {
+  fill: none;
+  stroke: color-mix(in srgb, var(--tj-cyan-500) 14%, transparent);
+  stroke-width: 0.55;
+}
+.tj-geo-map--flat .tj-geo-label { fill: color-mix(in srgb, var(--tj-ink-1) 82%, var(--tj-cyan-500)); }
+.tj-geo-map--flat .tj-geo-scan { opacity: 0.38; height: 72px; }
+.tj-geo-map--flat .tj-geo-flow-dot { filter: drop-shadow(0 0 2px currentColor); }
+@media (max-width: 1279px) {
+  .tj-geo-map--flat { min-height: 500px; }
+}
+@media (max-width: 639px) {
+  .tj-geo-viewbar { gap: 4px; padding-left: 10px; padding-right: 10px; }
+  .tj-geo-view-btn { padding-left: 8px; padding-right: 8px; }
+  .tj-geo-map--flat { min-height: 450px; }
+  .tj-geo-map--flat .tj-geo-label { font-size: 9px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tj-geo-view-btn { transition: none; }
+}
+html[data-reduce-motion='true'] .tj-geo-view-btn { transition: none; }
+
+/* ---------- v1.0.15 大屏充盈（r3）：宽屏高可视区让网格行轨吃满剩余高度 ----------
+   仅覆盖 <1280 单列滚动与 ≤850 高矮窗口滚动（screenF26.css 既有分支）的补集；
+   隐式 auto 行轨在 align-content:stretch 下吃满 flex-1 网格的剩余高度（地图随行轨增高）；
+   高度不足时 auto 行轨仍按内容收缩并可内部滚动，不裁切地图。 */
+@media (min-width: 1280px) and (min-height: 851px) {
+  .tj-geo-page .tj-geo-layout-grid.tj-screen-grid {
+    align-content: stretch;
+  }
+  /* 国家排行的 max-h 440px / min-h 240px 只适配旧宽屏：高屏时封顶会留白，900 高时又会挤压“未知位置”。
+     宽屏高屏改为随侧栏剩余高度伸缩，列表继续在面板内部滚动。 */
+  .tj-geo-page .tj-geo-side .tj-geo-country-wrap > [data-testid='geo-country-list'] {
+    min-height: 0;
+    max-height: none;
+  }
+}

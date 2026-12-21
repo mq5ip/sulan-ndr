@@ -6,6 +6,7 @@ import time
 from datetime import timedelta
 
 from sqlalchemy.exc import OperationalError
+from psycopg.errors import DeadlockDetected
 
 from app.core import utcnow
 from app.domains.capture import router as capture_router, service as capture_service
@@ -15,7 +16,7 @@ from app.models import CaptureTask
 
 
 def _lock_error() -> OperationalError:
-    return OperationalError("INSERT INTO flows ...", {}, Exception("database is locked"))
+    return OperationalError("INSERT INTO flows ...", {}, DeadlockDetected("deadlock detected"))
 
 
 def _live_task(db_session) -> int:
@@ -54,8 +55,9 @@ def test_pending_analysis_counts_once_overlay_and_becomes_durable_on_commit(db_s
             analyzed.set()
             assert release.wait(5.0)
             raise _lock_error()
-        task_obj.packets_captured = int(task_obj.packets_captured or 0) + 10
-        task_obj.bytes_captured = int(task_obj.bytes_captured or 0) + 1000
+        # The grouped writer calls _process_task with counters=False and adds the
+        # returned deltas to capture_tasks itself, so the fake must not also
+        # mutate the row or the chunk would be counted twice.
 
     monkeypatch.setattr(capture_service.analyzer, "analyze_raw_packets", fake_analyze)
     monkeypatch.setattr(capture_service, "_process_task", fake_process)
@@ -137,12 +139,11 @@ def _valid_udp_chunk(start: int, count: int) -> list[RawPacket]:
     ]
 
 
-def test_real_writer_analysis_advances_under_external_sqlite_write_lock(db_session):
-    """t24: no fakes. Real analyzer, writer, WAL reader and held BEGIN IMMEDIATE."""
-    import sqlite3
+def test_real_writer_analysis_advances_under_external_row_lock(db_session):
+    """t24/t31: no fakes. Real analyzer, writer and a held capture_tasks row lock."""
+    from tests.conftest import pg_connection
 
     task_id = _live_task(db_session)
-    db_path = db_session.get_bind().url.database
     writer = capture_service._LiveChunkWriter(task_id, maxsize=16)
     holder = None
 
@@ -176,28 +177,29 @@ def test_real_writer_analysis_advances_under_external_sqlite_write_lock(db_sessi
         assert durable_before.packets_captured == baseline_packets
         assert durable_before.bytes_captured == baseline_bytes
 
-        # A separate connection holds SQLite's writer slot.  The writer may
-        # read WAL/TLS keys and analyze, but cannot BEGIN IMMEDIATE/commit.
-        holder = sqlite3.connect(db_path, timeout=5.0, isolation_level=None, check_same_thread=False)
-        holder.execute("PRAGMA busy_timeout=5000")
-        holder.execute("BEGIN IMMEDIATE")
-        assert holder.in_transaction
+        # A separate connection holds the capture_tasks row lock.  The writer
+        # may read TLS keys and analyze, but it cannot update or commit.
+        holder = pg_connection(str(db_session.get_bind().url))
+        holder.execute("SELECT id FROM capture_tasks WHERE id = %s FOR UPDATE", (int(task_id),))
 
         queued = [_valid_udp_chunk(10, 2), _valid_udp_chunk(12, 3), _valid_udp_chunk(15, 1)]
         for chunk in queued:
             writer.submit(chunk)
-        first_packets = len(queued[0])
-        first_bytes = sum(len(packet.data) for packet in queued[0])
-        wait_for(lambda: writer.analyzed_packets == baseline_packets + first_packets)
+        queued_packets = sum(len(chunk) for chunk in queued)
+        queued_bytes = sum(len(packet.data) for chunk in queued for packet in chunk)
+        # t27 group commit analyzes the whole group before waiting for the
+        # write lock, so every queued chunk is visible immediately while the
+        # database still holds only the baseline.
+        wait_for(lambda: writer.analyzed_packets == baseline_packets + queued_packets)
 
         # The lock is still held, no new chunk is committed, yet analysis is
         # visible both as writer counters and through the API/health mappings.
-        assert holder.in_transaction
+        assert not holder.closed
         assert writer.lock_retries == 0
         assert writer.committed_chunks == 1 and writer.committed_packets == baseline_packets
         assert writer.committed_bytes == baseline_bytes
-        assert writer.effective_packets() == baseline_packets + first_packets
-        assert writer.effective_bytes() == baseline_bytes + first_bytes
+        assert writer.effective_packets() == baseline_packets + queued_packets
+        assert writer.effective_bytes() == baseline_bytes + queued_bytes
         assert writer.analyzed_packets - writer.dropped_packets == writer.effective_packets()
 
         db_session.expire_all()
@@ -205,24 +207,24 @@ def test_real_writer_analysis_advances_under_external_sqlite_write_lock(db_sessi
         assert pending.packets_captured == baseline_packets  # durable count unchanged
         assert pending.bytes_captured == baseline_bytes
         assert capture_service.live_counter_overlay(task_id, pending.packets_captured, pending.bytes_captured) == {
-            "packets_captured": baseline_packets + first_packets,
-            "bytes_captured": baseline_bytes + first_bytes,
+            "packets_captured": baseline_packets + queued_packets,
+            "bytes_captured": baseline_bytes + queued_bytes,
         }
         api_row = capture_router._task_response(pending)
-        assert api_row["packets_captured"] == baseline_packets + first_packets
-        assert api_row["bytes_captured"] == baseline_bytes + first_bytes
+        assert api_row["packets_captured"] == baseline_packets + queued_packets
+        assert api_row["bytes_captured"] == baseline_bytes + queued_bytes
         health_row = capture_service._health_task_row(pending)
-        assert health_row["packets_captured"] == baseline_packets + first_packets
-        assert health_row["bytes_captured"] == baseline_bytes + first_bytes
+        assert health_row["packets_captured"] == baseline_packets + queued_packets
+        assert health_row["bytes_captured"] == baseline_bytes + queued_bytes
 
-        holder.execute("ROLLBACK")
+        holder.rollback()
         holder.close()
         holder = None
         assert writer.finish(drain_timeout=20.0) is True
     finally:
         if holder is not None:
             try:
-                holder.execute("ROLLBACK")
+                holder.rollback()
             except Exception:
                 pass
             holder.close()

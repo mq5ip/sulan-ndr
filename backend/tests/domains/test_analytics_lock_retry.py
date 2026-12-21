@@ -1,4 +1,4 @@
-"""Regression tests: a transient SQLite lock must not fail detectors or kill capture."""
+"""Regression tests: a transient PostgreSQL lock must not fail detectors or kill capture."""
 from __future__ import annotations
 
 import threading
@@ -15,7 +15,9 @@ from app.models import CaptureTask
 
 
 def _lock_error() -> OperationalError:
-    return OperationalError("INSERT INTO alerts ...", {}, Exception("database is locked"))
+    from psycopg.errors import DeadlockDetected
+
+    return OperationalError("INSERT INTO alerts ...", {}, DeadlockDetected("deadlock detected"))
 
 
 class _FakeDb:
@@ -30,7 +32,7 @@ class _FakeDb:
         self.rollbacks += 1
 
 
-def test_run_all_retries_detector_after_sqlite_lock(monkeypatch):
+def test_run_all_retries_detector_after_database_lock(monkeypatch):
     monkeypatch.setattr(analytics_service.time, "sleep", lambda _s: None)
     calls = {"n": 0}
 

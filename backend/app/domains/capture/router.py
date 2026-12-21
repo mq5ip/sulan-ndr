@@ -50,6 +50,9 @@ def _task_response(task: CaptureTask) -> dict[str, Any]:
     payload.update(service.live_counter_overlay(
         task.id, int(payload.get("packets_captured") or 0), int(payload.get("bytes_captured") or 0),
     ))
+    writer = service.live_writer_snapshot(task.id)
+    if writer is not None:
+        payload["writer"] = writer
     return payload
 
 

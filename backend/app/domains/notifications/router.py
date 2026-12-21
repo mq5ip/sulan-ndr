@@ -296,7 +296,9 @@ def list_deliveries(
     if ref_type:
         stmt = stmt.where(NotificationDelivery.ref_type == ref_type)
     if ref_id is not None:
-        stmt = stmt.where(NotificationDelivery.ref_id == ref_id)
+        # ref_id is a VARCHAR column; passing an int binds an INTEGER parameter
+        # and PostgreSQL rejects varchar = integer (t31, SQLite tolerated it).
+        stmt = stmt.where(NotificationDelivery.ref_id == str(ref_id))
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     order_cols = {"created_at": NotificationDelivery.created_at, "id": NotificationDelivery.id,
                   "updated_at": NotificationDelivery.updated_at, "sent_at": NotificationDelivery.sent_at}
@@ -477,7 +479,7 @@ def list_broadcasts(
     if ref_type:
         stmt = stmt.where(Broadcast.ref_type == ref_type)
     if ref_id is not None:
-        stmt = stmt.where(Broadcast.ref_id == ref_id)
+        stmt = stmt.where(Broadcast.ref_id == str(ref_id))
     if start:
         stmt = stmt.where(Broadcast.created_at >= parse_datetime(start, "start"))
     if end:

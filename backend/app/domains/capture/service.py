@@ -7,12 +7,14 @@ import queue
 import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import String, any_, bindparam, delete, func, select, text, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core import (
     AppError,
@@ -28,6 +30,7 @@ from app.core import (
     settings,
     utcnow,
 )
+from app.core.events import PENDING_EVENTS_KEY
 from app.core.settings_service import demo_setting_disabled
 from app.core.db import is_locked_error
 from app.models.alert import Alert
@@ -35,6 +38,7 @@ from app.models.incident import AttackChainNode
 from app.models.traffic import CaptureTask, DnsRecord, Flow, PcapFile, RecoveredFile, TlsSession
 
 from . import analyzer, bpf, file_carver, interfaces, live_capture, pcap_io, storage, tls_keys
+from .batch_persist import persist_analysis_bulk
 from .analyzer import DnsRecordData, FileData, FlowResult, TlsData
 from .packet import parse_raw_packet
 from .pcap_io import RawPacket
@@ -47,16 +51,25 @@ STARTABLE_STATUSES = ("pending", "stopped")
 _LIVE_CHUNK_PACKETS = 200
 _LIVE_FLUSH_SECONDS = 3.0
 # t18: the live reader never waits for the database.  Chunks are handed to a
-# dedicated writer thread through a bounded queue; the writer retries SQLite
-# lock errors until they commit.  Only when the backlog budget is exhausted do
-# we shed the oldest queued chunk (logged + counted) instead of freezing the
-# packet loop (and therefore the health telemetry).
+# dedicated writer thread through a bounded queue; the writer retries transient
+# database errors (PostgreSQL serialization/deadlock/lock timeouts) until they
+# commit.  Only when the backlog budget is exhausted do we shed the oldest
+# queued chunk (logged + counted) instead of freezing the packet loop (and
+# therefore the health telemetry).
 _LIVE_WRITE_QUEUE_CHUNKS = 512
 _LIVE_WRITE_DRAIN_SECONDS = 30.0
 _LIVE_WRITE_BACKOFF_BASE = 0.25
 _LIVE_WRITE_BACKOFF_MAX = 2.0
+# t27: group several queued chunks into one write transaction.  At 20 flows per
+# chunk the dominant cost is one WAL fsync per commit; a group amortises it while
+# keeping the same per-chunk accounting and event order.  t57/r15: on the large
+# real-host database the per-group fsync/B-tree wait dominated, so a 64-chunk
+# group (operator-overridable via NDR_CAPTURE_GROUP_CHUNKS) amortises fixed
+# commit overhead while staying below the 512-chunk queue capacity.
+_LIVE_GROUP_CHUNKS = 64
 _PCAP_DISK_HYSTERESIS_PERCENT = 5
 _pcap_quota_lock = threading.Lock()
+_live_analysis_scope = threading.local()
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +185,7 @@ class _LiveTelemetry:
 _live_stats: dict[int, _LiveTelemetry] = {}
 _live_stats_lock = threading.Lock()
 # t21: active live writers expose analyzed-but-not-yet-committed counters to
-# readers.  SQLite may keep a writer waiting on another connection, but
+# readers.  The writer may wait on a row lock or a slow group commit, but
 # packet/byte progress remains observable instead of freezing at the last
 # committed chunk.
 _live_writers: dict[int, "_LiveChunkWriter"] = {}
@@ -227,6 +240,13 @@ def live_counter_overlay(task_id: int, packets_captured: int, bytes_captured: in
         "packets_captured": max(int(packets_captured or 0), writer.effective_packets()),
         "bytes_captured": max(int(bytes_captured or 0), writer.effective_bytes()),
     }
+
+
+def live_writer_snapshot(task_id: int) -> dict[str, Any] | None:
+    """Additive per-task writer counters for /capture and /health (t27)."""
+    with _live_writers_lock:
+        writer = _live_writers.get(int(task_id))
+    return writer.snapshot() if writer is not None else None
 
 
 # ---------------------------------------------------------------------------
@@ -396,30 +416,62 @@ def _ensure_replay_pcap(db: Session, task: CaptureTask) -> int | None:
     return pf.id
 
 
-def _store_generated_pcap(db: Session, task: CaptureTask, packets: Sequence[RawPacket], *, kind: str, source: str) -> int | None:
+def _build_generated_pcap_artifact(
+    task_id: int, task_name: str, interface: str | None, created_by: int | None,
+    packets: Sequence[RawPacket], *, kind: str, source: str,
+) -> dict[str, Any] | None:
+    """Build, hash and durably store one pcap outside any DB transaction.
+
+    The returned metadata is everything needed to INSERT PcapFile later.  The
+    file is already written/fsynced/replaced before a caller can reference it,
+    so parallel preparation never weakens the durable-before-reference rule.
+    """
     if not packets:
         return None
     data = pcap_io.build_pcap_bytes(list(packets), link_type=packets[0].link_type or 1)
-    rel, digest, size = storage.store_pcap_run(data, task_id=task.id, name=task.name, kind=kind)
+    rel, digest, size = storage.store_pcap_run(data, task_id=task_id, name=task_name, kind=kind)
     stamps = [ensure_utc(p.ts) for p in packets]
-    pf = PcapFile(
-        filename=f"{kind}-task{task.id}-{digest[:8]}.pcap",
-        storage_path=rel,
-        size_bytes=size,
-        sha256=digest,
-        packet_count=len(packets),
-        start_time=min(stamps),
-        end_time=max(stamps),
-        capture_task_id=task.id,
-        source=source,
-        interface=task.interface,
-        link_type=packets[0].link_type or 1,
-        description=f"{'演示流量' if source == 'generated' else '采集流量'}: {task.name}",
-        created_by=task.created_by,
-    )
+    return {
+        "filename": f"{kind}-task{task_id}-{digest[:8]}.pcap",
+        "storage_path": rel,
+        "size_bytes": size,
+        "sha256": digest,
+        "packet_count": len(packets),
+        "start_time": min(stamps),
+        "end_time": max(stamps),
+        "capture_task_id": task_id,
+        "source": source,
+        "interface": interface,
+        "link_type": packets[0].link_type or 1,
+        "description": f"{'演示流量' if source == 'generated' else '采集流量'}: {task_name}",
+        "created_by": created_by,
+    }
+
+
+def _record_generated_pcap(db: Session, artifact: dict[str, Any]) -> int:
+    """Reference an already durable pcap artifact from the current transaction."""
+    pf = PcapFile(**artifact)
     db.add(pf)
     db.flush()
     return pf.id
+
+
+def _live_pcap_task_metadata(task_id: int) -> dict[str, Any] | None:
+    """Short read-only snapshot for preparing pcaps before taking the write lock."""
+    with SessionLocal() as db:
+        task = db.get(CaptureTask, task_id)
+        if task is None:
+            return None
+        return {"id": task.id, "name": task.name, "interface": task.interface, "created_by": task.created_by}
+
+
+def _store_generated_pcap(db: Session, task: CaptureTask, packets: Sequence[RawPacket], *, kind: str, source: str) -> int | None:
+    artifact = _build_generated_pcap_artifact(
+        task.id, task.name, task.interface, task.created_by, packets, kind=kind, source=source,
+    )
+    if artifact is None:
+        return None
+    return _record_generated_pcap(db, artifact)
 
 
 # ---------------------------------------------------------------------------
@@ -709,18 +761,48 @@ def _analyze_packets_with_tls(packets: Sequence[RawPacket], tls_key_map: dict[st
 
 
 def _pre_analyze_live_chunk(task_id: int, chunk: Sequence[RawPacket]):
-    """Analyze one live chunk before the writer reserves SQLite's write slot.
+    """Analyze one live chunk before the writer takes its task-row lock.
 
-    The short read transaction loads keys and is closed before CPU analysis;
-    WAL readers do not wait for a held BEGIN IMMEDIATE writer.  Returning None
+    The short read transaction loads keys and is closed before CPU analysis, so
+    the connection is not held while the writer waits for its row lock.  Returning None
     when the task row is already gone preserves the writer's dropped_chunks
     accounting without inventing analysis progress for a deleted task.
     """
+    scope = getattr(_live_analysis_scope, "current", None)
+    if scope is not None and scope["task_id"] == task_id:
+        if not scope["exists"]:
+            return None
+        return _analyze_packets_with_tls(chunk, scope["tls_key_map"])
     with SessionLocal() as db:
         if db.get(CaptureTask, task_id) is None:
             return None
         tls_key_map = _load_tls_decryption_keys(db, chunk)
     return _analyze_packets_with_tls(chunk, tls_key_map)
+
+
+def _load_live_analysis_scope(task_id: int) -> dict[str, Any] | None:
+    """Read task liveness and TLS keys once for a writer group (t65).
+
+    This is only an optimization of the read-only pre-analysis: the task row
+    is still locked and checked again in the write transaction.  Returning a
+    scope with exists=False preserves the old per-chunk drop accounting when
+    the task was deleted before analysis.  Any database error makes the caller
+    fall back to the original per-chunk path, preserving partial-drop behavior.
+    """
+    try:
+        with SessionLocal() as db:
+            scope: dict[str, Any] = {"task_id": task_id, "exists": False, "tls_key_map": {}}
+            if db.get(CaptureTask, task_id) is None:
+                return scope
+            scope["exists"] = True
+            try:
+                scope["tls_key_map"] = tls_keys.get_tls_key_map(db)
+            except Exception:  # noqa: BLE001
+                logger.warning("failed to load TLS key store; continuing without decryption", exc_info=True)
+            return scope
+    except Exception:  # noqa: BLE001
+        logger.warning("live analysis scope read failed; falling back to per-chunk pre-analysis", exc_info=True)
+        return None
 
 
 def _process_task(
@@ -734,13 +816,22 @@ def _process_task(
     pcap_kind: str | None = None,
     on_analyzed: Any = None,
     analysis: Any = None,
+    commit: bool = True,
+    first_flow_id: int | None = None,
+    counters: bool = True,
+    pcap_prepared: bool = False,
+    pcap_artifact: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Analyze (unless precomputed) one batch and persist it atomically.
 
     t24 live writers pass analysis computed before acquiring the write lock,
-    so the batch is never analyzed twice across SQLite lock retries.
+    so the batch is never analyzed twice when a lock retry replays the chunk.
     on_analyzed still serves callers that let this function analyze; a caller
     supplying a precomputed result reports its own progress once.
+
+    t27 grouped live writers pass counters=False and add the returned deltas to
+    the task row once per group, so a group of chunks costs one counter UPDATE
+    and one status event instead of one per chunk.
     """
     cfg = task.config if isinstance(task.config, dict) else {}
     preserve = bool(cfg.get("preserve_timestamps"))
@@ -764,33 +855,83 @@ def _process_task(
     if task.mode == "replay":
         pcap_file_id = _ensure_replay_pcap(db, task)
     elif packets and pcap_source:
-        try:
-            with db.begin_nested():
-                pcap_file_id = _store_generated_pcap(db, task, packets, kind=pcap_kind or "demo", source=pcap_source)
-        except Exception as exc:
-            # Lock contention must abort the whole batch so flush() can retry;
-            # any other failure only loses this artifact, never the session.
-            if is_locked_error(exc):
-                raise
-            logger.exception("failed to store pcap for task %s", task.id)
-            pcap_file_id = None
+        if pcap_prepared:
+            # t59: the live writer already wrote/fsynced the file before this
+            # transaction.  Only its PcapFile reference is transactional now.
+            if pcap_artifact is not None:
+                # The file was prepared from an unlocked metadata snapshot.
+                # Keep the established row semantics by taking the mutable
+                # descriptive fields from the task row inside the write lock.
+                artifact = dict(pcap_artifact)
+                artifact.update(
+                    interface=task.interface,
+                    created_by=task.created_by,
+                    description=f"{'演示流量' if artifact['source'] == 'generated' else '采集流量'}: {task.name}",
+                )
+                try:
+                    with db.begin_nested():
+                        pcap_file_id = _record_generated_pcap(db, artifact)
+                except Exception as exc:
+                    if is_locked_error(exc):
+                        raise
+                    logger.exception("failed to record prepared pcap for task %s", task.id)
+                    pcap_file_id = None
+        else:
+            try:
+                with db.begin_nested():
+                    pcap_file_id = _store_generated_pcap(db, task, packets, kind=pcap_kind or "demo", source=pcap_source)
+            except Exception as exc:
+                # Lock contention must abort the whole batch so flush() can retry;
+                # any other failure only loses this artifact, never the session.
+                if is_locked_error(exc):
+                    raise
+                logger.exception("failed to store pcap for task %s", task.id)
+                pcap_file_id = None
 
     # --- persist flows / dns / tls / files ---
     probe_id = cfg.get("probe_id")
-    flow_ids: list[int] = []
-    for fr in analysis.flows:
-        try:
-            with db.begin_nested():
-                fid = _persist_flow(db, task, fr, pcap_file_id=pcap_file_id, probe_id=probe_id)
-            flow_ids.append(fid)
-        except Exception as exc:
-            if is_locked_error(exc):
-                raise
-            logger.exception("failed to persist flow %s (task %s)", fr.flow_key, task.id)
+    # t27: one savepoint and two bulk flushes per chunk instead of per-flow
+    # savepoint/FK flushes.  A non-lock error rolls back only this savepoint and
+    # falls back to the legacy per-flow path; lock errors abort for a whole-chunk
+    # retry.  Event order and post-commit publishing are shared with _persist_flow.
+    flow_ids: list[int] | None = persist_analysis_bulk(
+        db, task, analysis, pcap_file_id=pcap_file_id, probe_id=probe_id,
+        first_flow_id=first_flow_id,
+    )
+    if flow_ids is None:
+        flow_ids = []
+        for fr in analysis.flows:
+            try:
+                with db.begin_nested():
+                    fid = _persist_flow(db, task, fr, pcap_file_id=pcap_file_id, probe_id=probe_id)
+                flow_ids.append(fid)
+            except Exception as exc:
+                if is_locked_error(exc):
+                    raise
+                logger.exception("failed to persist flow %s (task %s)", fr.flow_key, task.id)
 
-    task.packets_captured = int(task.packets_captured or 0) + int(analysis.packets_total or 0)
-    task.bytes_captured = int(task.bytes_captured or 0) + int(analysis.bytes_total or 0)
-    task.flows_parsed = int(task.flows_parsed or 0) + len(flow_ids)
+    # t27: add the chunk deltas with one Core UPDATE and keep the identity map in
+    # sync via set_committed_value.  Assigning the ORM attributes made the task
+    # row dirty, so every savepoint release inside a grouped live write ran an
+    # UPDATE flush (about 1.5 ms per chunk); the explicit statement keeps one
+    # UPDATE per chunk and no ORM flush.
+    packets_delta = int(analysis.packets_total or 0)
+    bytes_delta = int(analysis.bytes_total or 0)
+    flow_delta = len(flow_ids)
+    if counters and (packets_delta or bytes_delta or flow_delta):
+        db.execute(
+            update(CaptureTask)
+            .where(CaptureTask.id == task.id)
+            .values(
+                packets_captured=func.coalesce(CaptureTask.packets_captured, 0) + packets_delta,
+                bytes_captured=func.coalesce(CaptureTask.bytes_captured, 0) + bytes_delta,
+                flows_parsed=func.coalesce(CaptureTask.flows_parsed, 0) + flow_delta,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        set_committed_value(task, "packets_captured", int(task.packets_captured or 0) + packets_delta)
+        set_committed_value(task, "bytes_captured", int(task.bytes_captured or 0) + bytes_delta)
+        set_committed_value(task, "flows_parsed", int(task.flows_parsed or 0) + flow_delta)
     used_client_randoms = [
         fr.tls.client_random
         for fr in analysis.flows
@@ -804,8 +945,12 @@ def _process_task(
     if finalize:
         task.status = "completed"
         task.stopped_at = utcnow()
-    _emit_status(db, task)
-    db.commit()
+    if counters or finalize:
+        _emit_status(db, task)
+    # t27: a live writer commits a whole group of chunks in one transaction and
+    # passes commit=False here; every other caller keeps the historical commit.
+    if commit:
+        db.commit()
 
     span = 0.0
     if analysis.first_ts and analysis.last_ts:
@@ -1166,6 +1311,41 @@ def _live_write_queue_chunks() -> int:
     return max(1, min(value, 8192))
 
 
+def _live_group_chunks() -> int:
+    raw = os.environ.get("NDR_CAPTURE_GROUP_CHUNKS", "")
+    try:
+        value = int(raw) if str(raw).strip() else _LIVE_GROUP_CHUNKS
+    except (TypeError, ValueError):
+        value = _LIVE_GROUP_CHUNKS
+    return max(1, min(value, 512))
+
+
+def _live_chunk_packets() -> int:
+    raw = os.environ.get("NDR_CAPTURE_CHUNK_PACKETS", "")
+    try:
+        value = int(raw) if str(raw).strip() else _LIVE_CHUNK_PACKETS
+    except (TypeError, ValueError):
+        value = _LIVE_CHUNK_PACKETS
+    return max(10, min(value, 100000))
+
+
+def _live_backpressure_ratio() -> float:
+    """Writer queue high-water ratio at which live packet reading pauses.
+
+    0 disables admission pacing (legacy behavior).  Default 0.5 keeps the
+    bounded queue far from capacity so steady-state operation never reaches
+    the counted shed path; the reader resumes when the writer drains a group.
+    """
+    raw = os.environ.get("NDR_CAPTURE_BACKPRESSURE_RATIO", "")
+    try:
+        value = float(raw) if str(raw).strip() else 0.5
+    except (TypeError, ValueError):
+        value = 0.5
+    if value != value:  # NaN
+        value = 0.5
+    return max(0.0, min(value, 0.95))
+
+
 def _live_write_drain_seconds() -> float:
     raw = os.environ.get("NDR_CAPTURE_WRITE_DRAIN_SECONDS", "")
     try:
@@ -1178,7 +1358,7 @@ def _live_write_drain_seconds() -> float:
 
 
 def _retry_on_lock(fn, *, attempts: int = 6, base_delay: float = 0.2, label: str = "capture"):
-    """Run *fn* retrying only SQLite lock/busy errors (t18).
+    """Run *fn* retrying only transient database lock/serialization errors (t18).
 
     Each attempt must use its own session; ``session_scope`` rolls back on
     failure.  Raises the last exception when attempts are exhausted or when the
@@ -1199,29 +1379,28 @@ def _retry_on_lock(fn, *, attempts: int = 6, base_delay: float = 0.2, label: str
         raise last_exc
 
 
-def _begin_immediate_write(db: Session) -> None:
-    """Reserve SQLite's writer slot before the writer thread mutates rows (t21/t24).
+def _lock_capture_task_row(db: Session, task_id: int) -> None:
+    """Serialize the live writer on its capture task row (t31, replaces BEGIN IMMEDIATE).
 
-    A deferred transaction that starts with SELECT and upgrades to UPDATE
-    immediately fails with SQLITE_BUSY_SNAPSHOT if any other connection
-    committed while analysis was running.  That upgrade failure bypasses the
-    usual busy wait and repeatedly starved live-capture flushes.  BEGIN
-    IMMEDIATE waits through the configured busy_timeout.  The live writer
-    already completed its pure analysis before calling this helper (t24);
-    after reserving the slot it only reloads the task and persists the
-    precomputed result in one transaction.  Other database dialects are
-    unchanged."""
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite":
-        db.execute(text("BEGIN IMMEDIATE"))
+    PostgreSQL has MVCC writers instead of SQLite's single database-wide write
+    lock, so a group no longer needs to reserve the whole database.  Locking
+    just the task row keeps the previous per-task ordering guarantee (counter
+    updates, status events and the group commit stay serialized per task) and
+    leaves flow inserts and other tasks free to proceed concurrently.  The
+    helper also reloads the task under the lock, so the caller sees fresh
+    counters instead of a snapshot from before the wait.
+    """
+    db.execute(
+        select(CaptureTask.id).where(CaptureTask.id == int(task_id)).with_for_update()
+    ).scalar()
 
 
 class _LiveChunkWriter:
     """Persist live-capture chunks off the packet-reading thread (t18).
 
-    Before t18 the reader called the DB flush inline; while SQLite reported
-    ``database is locked`` (busy_timeout 30s x retries) the loop stopped
-    calling ``_live_record`` and capture_health reported packets_stale.
+    Before t18 the reader called the DB flush inline; while the database kept
+    reporting lock contention the loop stopped calling ``_live_record`` and
+    capture_health reported packets_stale.
     Now the reader only enqueues a chunk; this thread owns the session,
     retries lock contention without dropping the chunk and commits in order.
     """
@@ -1238,6 +1417,10 @@ class _LiveChunkWriter:
         self.committed_chunks = 0
         self.dropped_chunks = 0
         self.shed_chunks = 0
+        # t72: preparation (owner) and persistence (worker) both adjust
+        # analyzed/drop counters. A lock prevents lost read-modify-write
+        # updates; it is never held across analysis, I/O or a DB call.
+        self._stats_lock = threading.RLock()
         self.lock_retries = 0
         # Populated after pre-lock decoding/analysis (before this writer can
         # commit). Health/task responses use these for the t21/t24 overlay.
@@ -1247,6 +1430,20 @@ class _LiveChunkWriter:
         self.committed_bytes = 0
         self.dropped_packets = 0
         self.dropped_bytes = 0
+        # t27 observability: persistence time includes any lock wait/backoff.
+        self.commit_ms_total = 0.0
+        self.commit_ms_max = 0.0
+        self.prepare_ms_total = 0.0
+        self.prepare_ms_max = 0.0
+        self.prepare_groups = 0
+        self.lock_ms_total = 0.0
+        self.process_ms_total = 0.0
+        self.commit_only_ms_total = 0.0
+        self.persist_attempts = 0
+        self.groups_committed = 0
+        self.group_chunks_total = 0
+        self.committed_flows_total = 0
+        self.started_mono = time.monotonic()
 
     def start(self) -> None:
         with _live_writers_lock:
@@ -1258,10 +1455,64 @@ class _LiveChunkWriter:
         return self._closed
 
     def effective_packets(self) -> int:
-        return max(0, self.analyzed_packets - self.dropped_packets)
+        with self._stats_lock:
+            return max(0, self.analyzed_packets - self.dropped_packets)
 
     def effective_bytes(self) -> int:
-        return max(0, self.analyzed_bytes - self.dropped_bytes)
+        with self._stats_lock:
+            return max(0, self.analyzed_bytes - self.dropped_bytes)
+
+    def queue_depth(self) -> int:
+        return int(self._queue.qsize())
+
+    def queue_capacity(self) -> int:
+        return int(self._queue.maxsize)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Additive writer observability for task/health payloads (t27)."""
+        attempts = int(self.persist_attempts)
+        return {
+            "queue_depth": int(self._queue.qsize()),
+            "queue_capacity": int(self._queue.maxsize),
+            "submitted_chunks": int(self.submitted_chunks),
+            "committed_chunks": int(self.committed_chunks),
+            "dropped_chunks": int(self.dropped_chunks),
+            "shed_chunks": int(self.shed_chunks),
+            "lock_retries": int(self.lock_retries),
+            "persist_attempts": attempts,
+            "groups_committed": int(self.groups_committed),
+            "group_chunks_avg": round(self.group_chunks_total / self.groups_committed, 2) if self.groups_committed else 0.0,
+            "group_chunks_limit": _live_group_chunks(),
+            "commit_ms_avg": round(self.commit_ms_total / attempts, 3) if attempts else 0.0,
+            "commit_ms_max": round(self.commit_ms_max, 3),
+            "prepare_ms_avg": round(self.prepare_ms_total / self.prepare_groups, 3) if self.prepare_groups else 0.0,
+            "prepare_ms_max": round(self.prepare_ms_max, 3),
+            "lock_ms_avg": round(self.lock_ms_total / attempts, 3) if attempts else 0.0,
+            "process_ms_avg": round(self.process_ms_total / attempts, 3) if attempts else 0.0,
+            "commit_only_ms_avg": round(self.commit_only_ms_total / attempts, 3) if attempts else 0.0,
+            "committed_flows": int(self.committed_flows_total),
+            "analyzed_packets": int(self.analyzed_packets),
+            "analyzed_bytes": int(self.analyzed_bytes),
+            "committed_packets": int(self.committed_packets),
+            "committed_bytes": int(self.committed_bytes),
+            "dropped_packets": int(self.dropped_packets),
+            "dropped_bytes": int(self.dropped_bytes),
+            "alive": bool(self._thread.is_alive()),
+        }
+
+    def _record_persist_ms(self, started: float) -> None:
+        elapsed = max(0.0, (time.monotonic() - started) * 1000.0)
+        self.persist_attempts += 1
+        self.commit_ms_total += elapsed
+        if elapsed > self.commit_ms_max:
+            self.commit_ms_max = elapsed
+
+    def _record_prepare_ms(self, started: float) -> None:
+        elapsed = max(0.0, (time.monotonic() - started) * 1000.0)
+        self.prepare_groups += 1
+        self.prepare_ms_total += elapsed
+        if elapsed > self.prepare_ms_max:
+            self.prepare_ms_max = elapsed
 
     def submit(self, chunk: list[RawPacket]) -> None:
         """Hand a chunk to the writer without ever blocking the reader."""
@@ -1308,69 +1559,191 @@ class _LiveChunkWriter:
             return False
         return True
 
+    def _account_unsubmitted_prepared(self, prepared: Any) -> None:
+        """Account a prepared group whose submission failed before persistence.
+
+        Its pcap files may already exist and its analysis counters were already
+        published, so it cannot vanish from the effective/drop accounting. This
+        runs only after the previous future has finished (on failure, no worker
+        is alive), and mirrors a non-retryable whole-group rollback.
+        """
+        items = prepared[0]
+        with self._stats_lock:
+            self.dropped_chunks += len(items)
+            self.dropped_packets += sum(item[2] for item in items)
+            self.dropped_bytes += sum(item[3] for item in items)
+
     def _run(self) -> None:
         try:
-            while True:
-                try:
-                    chunk = self._queue.get(timeout=0.25)
-                except queue.Empty:
-                    if self._closed:
-                        return
-                    continue
-                try:
-                    self._write_chunk(chunk)
-                finally:
-                    self._queue.task_done()
+            # t72: overlap pure preparation with the durable DB transaction.
+            # One persistence worker preserves group commit order. The owner
+            # thread never starts preparing a later group before the previous
+            # database group has finished, so at most two groups are in flight
+            # (one committing, one being prepared). Queue size and shedding are
+            # untouched: the existing reader-side admission policy still sees
+            # the same bounded queue and sheds its oldest queued chunk on Full.
+            persistence = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"ndr-capture-persist-{self.task_id}")
+            pending: Any = None
+            try:
+                while True:
+                    try:
+                        chunk = self._queue.get(timeout=0.25)
+                    except queue.Empty:
+                        if self._closed:
+                            break
+                        continue
+                    group = [chunk]
+                    limit = _live_group_chunks()
+                    while len(group) < limit:
+                        try:
+                            group.append(self._queue.get_nowait())
+                        except queue.Empty:
+                            break
+                    prepare_started = time.monotonic()
+                    try:
+                        prepared = self._prepare_chunks(group)
+                    except BaseException:
+                        for _ in group:
+                            self._queue.task_done()
+                        raise
+                    self._record_prepare_ms(prepare_started)
+                    if prepared is None:
+                        for _ in group:
+                            self._queue.task_done()
+                    else:
+                        try:
+                            # A failed previous commit is raised here before the
+                            # next group is submitted. Its task_done callback has
+                            # already released only that group's queue entries.
+                            if pending is not None:
+                                pending.result()
+                            pending = persistence.submit(self._persist_chunks, *prepared)
+                            pending.add_done_callback(lambda _future, count=len(group): [self._queue.task_done() for _ in range(count)])
+                        except BaseException:
+                            # The current group was never submitted to the DB.
+                            # Account it here: unlike an ordinary non-lock DB
+                            # error (handled inside _persist_chunks), a failed
+                            # prior future or submit itself returns control here.
+                            self._account_unsubmitted_prepared(prepared)
+                            for _ in group:
+                                self._queue.task_done()
+                            raise
+                if pending is not None:
+                    pending.result()
+            finally:
+                persistence.shutdown(wait=True)
         finally:
             with _live_writers_lock:
                 if _live_writers.get(self.task_id) is self:
                     _live_writers.pop(self.task_id, None)
 
-    def _write_chunk(self, chunk: list[RawPacket]) -> None:
+    def _prepare_chunks(self, chunks: list[list[RawPacket]]):
         # t24: pure analysis (TLS key lookup + packet parsing) runs before the
-        # writer reserves SQLite's single writer slot.  Under a long external
-        # BEGIN IMMEDIATE the read-only TLS lookup still succeeds in WAL, and
-        # progress becomes visible immediately rather than only after unlock.
+        # writer takes its per-task row lock, so progress becomes visible
+        # immediately rather than only after the wait.
+        # t27: up to _LIVE_GROUP_CHUNKS queued chunks share one transaction and
+        # one commit, so one commit (and one fsync) covers the whole group.
+        # Per-chunk accounting, event order and drop semantics are unchanged.
+        # t72: preparation is side-effect free with respect to the durable DB
+        # (the read-only liveness/TLS scope and pcap file writes are unchanged),
+        # so the queue owner can run it while the persistence worker commits
+        # the preceding group. _write_chunks remains the synchronous entry.
+        items: list[tuple[list[RawPacket], Any, int, int]] = []
+        _live_analysis_scope.current = _load_live_analysis_scope(self.task_id)
         try:
-            analysis = _pre_analyze_live_chunk(self.task_id, chunk)
-        except Exception:  # noqa: BLE001 - mirrors persistence drop semantics
-            self.dropped_chunks += 1
-            logger.exception(
-                "live capture chunk analysis failed (task=%s); dropping %s packets",
-                self.task_id, len(chunk),
-            )
-            return
-        if analysis is None:
-            self.dropped_chunks += 1
-            return
+            for chunk in chunks:
+                try:
+                    analysis = _pre_analyze_live_chunk(self.task_id, chunk)
+                except Exception:  # noqa: BLE001 - mirrors persistence drop semantics
+                    with self._stats_lock:
+                        self.dropped_chunks += 1
+                    logger.exception(
+                        "live capture chunk analysis failed (task=%s); dropping %s packets",
+                        self.task_id, len(chunk),
+                    )
+                    continue
+                if analysis is None:
+                    with self._stats_lock:
+                        self.dropped_chunks += 1
+                    continue
+                chunk_packets = int(analysis.packets_total or 0)
+                chunk_bytes = int(analysis.bytes_total or 0)
+                # Counted once before any lock wait; retries reuse this result.
+                with self._stats_lock:
+                    self.analyzed_packets += chunk_packets
+                    self.analyzed_bytes += chunk_bytes
+                items.append((chunk, analysis, chunk_packets, chunk_bytes))
+        finally:
+            _live_analysis_scope.current = None
+        if not items:
+            return None
 
+        # t59: pcap writes used to happen one by one inside the group lock.
+        # Prepare all real RawPacket artifacts first: each store_pcap_run still
+        # does write+fsync+atomic replace, but independent fsync waits overlap
+        # (bounded 8 workers).  Only the DB references happen in the transaction.
+        prepared_pcaps: list[dict[str, Any] | None] = [None] * len(items)
+        prepared_flags = [False] * len(items)
+        pcap_meta = _live_pcap_task_metadata(self.task_id)
+        if pcap_meta is not None:
+            real_pcap_indices = [
+                i for i, (chunk, _analysis, _packets, _bytes) in enumerate(items)
+                if chunk and isinstance(chunk[0], RawPacket)
+            ]
+            for i in real_pcap_indices:
+                prepared_flags[i] = True
+
+            def build_pcap_artifact(item_index: int) -> dict[str, Any] | None:
+                try:
+                    return _build_generated_pcap_artifact(
+                        pcap_meta["id"], pcap_meta["name"], pcap_meta["interface"], pcap_meta["created_by"],
+                        items[item_index][0], kind="live", source="live",
+                    )
+                except Exception:  # noqa: BLE001 - mirrors old per-chunk pcap failure semantics
+                    logger.exception("failed to prepare pcap for task %s", self.task_id)
+                    return None
+
+            if real_pcap_indices:
+                workers = min(8, len(real_pcap_indices))
+                if workers == 1:
+                    prepared_pcaps[real_pcap_indices[0]] = build_pcap_artifact(real_pcap_indices[0])
+                else:
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ndr-pcap-prep") as pool:
+                        built = list(pool.map(build_pcap_artifact, real_pcap_indices))
+                    for i, artifact in zip(real_pcap_indices, built):
+                        prepared_pcaps[i] = artifact
+
+        return items, prepared_flags, prepared_pcaps
+
+    def _write_chunks(self, chunks: list[list[RawPacket]]) -> None:
+        """Synchronously prepare and durably persist one group (t27 API)."""
+        prepared = self._prepare_chunks(chunks)
+        if prepared is not None:
+            self._persist_chunks(*prepared)
+
+    def _persist_chunks(self, items: list[tuple[list[RawPacket], Any, int, int]],
+                        prepared_flags: list[bool], prepared_pcaps: list[dict[str, Any] | None]) -> None:
+        """Durably persist a prepared group. The DB transaction ends before return."""
+        persist_started = time.monotonic()
         attempt = 0
-        chunk_packets = 0
-        chunk_bytes = 0
-
-        def on_analyzed(metrics: dict[str, int]) -> None:
-            nonlocal chunk_packets, chunk_bytes
-            chunk_packets = int(metrics.get("packets", 0))
-            chunk_bytes = int(metrics.get("bytes", 0))
-            self.analyzed_packets += chunk_packets
-            self.analyzed_bytes += chunk_bytes
-
-        # Called exactly once before any lock wait.  Persistence retries reuse
-        # the same precomputed AnalysisResult and never call this again.
-        on_analyzed({
-            "packets": int(analysis.packets_total or 0),
-            "bytes": int(analysis.bytes_total or 0),
-        })
         while True:
+            committed = 0
+            committed_packets = 0
+            committed_bytes = 0
+            committed_flows = 0
+            dropped_now = 0
+            dropped_packets_now = 0
+            dropped_bytes_now = 0
             try:
                 with session_scope() as db:
-                    # SQLite WAL: a deferred session that reads first and writes
-                    # later gets SQLITE_BUSY_SNAPSHOT immediately when another
-                    # writer committed meanwhile. Auth/background writers made
-                    # that retry loop starve for minutes. Reserve the single
-                    # writer slot up front (busy_timeout still applies) so every
-                    # retry is an ordinary wait and then commits atomically.
-                    _begin_immediate_write(db)
+                    # t31: lock this task row before persisting the group.
+                    # PostgreSQL writers are MVCC (no database-wide write lock),
+                    # so only per-task ordering needs the row lock; a lock wait
+                    # or deadlock surfaces as a retryable SQLSTATE and the group
+                    # is retried with its analysis reused.
+                    lock_started = time.monotonic()
+                    _lock_capture_task_row(db, self.task_id)
+                    self.lock_ms_total += max(0.0, (time.monotonic() - lock_started) * 1000.0)
                     task = db.get(CaptureTask, self.task_id)
                     if task is None:
                         # The row existed for the read-only pre-analysis but was
@@ -1378,27 +1751,136 @@ class _LiveChunkWriter:
                         # expose analyzed progress for a task that no longer
                         # exists; this matches the old missing-row accounting
                         # (dropped_chunks only, no dropped_packets).
-                        self.analyzed_packets = max(0, self.analyzed_packets - chunk_packets)
-                        self.analyzed_bytes = max(0, self.analyzed_bytes - chunk_bytes)
-                        self.dropped_chunks += 1
+                        total_packets = sum(item[2] for item in items)
+                        total_bytes = sum(item[3] for item in items)
+                        with self._stats_lock:
+                            self.analyzed_packets = max(0, self.analyzed_packets - total_packets)
+                            self.analyzed_bytes = max(0, self.analyzed_bytes - total_bytes)
+                            self.dropped_chunks += len(items)
+                        self._record_persist_ms(persist_started)
                         return
-                    _process_task(
-                        db, task, packets=chunk, finalize=False, rebase=False,
-                        pcap_source="live", pcap_kind="live",
-                        analysis=analysis,
+                    # t31: reserve one contiguous id range for the whole group
+                    # from the flows sequence (one round trip).  Explicit ids
+                    # keep the per-chunk max(id) read away; nextval already
+                    # advanced the sequence, so a chunk that falls back to the
+                    # legacy per-flow path cannot collide with the reservation.
+                    total_reserved = sum(
+                        len(getattr(analysis, "flows", ()) or ())
+                        for _chunk, analysis, _packets, _bytes in items
                     )
-                self.committed_chunks += 1
-                self.committed_packets += chunk_packets
-                self.committed_bytes += chunk_bytes
+                    if total_reserved:
+                        flow_cursor = int(
+                            db.execute(
+                                text(
+                                    "SELECT nextval(pg_get_serial_sequence('flows', 'id')) "
+                                    "FROM generate_series(1, :n)"
+                                ),
+                                {"n": int(total_reserved)},
+                            ).scalars().first()
+                            or 1
+                        )
+                    else:
+                        flow_cursor = 1
+                    process_started = time.monotonic()
+                    for item_index, (chunk, analysis, chunk_packets, chunk_bytes) in enumerate(items):
+                        chunk_first_flow_id = flow_cursor
+                        flow_cursor += len(getattr(analysis, "flows", ()) or ())
+                        # t27: events are deferred on the session until its commit.
+                        # A savepoint rollback fires after_rollback, which drops the
+                        # whole pending list - including events queued by earlier
+                        # chunks in this group that will still commit.  Snapshot the
+                        # list and restore it if this chunk fails, so only the failed
+                        # chunk's events are discarded.
+                        pending_before = list(db.info.get(PENDING_EVENTS_KEY, ()))
+                        try:
+                            # No chunk savepoint here: persist_analysis_bulk opens
+                            # its own (and the legacy per-flow fallback opens one per
+                            # row), so a chunk still rolls back atomically.  The
+                            # second SAVEPOINT/RELEASE pair cost about 1.2 ms per
+                            # chunk in compiled-statement overhead.
+                            chunk_result = _process_task(
+                                db, task, packets=chunk, finalize=False, rebase=False,
+                                pcap_source="live", pcap_kind="live",
+                                analysis=analysis, commit=False,
+                                first_flow_id=chunk_first_flow_id,
+                                counters=False,
+                                pcap_prepared=prepared_flags[item_index],
+                                pcap_artifact=prepared_pcaps[item_index],
+                            )
+                            committed += 1
+                            committed_packets += chunk_packets
+                            committed_bytes += chunk_bytes
+                            if isinstance(chunk_result, dict):
+                                committed_flows += int(chunk_result.get("flows") or 0)
+                        except Exception as exc:  # noqa: BLE001
+                            if is_locked_error(exc):
+                                raise
+                            db.info[PENDING_EVENTS_KEY] = pending_before
+                            # One bad chunk must not lose the rest of the group;
+                            # its savepoint is rolled back and it is counted as a
+                            # drop once the group commits.
+                            dropped_now += 1
+                            dropped_packets_now += chunk_packets
+                            dropped_bytes_now += chunk_bytes
+                            logger.exception(
+                                "live capture flush failed (task=%s); dropping %s packets",
+                                self.task_id, len(chunk),
+                            )
+                    self.process_ms_total += max(0.0, (time.monotonic() - process_started) * 1000.0)
+                    # t27: one counter UPDATE and one status event per group
+                    # instead of per chunk; the in-memory task row is kept in
+                    # sync so the payload carries the post-group numbers.
+                    if committed_packets or committed_bytes or committed_flows:
+                        db.execute(
+                            update(CaptureTask)
+                            .where(CaptureTask.id == task.id)
+                            .values(
+                                packets_captured=func.coalesce(CaptureTask.packets_captured, 0) + committed_packets,
+                                bytes_captured=func.coalesce(CaptureTask.bytes_captured, 0) + committed_bytes,
+                                flows_parsed=func.coalesce(CaptureTask.flows_parsed, 0) + committed_flows,
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        set_committed_value(task, "packets_captured", int(task.packets_captured or 0) + committed_packets)
+                        set_committed_value(task, "bytes_captured", int(task.bytes_captured or 0) + committed_bytes)
+                        set_committed_value(task, "flows_parsed", int(task.flows_parsed or 0) + committed_flows)
+                        _emit_status(db, task)
+                    commit_started = time.monotonic()
+                    db.commit()
+                    self.commit_only_ms_total += max(0.0, (time.monotonic() - commit_started) * 1000.0)
+                # Applied only after the group commit succeeded; a lock retry
+                # discards these local counters because the transaction rolled
+                # back and nothing in it persisted.
+                self.committed_chunks += committed
+                self.committed_packets += committed_packets
+                self.committed_bytes += committed_bytes
+                self.committed_flows_total += committed_flows
+                if committed:
+                    self.groups_committed += 1
+                    self.group_chunks_total += committed
+                with self._stats_lock:
+                    self.dropped_chunks += dropped_now
+                self.dropped_packets += dropped_packets_now
+                self.dropped_bytes += dropped_bytes_now
+                self._record_persist_ms(persist_started)
                 return
             except Exception as exc:  # noqa: BLE001
                 if not is_locked_error(exc):
-                    self.dropped_chunks += 1
-                    self.dropped_packets += chunk_packets
-                    self.dropped_bytes += chunk_bytes
-                    logger.exception("live capture flush failed (task=%s); dropping %s packets", self.task_id, len(chunk))
+                    # The whole group transaction rolled back: no chunk in it
+                    # persisted, so every analysed chunk is a drop.
+                    total_packets = sum(item[2] for item in items)
+                    total_bytes = sum(item[3] for item in items)
+                    with self._stats_lock:
+                        self.dropped_chunks += len(items)
+                    self.dropped_packets += total_packets
+                    self.dropped_bytes += total_bytes
+                    self._record_persist_ms(persist_started)
+                    logger.exception(
+                        "live capture flush failed (task=%s); dropping %s chunks / %s packets",
+                        self.task_id, len(items), total_packets,
+                    )
                     return
-                # Transient SQLite lock: never drop the chunk; back off and retry
+                # Transient lock/serialization error: never drop the chunk; back off and retry
                 # until the commit succeeds (or the task row disappears).
                 attempt += 1
                 self.lock_retries += 1
@@ -1460,6 +1942,24 @@ def _run_live(task_id: int, handle: _Runner) -> None:
                 chunk = _apply_filters(chunk, bpf_filter)
             if not chunk:
                 return
+            # r15 admission pacing: when persistence is slower than raw packet
+            # arrival (as on the real host mirror), pause reading instead of
+            # filling the bounded writer queue into the counted shed path.
+            # Kernel socket drops absorb excess frames; accepted chunks are
+            # still persisted in full and writer shed/dropped stay zero.
+            ratio = _live_backpressure_ratio()
+            if ratio > 0.0:
+                capacity = writer.queue_capacity()
+                high_water = max(1, int(capacity * ratio))
+                low_water = max(0, high_water - max(1, capacity // 8))
+                if writer.queue_depth() >= high_water:
+                    wait_started = time.monotonic()
+                    while (
+                        not handle.stop_event.is_set()
+                        and writer.queue_depth() > low_water
+                        and (time.monotonic() - wait_started) < 15.0
+                    ):
+                        time.sleep(0.05)
             writer.submit(chunk)
 
         def finalize_status() -> None:
@@ -1482,6 +1982,7 @@ def _run_live(task_id: int, handle: _Runner) -> None:
                 return True
             return False
 
+        chunk_packets = _live_chunk_packets()
         try:
             try:
                 for raw in live_capture.iter_live_packets(
@@ -1499,7 +2000,7 @@ def _run_live(task_id: int, handle: _Runner) -> None:
                         _live_record(task_id, raw)
                     if handle.stop_event.is_set():
                         break
-                    if len(buffer) >= _LIVE_CHUNK_PACKETS or (time.monotonic() - last_flush) >= _LIVE_FLUSH_SECONDS:
+                    if len(buffer) >= chunk_packets or (time.monotonic() - last_flush) >= _LIVE_FLUSH_SECONDS:
                         flush()
                     if budget_exhausted():
                         break
@@ -1916,7 +2417,7 @@ def slice_alert_pcap(
 # ---------------------------------------------------------------------------
 def _health_task_row(task: CaptureTask) -> dict[str, Any]:
     counters = live_counter_overlay(task.id, int(task.packets_captured or 0), int(task.bytes_captured or 0))
-    return {
+    row = {
         "id": task.id,
         "name": task.name,
         "mode": task.mode,
@@ -1929,6 +2430,10 @@ def _health_task_row(task: CaptureTask) -> dict[str, Any]:
         "packets_captured": counters["packets_captured"],
         "bytes_captured": counters["bytes_captured"],
     }
+    writer = live_writer_snapshot(task.id)
+    if writer is not None:
+        row["writer"] = writer
+    return row
 
 
 def capture_health(db: Session | None = None) -> dict[str, Any]:
@@ -2397,13 +2902,53 @@ def _pcap_refs(db: Session) -> tuple[set[int], set[str]]:
     return ref_alerts, ref_nodes
 
 
+def _delete_pcap_rows(db: Session, pfs: Sequence[PcapFile], stale_paths: list[str]) -> int:
+    """Delete many pcap rows and queue unreferenced storage paths in one pass.
+
+    The old helper deleted and flushed one row then ran a per-row
+    ``SELECT count(*) ... WHERE storage_path = ?`` (there is no index on that
+    column) inside the quota loop.  At high capture rates the periodic quota
+    job deleted thousands of files per run, turning each pass into millions of
+    repeated table scans while holding a long transaction that contended with
+    the live writer.  Bulk DELETE + one distinct-path check preserves the
+    shared-upload-path semantics without the N+1 scans.
+    """
+    rows = [pf for pf in pfs if pf is not None]
+    if not rows:
+        return 0
+    ids = [int(pf.id) for pf in rows if pf.id is not None]
+    paths = list(dict.fromkeys(str(pf.storage_path) for pf in rows if pf.storage_path))
+    if ids:
+        db.execute(delete(PcapFile).where(PcapFile.id.in_(ids)))
+        db.flush()
+    if paths:
+        remaining: set[str] = set()
+        bind = db.get_bind()
+        dialect = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect == "postgresql":
+            from sqlalchemy.dialects.postgresql import ARRAY
+
+            remaining = set(
+                db.scalars(
+                    select(PcapFile.storage_path)
+                    .where(PcapFile.storage_path == any_(bindparam("deleted_paths", paths, type_=ARRAY(String))))
+                    .distinct()
+                ).all()
+            )
+        else:
+            for start in range(0, len(paths), 400):
+                chunk = paths[start:start + 400]
+                remaining.update(
+                    db.scalars(
+                        select(PcapFile.storage_path).where(PcapFile.storage_path.in_(chunk)).distinct()
+                    ).all()
+                )
+        stale_paths.extend(path for path in paths if path not in remaining)
+    return len(rows)
+
+
 def _delete_pcap_row(db: Session, pf: PcapFile, stale_paths: list[str]) -> None:
-    path = pf.storage_path
-    db.delete(pf)
-    db.flush()
-    others = db.scalar(select(func.count()).select_from(PcapFile).where(PcapFile.storage_path == path))
-    if not others:
-        stale_paths.append(path)
+    _delete_pcap_rows(db, [pf], stale_paths)
 
 
 def _apply_pcap_quota(
@@ -2433,18 +2978,27 @@ def _apply_pcap_quota(
             need = max(need, max(0, effective_used - target_used))
     if need <= 0:
         return
-    candidates = db.scalars(select(PcapFile).order_by(PcapFile.created_at.asc(), PcapFile.id.asc())).all()
+    # Scan only the columns needed for selection; hydrating tens of thousands
+    # of PcapFile ORM objects every 30s stole GIL time from the live writer.
+    candidate_rows = db.execute(
+        select(PcapFile.id, PcapFile.size_bytes)
+        .where(PcapFile.related_alert_id.is_(None), PcapFile.related_incident_id.is_(None))
+        .order_by(PcapFile.created_at.asc(), PcapFile.id.asc())
+    ).all()
     freed = 0
-    deleted = 0
-    for pf in candidates:
+    delete_ids: list[int] = []
+    for pcap_id, size_bytes in candidate_rows:
         if freed >= need:
             break
-        if _pcap_is_referenced(pf, ref_alerts, ref_nodes):
+        if int(pcap_id) in ref_alerts or str(pcap_id) in ref_nodes:
             continue
-        size = max(int(pf.size_bytes or 0), 0)
-        _delete_pcap_row(db, pf, stale_paths)
-        freed += size
-        deleted += 1
+        delete_ids.append(int(pcap_id))
+        freed += max(int(size_bytes or 0), 0)
+    to_delete: list[PcapFile] = []
+    if delete_ids:
+        # Hydrate only the selected rows (usually a small unreferenced tail).
+        to_delete = list(db.scalars(select(PcapFile).where(PcapFile.id.in_(delete_ids))).all())
+    deleted = _delete_pcap_rows(db, to_delete, stale_paths)
     removed["pcaps"] += deleted
     if deleted:
         logger.info("pcap quota removed %d file(s), freed ~%d bytes (need %d)", deleted, freed, need)
@@ -2491,12 +3045,13 @@ def run_retention() -> dict[str, int]:
                 if pcap_days > 0:
                     cutoff = now - timedelta(days=pcap_days)
                     old_pcaps = db.scalars(select(PcapFile).where(PcapFile.created_at < cutoff)).all()
+                    old_to_delete = []
                     for pf in old_pcaps:
                         if _pcap_is_referenced(pf, ref_alerts, ref_nodes):
                             continue
                         age_freed += max(int(pf.size_bytes or 0), 0)
-                        _delete_pcap_row(db, pf, stale_paths)
-                        removed["pcaps"] += 1
+                        old_to_delete.append(pf)
+                    removed["pcaps"] += _delete_pcap_rows(db, old_to_delete, stale_paths)
 
                 _apply_pcap_quota(db, ref_alerts, ref_nodes, removed, stale_paths, pending_free_bytes=age_freed)
 

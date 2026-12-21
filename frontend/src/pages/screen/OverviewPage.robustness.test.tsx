@@ -184,3 +184,48 @@ describe('OverviewPage 对真实响应形状漂移的韧性（回归：页面运
     expect(screen.queryByTestId('boom')).toBeNull();
   });
 });
+
+describe('F26 OverviewPage 快照新鲜度与响应式结构', () => {
+  beforeEach(() => {
+    mocks.overview.mockReset();
+    mocks.traffic.mockReset();
+    mocks.wsTypes.length = 0;
+  });
+  afterEach(() => {
+    for (const c of clients) c.clear();
+    clients = [];
+    vi.restoreAllMocks();
+  });
+
+  it('取最旧来源的 generated_at 显示陈旧，KPI/主栅格保留两列、三列与桌面六列响应式入口', async () => {
+    const oldIso = new Date(Date.now() - 300_000).toISOString();
+    const newIso = new Date(Date.now() - 10_000).toISOString();
+    const o = clone(canonicalOverview);
+    Object.assign(o, { generated_at: oldIso, snapshot_stale: true, snapshot_age_ms: 300_000 });
+    const t = clone(canonicalTraffic);
+    Object.assign(t, { generated_at: newIso });
+    mocks.overview.mockResolvedValue(o);
+    mocks.traffic.mockResolvedValue(t);
+    renderOverview();
+    await screen.findByTestId('overview-alert-stream');
+    const badge = screen.getByTestId('backend-freshness');
+    expect(badge.getAttribute('data-state')).toBe('stale');
+    expect(badge.getAttribute('data-generated-at')).toBe(oldIso);
+    expect(Number(badge.getAttribute('data-age-ms'))).toBeGreaterThanOrEqual(300_000);
+    expect(badge.textContent).toContain('数据陈旧 · 后台重建中');
+    expect(badge.textContent).toContain('不是客户端请求完成时间');
+    expect(screen.queryByTestId('screen-freshness')).toBeNull();
+    expect(screen.queryByTestId('boom')).toBeNull();
+
+    const page = screen.getByTestId('overview-page');
+    expect(page.className).toContain('tj-overview-page');
+    const kpiRow = screen.getByTestId('overview-kpi-row');
+    for (const cls of ['shrink-0', 'grid-cols-2', 'sm:grid-cols-3', 'xl:grid-cols-6']) {
+      expect(kpiRow.className.split(/\s+/)).toContain(cls);
+    }
+    const main = page.querySelector('.tj-overview-main');
+    expect(main).not.toBeNull();
+    expect(main!.classList.contains('tj-screen-grid')).toBe(true);
+    expect(main!.querySelectorAll('.tj-overview-col').length).toBe(3);
+  });
+});

@@ -1,5 +1,7 @@
 # 溯澜 NDR 部署文档（DEPLOYMENT）
 
+> **PostgreSQL/TimescaleDB 改造优先提示（2026-12-18）**：当前原生安装/升级会自动尝试准备 PostgreSQL 16 + TimescaleDB（官方 PGDG/Timescale 源；尊重外部 URL、复用预装高版本、不降级）；也可用 `--pg-offline-dir` 完整本地包、`--mode docker` 或预装后 `--skip-postgres-install`。本文旧 SQLite/36-wheel/无数据库 compose 段落仅作历史记录，可能尚未逐句改写。新契约、日志排障与证据见 [POSTGRESQL_DEPLOYMENT.md](POSTGRESQL_DEPLOYMENT.md)、39-wheel 清单见 `deploy/wheelhouse/README.md`。自动安装只在假命令状态机验证，openEuler EL9 包依赖与真实 Linux 全链路未实测。
+
 > 适用范围：openEuler 24.03 LTS（x86_64 / aarch64），支持 **native（systemd，默认）** 与 **docker（compose）** 两种模式，以及 **在线（dnf/pip）** 与 **离线（manylinux wheelhouse / 离线包 / 镜像 tar）** 两种交付方式。
 > 所有部署动作的唯一入口是 `install.sh`（源码仓库中为 `src/install.sh`，发布 ZIP 解压后位于包顶层）；安装完成后生成 `ndrctl` 包装命令（默认 `/usr/local/bin/ndrctl`）做日常运维。正式发布物为仓库根 `releases/` 下的五份 ZIP 与 `SHA256SUMS`，另附中文手册 `manuals/`。
 
@@ -432,3 +434,18 @@ T72 实机验收补充：新主机按上述 ZIP 流程部署/升级后，管理�
 - `deploy/certs/README.md`：TLS 证书替换与生成说明。
 - `docs/ARCHITECTURE.md`、`docs/API.md`：系统架构与接口契约。
 - 根 `README.md`（由最终集成维护）汇总安装入口与文档导航。
+
+## r15 事件进程与采集背压环境变量（生产 release 默认）
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `NDR_EVENT_WORKER` | production+release: `1` | `1` 启动独立事件处理子进程（父进程采集/写端/API）；`0` 回退单进程；其它环境默认 `0`。 |
+| `NDR_EVENT_MAX_BATCH` | production+release: `1024`；其它: `256` | 事件批大小，显式值优先。 |
+| `NDR_APP_PERSIST_ASYNC` | production+release: `1` | 应用识别注解后台线程批量写入；`0` 同步写入；测试/开发默认关闭。 |
+| `NDR_APP_PERSIST_SKIP_NO_MATCH` | `0` | 仅诊断；`1` 跳过 no_match 注解更新（默认保留合同）。 |
+| `NDR_CAPTURE_GROUP_CHUNKS` | `64`（1..512） | 实时 writer 组提交 chunk 数。 |
+| `NDR_CAPTURE_CHUNK_PACKETS` | `200`（10..100000） | 实时采集每 chunk 包数。 |
+| `NDR_CAPTURE_BACKPRESSURE_RATIO` | `0.5`（0..0.95） | writer 队列高水位比例；达到后采集暂停至低水位，`0` 关闭背压。 |
+| `NDR_DASHBOARD_WARM_MAX_FLOWS` | `5000000` | 启动 24h 快照预热的 max(flows.id) 上限，超过则跳过。 |
+| `NDR_DASHBOARD_SNAPSHOT_AUTOREFRESH_MAX_BUILD_S` | `30` | 单次快照构建超过该秒数后不再注册/保留主动后台刷新。 |
+| `NDR_DB_PREPARE_THRESHOLD` | `5` | psycopg 自动 prepare 阈值；`none`/空禁用。 |

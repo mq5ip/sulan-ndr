@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Globe2, Radio, RefreshCw, Search, X } from 'lucide-react';
+import { ArrowRight, Globe2, Map as MapIcon, Radio, RefreshCw, Search, X } from 'lucide-react';
 import { dashboardsApi } from '@/api/ops/dashboards';
 import { Button } from '@/components/ui/Button';
 import { SeverityBadge } from '@/components/domain/SeverityBadge';
 import { cn } from '@/lib/cn';
-import { formatBytes, formatNumber, formatRelativeTime } from '@/lib/format';
+import { formatBytes, formatDateTime, formatNumber } from '@/lib/format';
 import { useIsReleaseEdition } from '@/lib/edition';
 import type { GeoArc, GeoPoint, GeoResponse, ScreenWindow } from '@/types/screen';
-import { ScreenBadge, ScreenEmpty, ScreenError, ScreenFreshness, ScreenHeader, ScreenPanel, ScreenSkeleton, ScreenWindowSwitch } from './components/ScreenUI';
+import { ScreenBadge, ScreenEmpty, ScreenError, ScreenHeader, ScreenPanel, ScreenSkeleton, ScreenWindowSwitch } from './components/ScreenUI';
+import { BackendFreshness } from './components/BackendFreshness';
+import { backendFreshnessState, deriveBackendFreshness, formatFreshnessAge } from './backendFreshness';
+import { matchesNarrowViewport, useNarrowViewport } from './useNarrowViewport';
 import { usePrefersReducedMotion, useScreenWindow } from './hooks';
 import { ViewportControls } from './components/ViewportControls';
 import { screenQueryRefetchInterval, screenWindowRange } from './realtime';
@@ -20,6 +23,13 @@ import { arcThreatColor, arcTone, sortArcsByThreat } from './geoArcs';
 import { useWsEvent } from '@/realtime/hooks';
 import { SCREEN_LIVE_EVENT_TYPES } from './hooks';
 import { GeoAttackDetail } from './GeoAttackDetail';
+import { WORLD_LAND_PATH, WORLD_GRATICULE, WORLD_VIEW_W, WORLD_VIEW_H } from './worldMap';
+import {
+  FLAT_VIEW_W, FLAT_VIEW_H, FLAT_MIN_ZOOM, FLAT_MAX_ZOOM, FLAT_ZOOM_STEP,
+  type FlatCamera, INITIAL_FLAT_CAMERA, resetFlatCamera, isFlatCameraDefault,
+  panFlatCamera, zoomFlatCamera, flatWheelZoomFactor, focusFlatLocation,
+  projectFlatPoint, buildFlatArc, flatCameraTransform,
+} from './geoFlat';
 import {
   GLOBE_VIEW_W, GLOBE_VIEW_H, GLOBE_CX, GLOBE_CY, GLOBE_RADIUS, GLOBE_MIN_ZOOM, GLOBE_MAX_ZOOM,
   GLOBE_ZOOM_STEP, GLOBE_PAN_LIMIT_X, GLOBE_PAN_LIMIT_Y,
@@ -62,6 +72,10 @@ export function selectedLocationText(p: GeoPoint): string {
   return p.city ? country + ' · ' + p.city : country;
 }
 
+export type GeoView = 'globe' | 'flat';
+/** URL 视角参数只接受 flat；缺省/globe/非法值均回落 3D 地球。 */
+export function normalizeGeoView(raw?: string | null): GeoView { return raw === 'flat' ? 'flat' : 'globe'; }
+
 const GEO_NESTED_INTERACTION_SELECTOR = '[data-geo-marker],[data-geo-interactive],[data-zoom-pan-ignore]';
 // 地图根节点带 data-zoom-pan-ignore 供外层 ScreenLayout 跳过整屏缩放；手势命中必须排除根节点自身，
 // 只忽略其内部真正带交互/覆盖层标记的节点，否则从 SVG 冒泡上来的背景拖拽会被根节点吞掉。
@@ -77,6 +91,17 @@ export default function GeoPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [win, setWin] = useScreenWindow('realtime');
+  const [sp, setSp] = useSearchParams();
+  const view = normalizeGeoView(sp.get('view'));
+  const isFlat = view === 'flat';
+  // 视角只写 URL（未给或非法值回退 3D 地球；显式选择会写入 view）；不改变 geo 查询 key，切换不会重复请求。
+  const setView = useCallback((next: GeoView) => {
+    setSp((prev) => {
+      const n = new URLSearchParams(prev);
+      n.set('view', next);
+      return n;
+    }, { replace: true });
+  }, [setSp]);
   const reduced = usePrefersReducedMotion();
   const geoKey = useMemo(() => ['screen', 'geo', win] as const, [win]);
   const lastRequestRef = useRef(0);
@@ -95,12 +120,26 @@ export default function GeoPage() {
     },
   });
 
+  // 窄屏默认收起会覆盖球面的实时流与浮动卡片；桌面 (>=1280) 保持原布局。相机独立，不随折叠变化。
+  const narrowViewport = useNarrowViewport();
+  const [streamExpanded, setStreamExpanded] = useState<boolean>(() => !matchesNarrowViewport());
+  const [focusExpanded, setFocusExpanded] = useState(false);
+  const [pointExpanded, setPointExpanded] = useState(false);
+  useEffect(() => {
+    setStreamExpanded(!narrowViewport);
+    setFocusExpanded(false);
+    setPointExpanded(false);
+  }, [narrowViewport]);
   const [selectedIp, setSelectedIp] = useState<string | null>(null);
   const [pinnedArcKey, setPinnedArcKey] = useState<string | null>(null);
   const [detailArcKey, setDetailArcKey] = useState<string | null>(null);
+  useEffect(() => {
+    if (narrowViewport) setPointExpanded(Boolean(selectedIp));
+  }, [selectedIp, narrowViewport]);
   const [cycle, setCycle] = useState(0);
   const [autoCycle, setAutoCycle] = useState(true);
   const [camera, setCamera] = useState<GlobeCamera>(() => ({ ...INITIAL_GLOBE_CAMERA }));
+  const [flatCamera, setFlatCamera] = useState<FlatCamera>(() => ({ ...INITIAL_FLAT_CAMERA }));
   const [dragging, setDragging] = useState<'rotate' | 'pan' | null>(null);
   const mapRef = useRef<HTMLDivElement | null>(null);
   const gestureRef = useRef<GestureState | null>(null);
@@ -136,6 +175,7 @@ export default function GeoPage() {
     setCycle(0);
     setAutoCycle(true);
     setCamera(resetGlobeCamera());
+    setFlatCamera(resetFlatCamera());
     gestureRef.current = null;
     setDragging(null);
     lastRequestRef.current = 0;
@@ -146,6 +186,11 @@ export default function GeoPage() {
       wsPendingRef.current = false;
     };
   }, [win]);
+  // 切换视角只清理未完成的拖拽，不重置任一视角的相机/选择/轮播状态。
+  useEffect(() => {
+    gestureRef.current = null;
+    setDragging(null);
+  }, [view]);
 
   const data: GeoResponse | undefined = geoQ.data;
   const points = useMemo(() => data?.points ?? [], [data]);
@@ -153,7 +198,8 @@ export default function GeoPage() {
   const geoSource = data?.geo_source ?? 'none';
   const geoip = data?.geoip;
   const publicPointCount = points.reduce((n, p) => n + (isInternalPoint(p) ? 0 : 1), 0);
-  const { geoipAvailable, geoipMissing, noTraffic, noPublicTraffic, partiallyUnmatched } = resolveGeoState(data, publicPointCount);
+  const { geoipAvailable, geoipMissing, noTraffic, noPublicTraffic, partiallyUnmatched, computing } = resolveGeoState(data, publicPointCount);
+  const backendDegraded = Boolean(data?.degraded);
   const mapPoints = useMemo(() => points.filter(isMappablePoint).sort((a, b) => b.flows - a.flows || a.ip.localeCompare(b.ip)), [points]);
   const unknownPoints = useMemo(() => points.filter((p) => !isInternalPoint(p) && !hasPointCoords(p)).sort((a, b) => b.flows - a.flows || a.ip.localeCompare(b.ip)), [points]);
   const internalCount = useMemo(() => {
@@ -217,14 +263,31 @@ export default function GeoPage() {
     setDetailArcKey(key);
     setAutoCycle(false);
     const found = arcs.find((a) => a.key === key);
-    if (found) setCamera((c) => focusGlobeLocation(c, ((found.arc.src_longitude as number) + (found.arc.dst_longitude as number)) / 2, ((found.arc.src_latitude as number) + (found.arc.dst_latitude as number)) / 2));
-  }, [arcs]);
+    if (found) {
+      const midLon = ((found.arc.src_longitude as number) + (found.arc.dst_longitude as number)) / 2;
+      const midLat = ((found.arc.src_latitude as number) + (found.arc.dst_latitude as number)) / 2;
+      if (isFlat) setFlatCamera((c) => focusFlatLocation(c, midLon, midLat));
+      else setCamera((c) => focusGlobeLocation(c, midLon, midLat));
+    }
+  }, [arcs, isFlat]);
   const stopAutoCycle = useCallback(() => setAutoCycle(false), []);
 
-  // ---- 3D 相机手势 ----
-  const zoomIn = () => { stopAutoCycle(); setCamera((c) => zoomGlobeCamera(c, GLOBE_ZOOM_STEP)); };
-  const zoomOut = () => { stopAutoCycle(); setCamera((c) => zoomGlobeCamera(c, 1 / GLOBE_ZOOM_STEP)); };
-  const reset = () => { stopAutoCycle(); setCamera(resetGlobeCamera()); };
+  // ---- 双视角相机手势：3D 地球旋转/平移，平面地图只平移；共享缩放与复位入口 ----
+  const zoomIn = () => {
+    stopAutoCycle();
+    if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, FLAT_ZOOM_STEP));
+    else setCamera((c) => zoomGlobeCamera(c, GLOBE_ZOOM_STEP));
+  };
+  const zoomOut = () => {
+    stopAutoCycle();
+    if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, 1 / FLAT_ZOOM_STEP));
+    else setCamera((c) => zoomGlobeCamera(c, 1 / GLOBE_ZOOM_STEP));
+  };
+  const reset = () => {
+    stopAutoCycle();
+    if (isFlat) setFlatCamera(resetFlatCamera());
+    else setCamera(resetGlobeCamera());
+  };
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     const target = e.target as HTMLElement | null;
@@ -233,10 +296,23 @@ export default function GeoPage() {
     if (e.key === '+' || e.key === '=') zoomIn();
     else if (e.key === '-' || e.key === '_') zoomOut();
     else if (e.key === '0' || e.key === 'Escape') reset();
-    else if (e.key === 'ArrowLeft') { stopAutoCycle(); setCamera((c) => e.shiftKey ? panGlobeCamera(c, -36, 0) : rotateGlobeCamera(c, -36, 0)); }
-    else if (e.key === 'ArrowRight') { stopAutoCycle(); setCamera((c) => e.shiftKey ? panGlobeCamera(c, 36, 0) : rotateGlobeCamera(c, 36, 0)); }
-    else if (e.key === 'ArrowUp') { stopAutoCycle(); setCamera((c) => e.shiftKey ? panGlobeCamera(c, 0, -36) : rotateGlobeCamera(c, 0, -24)); }
-    else if (e.key === 'ArrowDown') { stopAutoCycle(); setCamera((c) => e.shiftKey ? panGlobeCamera(c, 0, 36) : rotateGlobeCamera(c, 0, 24)); }
+    else if (e.key === 'ArrowLeft') {
+      stopAutoCycle();
+      if (isFlat) setFlatCamera((c) => panFlatCamera(c, e.shiftKey ? -72 : -36, 0));
+      else setCamera((c) => e.shiftKey ? panGlobeCamera(c, -36, 0) : rotateGlobeCamera(c, -36, 0));
+    } else if (e.key === 'ArrowRight') {
+      stopAutoCycle();
+      if (isFlat) setFlatCamera((c) => panFlatCamera(c, e.shiftKey ? 72 : 36, 0));
+      else setCamera((c) => e.shiftKey ? panGlobeCamera(c, 36, 0) : rotateGlobeCamera(c, 36, 0));
+    } else if (e.key === 'ArrowUp') {
+      stopAutoCycle();
+      if (isFlat) setFlatCamera((c) => panFlatCamera(c, 0, e.shiftKey ? -72 : -36));
+      else setCamera((c) => e.shiftKey ? panGlobeCamera(c, 0, -36) : rotateGlobeCamera(c, 0, -24));
+    } else if (e.key === 'ArrowDown') {
+      stopAutoCycle();
+      if (isFlat) setFlatCamera((c) => panFlatCamera(c, 0, e.shiftKey ? 72 : 36));
+      else setCamera((c) => e.shiftKey ? panGlobeCamera(c, 0, 36) : rotateGlobeCamera(c, 0, 24));
+    }
     else handled = false;
     if (handled) e.preventDefault();
   };
@@ -244,7 +320,7 @@ export default function GeoPage() {
     if (e.button !== 0 && e.button !== 2) return;
     const target = e.target as Element | null;
     if (isNestedGeoInteractionTarget(target, e.currentTarget)) return;
-    const mode = e.button === 2 || e.shiftKey ? 'pan' : 'rotate';
+    const mode = isFlat || e.button === 2 || e.shiftKey ? 'pan' : 'rotate';
     gestureRef.current = { pointerId: e.pointerId, mode, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY };
     suppressClickRef.current = false;
     setDragging(mode);
@@ -259,7 +335,9 @@ export default function GeoPage() {
     if (dx === 0 && dy === 0) return;
     g.lastX = e.clientX; g.lastY = e.clientY;
     suppressClickRef.current = true;
-    setCamera((c) => g.mode === 'rotate' ? rotateGlobeCamera(c, dx, dy) : panGlobeCamera(c, dx, dy));
+    if (g.mode === 'rotate') setCamera((c) => rotateGlobeCamera(c, dx, dy));
+    else if (isFlat) setFlatCamera((c) => panFlatCamera(c, dx, dy));
+    else setCamera((c) => panGlobeCamera(c, dx, dy));
   };
   const finishPointer = (e: ReactPointerEvent<HTMLDivElement>) => {
     const g = gestureRef.current;
@@ -273,7 +351,7 @@ export default function GeoPage() {
   const error = geoQ.isError && !data ? (geoQ.error instanceof Error ? geoQ.error.message : '地理态势数据加载失败') : null;
   const staleError = geoQ.isError && data ? (geoQ.error instanceof Error ? geoQ.error.message : '刷新失败') : null;
 
-  // 原生非 passive 监听，仅在球面地图内缩放；页面滚轮/侧栏滚动不被吞，也不触发 ScreenLayout 的整屏缩放（根节点 data-zoom-pan-ignore）。
+  // 原生非 passive 监听，仅在当前视角地图内缩放（3D/平面均支持滚轮、Ctrl+滚轮）；不触发 ScreenLayout 的整屏缩放（根节点 data-zoom-pan-ignore）。
   useEffect(() => {
     const el = mapRef.current;
     if (!el) return undefined;
@@ -282,11 +360,12 @@ export default function GeoPage() {
       e.stopPropagation();
       if (!e.deltaY) return;
       stopAutoCycle();
-      setCamera((c) => zoomGlobeCamera(c, globeWheelZoomFactor(e.deltaY)));
+      if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, flatWheelZoomFactor(e.deltaY)));
+      else setCamera((c) => zoomGlobeCamera(c, globeWheelZoomFactor(e.deltaY)));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [loading, error, stopAutoCycle]);
+  }, [loading, error, stopAutoCycle, isFlat]);
 
   const isReleaseEdition = useIsReleaseEdition();
   const rawDemoSource = geoSource === 'demo_seed';
@@ -297,35 +376,53 @@ export default function GeoPage() {
 
   const notes: { tone: 'gold' | 'danger' | 'cyan'; text: string; testId?: string }[] = [];
   if (data) {
-    if (isDemo) notes.push({ tone: 'gold', testId: 'geo-demo-note', text: '演示数据：当前地图落点与归属来自内置演示 GeoIP 数据集（demo_seed），用于展示地理态势效果，不代表真实 IP 归属。' });
-    else if (geoipMissing) notes.push({ tone: 'gold', testId: 'geo-none-note', text: 'GeoIP 缺失：未命中 GeoIP 数据库的公网 IP 归属显示为「未知」，不在地图上落点；内网资产不参与地理落点。' });
-    else if (noTraffic) notes.push({ tone: 'gold', testId: 'geo-no-traffic-note', text: `GeoIP 数据集已生效（${geoip?.source === 'upgrade' ? '升级数据集' : '内置离线库'}${geoip?.version ? ' ' + geoip.version : ''}${geoip?.record_count ? '，' + formatNumber(geoip.record_count) + ' 条记录' : ''}）；当前时间窗内暂无流量，因此没有地图落点。捕获到流量后将自动落点，也可切换时间窗查看历史流量。` });
-    else if (noPublicTraffic) notes.push({ tone: 'gold', testId: 'geo-no-public-note', text: 'GeoIP 数据集已生效；当前时间窗内仅有内网流量，没有公网 IP 可绘制地理落点，内网资产不参与地理落点。' });
-    if (partiallyUnmatched) notes.push({ tone: 'gold', testId: 'geo-degraded-note', text: '定位数据不完整：部分公网 IP 未命中 GeoIP 数据库，已归入「未知位置」。' });
+    if (computing) {
+      // computing=true 的响应是后台重建中的占位快照：不得把占位零值说成「当前时间窗没有流量」。
+      notes.push({ tone: 'gold', testId: 'geo-computing-note', text: '数据重建中（computing=true）：后端正在重建地理态势快照，当前响应可能只是占位数据，不能据此判断当前时间窗没有流量；重建完成后将自动更新落点与弧线。' });
+    } else {
+      if (isDemo) notes.push({ tone: 'gold', testId: 'geo-demo-note', text: '演示数据：当前地图落点与归属来自内置演示 GeoIP 数据集（demo_seed），用于展示地理态势效果，不代表真实 IP 归属。' });
+      else if (geoipMissing) notes.push({ tone: 'gold', testId: 'geo-none-note', text: 'GeoIP 缺失：未命中 GeoIP 数据库的公网 IP 归属显示为「未知」，不在地图上落点；内网资产不参与地理落点。' });
+      else if (noTraffic) notes.push({ tone: 'gold', testId: 'geo-no-traffic-note', text: `GeoIP 数据集已生效（${geoip?.source === 'upgrade' ? '升级数据集' : '内置离线库'}${geoip?.version ? ' ' + geoip.version : ''}${geoip?.record_count ? '，' + formatNumber(geoip.record_count) + ' 条记录' : ''}）；当前时间窗内暂无流量，因此没有地图落点。捕获到流量后将自动落点，也可切换时间窗查看历史流量。` });
+      else if (noPublicTraffic) notes.push({ tone: 'gold', testId: 'geo-no-public-note', text: 'GeoIP 数据集已生效；当前时间窗内仅有内网流量，没有公网 IP 可绘制地理落点，内网资产不参与地理落点。' });
+      if (backendDegraded) notes.push({ tone: 'gold', testId: partiallyUnmatched ? 'geo-degraded-note' : 'geo-backend-degraded-note', text: partiallyUnmatched ? `后端标记降级（degraded=true）${typeof data?.unmatched_public === 'number' && data.unmatched_public > 0 ? `，${formatNumber(data.unmatched_public)} 个公网 IP 未命中 GeoIP 数据库` : ''}：定位数据不完整，未定位公网 IP 已归入「未知位置」。` : '后端标记 degraded=true：当前地理快照处于降级状态，请结合数据源与未定位公网 IP 判断。' });
+      else if (partiallyUnmatched) notes.push({ tone: 'gold', testId: 'geo-degraded-note', text: '定位数据不完整：部分公网 IP 未命中 GeoIP 数据库，已归入「未知位置」。' });
+    }
   }
   const hasMapData = mapPoints.length > 0 || arcs.length > 0;
-  const emptyMapTitle = geoipMissing ? 'GeoIP 缺失，暂无地图落点' : noTraffic ? '当前时间窗暂无流量' : noPublicTraffic ? '当前时间窗暂无公网流量' : '暂无可定位的地理数据';
-  const emptyMapDesc = geoipMissing ? '未配置 GeoIP 数据库，公网 IP 归属显示为未知；内网资产不参与地理落点。可在「系统管理 → 系统设置 → GeoIP 管理」补充数据后重试。' : noTraffic ? `GeoIP 数据集已生效${geoip?.version ? '（版本 ' + geoip.version + '）' : ''}，但当前时间窗内没有采集到流量，暂无可绘制的地理落点。可切换时间窗查看历史流量；若实时窗口一直没有流量，请检查采集链路与网卡收包状态。` : noPublicTraffic ? 'GeoIP 数据集已生效；当前时间窗内只有内网流量，内网资产不参与地理落点。出现公网流量后将自动落点。' : '当前时间窗内没有位于公网且已定位的流量。内网资产与未定位公网 IP 不绘制在地图上，可在右侧「未知位置」查看。';
+  const emptyMapTitle = computing ? '数据重建中' : geoipMissing ? 'GeoIP 缺失，暂无地图落点' : noTraffic ? '当前时间窗暂无流量' : noPublicTraffic ? '当前时间窗暂无公网流量' : '暂无可定位的地理数据';
+  const emptyMapDesc = computing ? '后端正在重建地理态势快照（computing=true），当前响应只是占位结果，不代表当前时间窗没有流量。重建完成后落点与弧线将自动更新，无需刷新页面。' : geoipMissing ? '未配置 GeoIP 数据库，公网 IP 归属显示为未知；内网资产不参与地理落点。可在「系统管理 → 系统设置 → GeoIP 管理」补充数据后重试。' : noTraffic ? `GeoIP 数据集已生效${geoip?.version ? '（版本 ' + geoip.version + '）' : ''}，但当前时间窗内没有采集到流量，暂无可绘制的地理落点。可切换时间窗查看历史流量；若实时窗口一直没有流量，请检查采集链路与网卡收包状态。` : noPublicTraffic ? 'GeoIP 数据集已生效；当前时间窗内只有内网流量，内网资产不参与地理落点。出现公网流量后将自动落点。' : '当前时间窗内没有位于公网且已定位的流量。内网资产与未定位公网 IP 不绘制在地图上，可在右侧「未知位置」查看。';
 
-  const percent = Math.round(camera.zoom * 100);
-  const isDefault = isGlobeCameraDefault(camera);
-  const canZoomIn = camera.zoom < GLOBE_MAX_ZOOM - 0.001;
-  const canZoomOut = camera.zoom > GLOBE_MIN_ZOOM + 0.001;
-  const landPath = useMemo(() => buildGlobeLandPath(camera), [camera]);
-  const graticule = useMemo(() => buildGlobeGraticule(camera), [camera]);
-  const projectedPoints = useMemo(() => mapPoints.map((p) => ({ p, pos: projectGlobePoint(p.longitude as number, p.latitude as number, camera) })).filter((x) => x.pos.visible), [mapPoints, camera]);
-  const renderedArcs = useMemo(() => renderArcs.map((item) => ({ ...item, geometry: buildGlobeArc(item.arc.src_latitude as number, item.arc.src_longitude as number, item.arc.dst_latitude as number, item.arc.dst_longitude as number, camera) })).filter((x) => x.geometry.visible), [renderArcs, camera]);
+  const activeZoom = isFlat ? flatCamera.zoom : camera.zoom;
+  const percent = Math.round(activeZoom * 100);
+  const isDefault = isFlat ? isFlatCameraDefault(flatCamera) : isGlobeCameraDefault(camera);
+  const canZoomIn = activeZoom < (isFlat ? FLAT_MAX_ZOOM : GLOBE_MAX_ZOOM) - 0.001;
+  const canZoomOut = activeZoom > (isFlat ? FLAT_MIN_ZOOM : GLOBE_MIN_ZOOM) + 0.001;
+  const landPath = useMemo(() => isFlat ? '' : buildGlobeLandPath(camera), [camera, isFlat]);
+  const graticule = useMemo(() => isFlat ? [] : buildGlobeGraticule(camera), [camera, isFlat]);
+  const projectedPoints = useMemo(() => mapPoints
+    .map((p) => ({ p, pos: isFlat
+      ? projectFlatPoint(p.longitude as number, p.latitude as number, flatCamera)
+      : projectGlobePoint(p.longitude as number, p.latitude as number, camera) }))
+    .filter((x) => x.pos.visible), [mapPoints, camera, flatCamera, isFlat]);
+  const renderedArcs = useMemo(() => renderArcs.map((item) => ({ ...item, geometry: isFlat
+    ? buildFlatArc(item.arc.src_latitude as number, item.arc.src_longitude as number, item.arc.dst_latitude as number, item.arc.dst_longitude as number, flatCamera)
+    : buildGlobeArc(item.arc.src_latitude as number, item.arc.src_longitude as number, item.arc.dst_latitude as number, item.arc.dst_longitude as number, camera) })).filter((x) => x.geometry.visible), [renderArcs, camera, flatCamera, isFlat]);
   const stars = useMemo(() => Array.from({ length: 46 }, (_, i) => ({ x: (i * 137.5) % 760, y: (i * 71.3 + 13) % 600, r: 0.35 + (i % 3) * 0.25, o: 0.12 + (i % 5) * 0.045 })), []);
+  const footerFreshness = deriveBackendFreshness(data ? [data] : [], Date.now());
+  const footerFreshnessState = footerFreshness ? backendFreshnessState(footerFreshness) : null;
+  const footerFreshnessLabel = footerFreshnessState === 'stale' ? '数据陈旧 · 后台重建中' : footerFreshnessState === 'computing' ? '数据重建中' : footerFreshness?.degraded ? '降级数据' : footerFreshnessState === 'fresh' ? '新快照' : null;
+  const showFocusCard = Boolean(focusArc) && (!narrowViewport || focusExpanded);
+  const showPointCard = Boolean(selectedPoint) && (!narrowViewport || pointExpanded);
 
   return (
     <div className="tj-geo-page flex h-full min-h-0 flex-col gap-3 overflow-y-auto xl:overflow-hidden" data-testid="geo-page">
       <ScreenHeader
         eyebrow="SCREEN · 03 / GEO"
         title="地理态势"
-        description={isReleaseEdition ? '全球攻击态势 3D 地球：离线球面投影呈现威胁落点与大圆攻击弧线，箭头与飞线粒子标明攻击方向，粗细代表会话规模；可旋转、缩放、平移或按国家定位，恶意（红）、可疑（金）优先，正常流量淡色显示。GeoIP 缺失与演示数据明确标注。' : '全球攻击态势 3D 地球：离线球面投影呈现威胁落点与大圆攻击弧线，箭头与飞线粒子标明攻击方向，粗细代表会话规模；可旋转、缩放、平移或按国家定位，恶意（红）、可疑（金）优先，正常流量淡色显示。GeoIP 缺失与演示数据明确标注。'}
+        description={isFlat ? '平面世界地图：同一份 GeoIP 威胁数据用离线等距圆柱投影绘制陆地、经纬网、落点与定向攻击弧线；拖拽平移、滚轮缩放、按国家或弧线定位，详情、实时流、排行与暂停/时间窗和 3D 地球完全联动。' : '3D 动态地球：离线球面投影呈现威胁落点与大圆攻击弧线，箭头与飞线粒子标明攻击方向，粗细代表会话规模；可旋转、缩放、平移或按国家定位。也可切换到平面世界地图，两种视角共享同一份数据与详情；恶意（红）、可疑（金）优先，正常流量淡色显示，GeoIP 缺失与演示数据明确标注。'}
       >
         <ScreenBadge tone={sourceTone} dot title="地理数据来源">{sourceLabel}</ScreenBadge>
-        <ScreenFreshness updatedAt={geoQ.dataUpdatedAt || null} isError={geoQ.isError} loading={loading} />
+        <BackendFreshness sources={[data]} fallbackUpdatedAt={geoQ.dataUpdatedAt || null} isError={geoQ.isError} loading={loading} />
         <ScreenWindowSwitch value={win} onChange={(w: ScreenWindow) => setWin(w)} />
         <button type="button" onClick={() => void geoQ.refetch()} disabled={geoQ.isFetching} className="flex h-8 w-8 items-center justify-center rounded-md border border-line-1 text-ink-3 transition-colors hover:border-line-2 hover:text-ink-1 focus-visible:outline-none disabled:cursor-not-allowed disabled:text-ink-3" aria-label="刷新地理态势数据" title="刷新地理态势数据"><RefreshCw size={14} className={cn(geoQ.isFetching && 'animate-spin')} aria-hidden /></button>
       </ScreenHeader>
@@ -333,14 +430,21 @@ export default function GeoPage() {
       <div className="tj-screen-grid tj-geo-layout-grid grid min-h-0 flex-1 grid-cols-1 gap-3 xl:grid-cols-12">
         <ScreenPanel
           title="全球攻击态势"
-          eyebrow="GLOBAL THREAT MAP · 3D"
+          eyebrow={isFlat ? 'GLOBAL THREAT MAP · FLAT' : 'GLOBAL THREAT MAP · 3D'}
           subtitle={loading ? undefined : `${formatNumber(mapPoints.length)} 个落点 · ${formatNumber(arcs.length)} 条弧线（攻击/可疑 ${formatNumber(threatArcCount)}）`}
           tone={isDemo ? 'gold' : 'cyan'}
           className="col-span-1 min-h-[620px] xl:col-span-9 xl:min-h-0"
-          bodyClassName="flex min-h-0 flex-1 flex-col"
-          actions={<>{staleError ? <ScreenBadge tone="gold" dot title={staleError}>刷新失败 · 显示缓存</ScreenBadge> : null}{partiallyUnmatched ? <ScreenBadge tone="gold" dot title="GeoIP 数据不完整或存在未定位公网 IP">部分未定位</ScreenBadge> : null}<ScreenBadge tone="cyan" title="离线球面 3D 底图，不依赖外网资源">3D 离线底图</ScreenBadge></>}
+          bodyClassName="tj-geo-map-body flex min-h-0 flex-1 flex-col"
+          actions={<>{staleError ? <ScreenBadge tone="gold" dot title={staleError}>刷新失败 · 显示缓存</ScreenBadge> : null}{backendDegraded ? <ScreenBadge tone="gold" dot title="后端响应 degraded=true，当前快照处于降级状态">降级数据</ScreenBadge> : null}{partiallyUnmatched ? <ScreenBadge tone="gold" dot title="GeoIP 数据不完整或存在未定位公网 IP">部分未定位</ScreenBadge> : null}<ScreenBadge tone="cyan" title={isFlat ? '离线平面世界地图，不依赖外网资源' : '离线球面 3D 底图，不依赖外网资源'}>{isFlat ? '平面矢量底图' : '3D 离线底图'}</ScreenBadge></>}
           data-testid="geo-map-panel"
         >
+          <div className="tj-geo-viewbar flex shrink-0 flex-wrap items-center gap-2 border-b border-line-1/60 px-4 py-2" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
+            <div className="tj-geo-view-toggle inline-flex items-center rounded-md border border-line-1 bg-bg-2/55 p-0.5" role="group" aria-label="地图视角切换" data-testid="geoview-toggle">
+              <button type="button" data-testid="geoview-globe" aria-pressed={!isFlat} aria-label="切换到 3D 动态地球" title="3D 动态地球（球面投影）" onClick={() => setView('globe')} className={cn('tj-geo-view-btn inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500', !isFlat ? 'is-active font-medium' : 'text-ink-3 hover:text-ink-1')}><Globe2 size={13} aria-hidden />3D 地球</button>
+              <button type="button" data-testid="geoview-flat" aria-pressed={isFlat} aria-label="切换到平面世界地图" title="平面世界地图（等距圆柱投影）" onClick={() => setView('flat')} className={cn('tj-geo-view-btn inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500', isFlat ? 'is-active font-medium' : 'text-ink-3 hover:text-ink-1')}><MapIcon size={13} aria-hidden />平面世界地图</button>
+            </div>
+            <span className="text-[11px] text-ink-4" aria-live="polite">{isFlat ? '经纬网 · 等距圆柱投影 · 共享同一实时数据源' : '球面大圆航线 · 3D 动态地球 · 共享同一实时数据源'}</span>
+          </div>
           {loading ? <div className="flex min-h-0 flex-1 items-center justify-center px-10"><ScreenSkeleton rows={7} className="w-full max-w-4xl" /></div>
             : error ? <ScreenError message={error} onRetry={() => void geoQ.refetch()} retrying={geoQ.isFetching} />
             : <>
@@ -350,18 +454,19 @@ export default function GeoPage() {
                 ref={mapRef}
                 role="group"
                 tabIndex={0}
-                aria-label="3D 地理态势地球：拖拽旋转球体，Shift 或右键拖拽平移，滚轮缩放，加减号缩放，方向键旋转，Shift 加方向键平移，0 或 Escape 复位。点击落点查看 GeoIP 详情，点击攻击弧线查看攻击链与事件详情。"
+                aria-label={isFlat ? '平面世界地图：拖拽或方向键平移，滚轮、加减号或 Ctrl+滚轮缩放，0 或 Escape 复位。点击落点查看 GeoIP 详情，点击攻击弧线查看攻击链与事件详情。' : '3D 地理态势地球：拖拽旋转球体，Shift 或右键拖拽平移，滚轮缩放，加减号缩放，方向键旋转，Shift 加方向键平移，0 或 Escape 复位。点击落点查看 GeoIP 详情，点击攻击弧线查看攻击链与事件详情。'}
                 data-testid="geo-map"
                 data-zoom={percent}
                 data-motion={reduced ? 'off' : 'on'}
-                data-projection="orthographic-3d"
+                data-projection={isFlat ? 'equirectangular-flat' : 'orthographic-3d'}
+                data-view={view}
                 data-lon={camera.lon.toFixed(1)}
                 data-lat={camera.lat.toFixed(1)}
-                data-pan-x={Math.round(camera.panX)}
-                data-pan-y={Math.round(camera.panY)}
+                data-pan-x={isFlat ? Math.round(flatCamera.panX) : Math.round(camera.panX)}
+                data-pan-y={isFlat ? Math.round(flatCamera.panY) : Math.round(camera.panY)}
                 data-zoom-pan-ignore
                 data-zoom-pan-wheel-ignore
-                className={cn('tj-geo-map tj-geo-map--3d relative min-h-0 flex-1 touch-none overflow-hidden outline-none select-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]', dragging === 'rotate' && 'is-dragging-rotate', dragging === 'pan' && 'is-dragging-pan')}
+                className={cn('tj-geo-map relative min-h-0 flex-1 touch-none overflow-hidden outline-none select-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]', isFlat ? 'tj-geo-map--flat' : 'tj-geo-map--3d', dragging === 'rotate' && !isFlat && 'is-dragging-rotate', dragging === 'pan' && 'is-dragging-pan')}
                 onKeyDown={handleKeyDown}
                 onPointerDown={onPointerDown}
                 onPointerMove={onPointerMove}
@@ -376,20 +481,33 @@ export default function GeoPage() {
                   setSelectedIp(null);
                 }}
               >
-                <svg viewBox={`0 0 ${GLOBE_VIEW_W} ${GLOBE_VIEW_H}`} preserveAspectRatio="xMidYMid meet" className="absolute inset-0 h-full w-full" role="img" aria-label={`3D 地球：${mapPoints.length} 个已定位落点，${renderedArcs.length} 条当前可见攻击弧线`}>
+                <svg viewBox={isFlat ? `0 0 ${WORLD_VIEW_W} ${WORLD_VIEW_H}` : `0 0 ${GLOBE_VIEW_W} ${GLOBE_VIEW_H}`} preserveAspectRatio="xMidYMid meet" className="absolute inset-0 h-full w-full" role="img" aria-label={isFlat ? `平面世界地图：${projectedPoints.length} 个落点，${renderedArcs.length} 条当前可见攻击弧线（等距圆柱投影）` : `3D 地球：${mapPoints.length} 个已定位落点，${renderedArcs.length} 条当前可见攻击弧线`}>
                   <defs>
                     <radialGradient id="tj-geo-globe-bg" cx="40%" cy="34%" r="72%">
                       <stop offset="0%" stopColor="var(--tj-cyan-500)" stopOpacity="0.19" />
                       <stop offset="55%" stopColor="var(--tj-cyan-700)" stopOpacity="0.12" />
                       <stop offset="100%" stopColor="var(--tj-bg-0)" stopOpacity="0.92" />
                     </radialGradient>
+                    <linearGradient id="tj-geo-flat-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stopColor="var(--tj-cyan-700)" stopOpacity="0.20" /><stop offset="100%" stopColor="var(--tj-bg-0)" stopOpacity="0.94" /></linearGradient>
                   </defs>
+                  {isFlat ? (
+                    <g data-testid="geo-viewport" data-projection="equirectangular-flat" data-zoom={flatCamera.zoom.toFixed(3)} data-pan-x={Math.round(flatCamera.panX)} data-pan-y={Math.round(flatCamera.panY)} transform={flatCameraTransform(flatCamera)}>
+                      <rect x="0" y="0" width={WORLD_VIEW_W} height={WORLD_VIEW_H} rx="16" fill="url(#tj-geo-flat-bg)" stroke="var(--tj-cyan-500)" strokeOpacity="0.26" strokeWidth="1" pointerEvents="none" />
+                      <g className="tj-geo-graticule tj-geo-graticule--flat" aria-hidden pointerEvents="none">{[...WORLD_GRATICULE.lon, ...WORLD_GRATICULE.lat].map((d, i) => <path key={i} d={d} />)}</g>
+                      <path d={WORLD_LAND_PATH} className="tj-geo-land tj-geo-land--flat" aria-hidden pointerEvents="none" fillRule="evenodd" />
+                    </g>
+                  ) : (
+                    <>
                   <g aria-hidden pointerEvents="none">{stars.map((s, i) => <circle key={i} cx={s.x} cy={s.y} r={s.r} fill="var(--tj-ink-3)" opacity={s.o} />)}</g>
                   <circle cx={GLOBE_CX + camera.panX} cy={GLOBE_CY + camera.panY} r={GLOBE_RADIUS * camera.zoom + 10} fill="var(--tj-cyan-500)" opacity="0.055" pointerEvents="none" />
                   <g data-testid="geo-viewport" data-projection="orthographic" data-lon={camera.lon.toFixed(2)} data-lat={camera.lat.toFixed(2)} data-zoom={camera.zoom.toFixed(3)} transform={`translate(${camera.panX.toFixed(1)} ${camera.panY.toFixed(1)})`}>
                     <circle cx={GLOBE_CX} cy={GLOBE_CY} r={GLOBE_RADIUS * camera.zoom} fill="url(#tj-geo-globe-bg)" stroke="var(--tj-cyan-500)" strokeOpacity="0.36" strokeWidth="1" pointerEvents="none" />
                     <g className="tj-geo-graticule" aria-hidden pointerEvents="none">{graticule.map((d, i) => <path key={i} d={d} />)}</g>
                     <path d={landPath} className="tj-geo-land" aria-hidden pointerEvents="none" fillRule="evenodd" />
+                  </g>
+                    </>
+                  )}
+                  <g transform={isFlat ? undefined : `translate(${camera.panX.toFixed(1)} ${camera.panY.toFixed(1)})`}>
                     {/* 方向箭头 + 飞线粒子：威胁红/金，正常流量淡青；聚焦弧最后绘制并显示目的地脉冲 */}
                     {renderedArcs.map(({ key, arc, color, tone, geometry }) => {
                       const background = tone === 'normal';
@@ -412,7 +530,7 @@ export default function GeoPage() {
                       );
                     })}
                     {countryLabels.map(({ code, point }) => {
-                      const pos = projectGlobePoint(point.longitude as number, point.latitude as number, camera);
+                      const pos = isFlat ? projectFlatPoint(point.longitude as number, point.latitude as number, flatCamera) : projectGlobePoint(point.longitude as number, point.latitude as number, camera);
                       if (!pos.visible) return null;
                       return <text key={`label-${code}`} x={pos.x + 7} y={pos.y - 6} className="tj-geo-label" pointerEvents="none">{truncateText(countryName(code), 12)}</text>;
                     })}
@@ -431,15 +549,16 @@ export default function GeoPage() {
                         </g>
                       );
                     })}
+
                   </g>
                 </svg>
 
                 {!reduced ? <div className="tj-geo-scan" aria-hidden /> : null}
                 <div className="pointer-events-none absolute left-3 top-2 z-10 hidden max-w-[calc(100%-120px)] font-mono text-[10px] leading-relaxed text-ink-4 lg:block">
-                  拖拽旋转 · Shift/右键拖拽平移 · 滚轮缩放 · +/- 缩放 · 0 复位 · 点击弧线查看攻击详情
+                  {isFlat ? '拖拽平移 · 滚轮 / Ctrl+滚轮缩放 · +/- 缩放 · 0 复位 · 点击落点或弧线查看详情' : '拖拽旋转 · Shift/右键拖拽平移 · 滚轮缩放 · +/- 缩放 · 0 复位 · 点击弧线查看攻击详情'}
                 </div>
-                <div className="pointer-events-none absolute bottom-[54px] left-3 z-10 hidden rounded-sm border border-line-1/60 bg-bg-1/65 px-2 py-1 font-mono text-[10px] text-ink-4 xl:block" data-testid="geo-camera-readout">
-                  球心 {camera.lon.toFixed(1)}° / {camera.lat.toFixed(1)}° · 缩放 {percent}% · 双指 / 右键平移
+                <div className="tj-geo-camera-readout pointer-events-none absolute bottom-[54px] left-3 z-10 hidden rounded-sm border border-line-1/60 bg-bg-1/65 px-2 py-1 font-mono text-[10px] text-ink-4 xl:block" data-testid="geo-camera-readout">
+                  {isFlat ? `等距圆柱投影 · 缩放 ${percent}% · 平移 ${Math.round(flatCamera.panX)} / ${Math.round(flatCamera.panY)} · 拖拽平移` : `球心 ${camera.lon.toFixed(1)}° / ${camera.lat.toFixed(1)}° · 缩放 ${percent}% · 双指 / 右键平移`}
                 </div>
                 <ViewportControls className="absolute right-2 top-2 z-20" percent={percent} onZoomIn={zoomIn} onZoomOut={zoomOut} onReset={reset} canZoomIn={canZoomIn} canZoomOut={canZoomOut} canReset={!isDefault} testIdPrefix="geo-viewport" showResetLabel={false} />
 
@@ -452,7 +571,12 @@ export default function GeoPage() {
                   <span className="inline-flex items-center gap-1.5" data-testid="geo-legend-normal-arc"><svg width="27" height="10" viewBox="0 0 27 10" aria-hidden><path d="M1 7 Q 12 1 23 6" fill="none" stroke="var(--tj-cyan-500)" strokeWidth="1" strokeOpacity="0.45" /><path d="M23 6 l-4 -3 v5 z" fill="var(--tj-cyan-500)" opacity="0.45" /></svg>正常流量</span>
                 </div>
 
-                {focusArc ? <div className="absolute bottom-3 right-3 z-10 w-[300px] rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_90%,transparent)] p-2.5 backdrop-blur-md" data-testid="geo-focus-arc" data-zoom-pan-ignore data-zoom-pan-wheel-ignore onClick={(e) => e.stopPropagation()}>
+                {narrowViewport ? <div className="absolute left-3 top-3 z-30 flex flex-col items-start gap-1.5">
+                  {focusArc ? <button type="button" data-testid="geo-focus-toggle" data-geo-interactive data-zoom-pan-ignore aria-expanded={focusExpanded} aria-controls="geo-focus-arc-card" aria-label={(focusExpanded ? '收起' : '展开') + '当前焦点弧线与攻击详情入口'} onClick={(e) => { e.stopPropagation(); setFocusExpanded((v) => !v); }} className="tj-geo-compact-chip tj-geo-focus-toggle"><Radio size={12} aria-hidden />{focusExpanded ? '收起当前焦点' : '当前焦点弧线'}</button> : null}
+                  {selectedPoint ? <button type="button" data-testid="geo-point-toggle" data-geo-interactive data-zoom-pan-ignore aria-expanded={pointExpanded} aria-controls="geo-point-detail-card" aria-label={(pointExpanded ? '收起' : '展开') + '点位详情 ' + selectedPoint.ip} onClick={(e) => { e.stopPropagation(); setPointExpanded((v) => !v); }} className="tj-geo-compact-chip tj-geo-point-toggle"><Globe2 size={12} aria-hidden />{pointExpanded ? '收起点位详情' : '查看点位详情'} · <span className="font-mono">{selectedPoint.ip}</span></button> : null}
+                </div> : null}
+
+                {showFocusCard && focusArc ? <div id="geo-focus-arc-card" className="tj-geo-focus-arc absolute bottom-3 right-3 z-10 w-[300px] rounded-md border border-line-1 bg-[color-mix(in_srgb,var(--tj-bg-1)_90%,transparent)] p-2.5 backdrop-blur-md" data-testid="geo-focus-arc" data-zoom-pan-ignore data-zoom-pan-wheel-ignore onClick={(e) => e.stopPropagation()}>
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-[0.2em] text-ink-4"><Radio size={11} className={focusArc.tone === 'normal' ? 'text-cyan-400' : 'text-cinnabar-400'} aria-hidden />{focusArc.tone === 'normal' ? '实时流量' : '实时威胁流'}</span>
                     {pinnedArcKey === focusArc.key ? <button type="button" onClick={() => setPinnedArcKey(null)} className="text-[10px] text-cyan-400 hover:underline focus-visible:outline-none">恢复轮播</button> : reduced ? <span className="text-[10px] text-ink-4">按流量聚焦</span> : autoCycle ? <span className="text-[10px] text-ink-4">自动轮播</span> : <button type="button" onClick={() => setAutoCycle(true)} className="text-[10px] text-cyan-400 hover:underline focus-visible:outline-none" data-testid="geo-resume-carousel">继续轮播</button>}
@@ -464,7 +588,7 @@ export default function GeoPage() {
                   <button type="button" data-testid="geo-open-attack-detail" onClick={() => openAttackDetail(focusArc.key)} className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-sm border border-[color:color-mix(in_srgb,var(--tj-cyan-500)_35%,transparent)] bg-[color-mix(in_srgb,var(--tj-cyan-500)_8%,transparent)] px-2 py-1.5 text-[11px] text-cyan-400 transition-colors hover:bg-[color-mix(in_srgb,var(--tj-cyan-500)_15%,transparent)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500">查看攻击详情 <ArrowRight size={12} aria-hidden /></button>
                 </div> : null}
 
-                {selectedPoint ? <div className="absolute right-3 top-3 z-20 w-[292px] rounded-md border border-[color-mix(in_srgb,var(--tj-cyan-500)_28%,transparent)] bg-[color-mix(in_srgb,var(--tj-bg-1)_92%,transparent)] p-3 shadow-[0_18px_40px_-20px_var(--tj-shadow-color)] backdrop-blur-md" data-testid="geo-point-detail" data-zoom-pan-ignore data-zoom-pan-wheel-ignore onClick={(e) => e.stopPropagation()}>
+                {showPointCard && selectedPoint ? <div id="geo-point-detail-card" className="tj-geo-point-detail tj-geo-scroll tj-screen-scroll absolute right-3 top-3 z-20 w-[292px] max-w-[calc(100%-24px)] rounded-md border border-[color-mix(in_srgb,var(--tj-cyan-500)_28%,transparent)] bg-[color-mix(in_srgb,var(--tj-bg-1)_92%,transparent)] p-3 shadow-[0_18px_40px_-20px_var(--tj-shadow-color)] backdrop-blur-md" data-testid="geo-point-detail" data-zoom-pan-ignore data-zoom-pan-wheel-ignore onClick={(e) => e.stopPropagation()}>
                   <div className="flex items-start justify-between gap-2"><div className="min-w-0"><div className="break-all font-mono text-[13px] font-medium text-ink-1">{selectedPoint.ip}</div><div className="mt-1.5 flex flex-wrap items-center gap-1.5"><ScreenBadge tone={pointTone(selectedPoint) === 'malicious' ? 'danger' : pointTone(selectedPoint) === 'suspicious' ? 'gold' : 'cyan'}>{THREAT_META[pointTone(selectedPoint)].label}</ScreenBadge>{isInternalPoint(selectedPoint) ? <ScreenBadge tone="muted">内部网络</ScreenBadge> : <ScreenBadge tone="muted">{countryName(selectedPoint.country_code)}</ScreenBadge>}{!hasPointCoords(selectedPoint) && !isInternalPoint(selectedPoint) ? <ScreenBadge tone="gold" dot>未知位置</ScreenBadge> : null}</div></div><button type="button" onClick={() => setSelectedIp(null)} aria-label="关闭点位详情" title="关闭" className="flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-ink-3 transition-colors hover:bg-bg-3 hover:text-ink-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500"><X size={13} aria-hidden /></button></div>
                   <dl className="mt-2.5 grid grid-cols-[72px_minmax(0,1fr)] gap-x-2 gap-y-1.5 rounded-md border border-line-1 bg-bg-2/60 p-2.5 text-caption">
                     <dt className="text-ink-4">位置</dt><dd className="min-w-0 break-words text-ink-1" data-testid="geo-point-location">{selectedLocation}</dd>
@@ -490,14 +614,16 @@ export default function GeoPage() {
 
               <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-line-1/60 px-4 py-2 text-[11px] text-ink-4">
                 <span className="inline-flex items-center gap-1.5"><span className="h-1.5 w-1.5 rounded-full" style={{ background: isDemo || geoipMissing ? 'var(--tj-gold-500)' : 'var(--tj-ok)' }} aria-hidden />数据源：{isDemo ? '演示 GeoIP 数据集（demo_seed）' : (isReleaseEdition && rawDemoSource) ? '内置离线地理数据集' : geoSource === 'db' ? `GeoIP 数据库匹配${geoip?.version ? '（' + geoip.version + '）' : ''}` : geoipAvailable ? `${geoip?.source === 'upgrade' ? '联网升级数据集' : '内置离线库'}${geoip?.version ? '（' + geoip.version + '）' : ''}${geoip?.record_count ? ' · ' + formatNumber(geoip.record_count) + ' 条' : ''}` : '未配置（GeoIP 缺失）'}</span>
-                <span>内网资产 {formatNumber(internalCount)} 个不参与落点</span><span>未定位公网 IP {formatNumber(unknownPoints.length)} 个</span>{data?.generated_at ? <span>生成于 {formatRelativeTime(data.generated_at)}</span> : null}<span className="ml-auto inline-flex items-center gap-1.5 text-ink-4">球面 3D 投影 · 离线矢量底图 · 无外网依赖</span>
+                <span>内网资产 {formatNumber(internalCount)} 个不参与落点</span><span>未定位公网 IP {formatNumber(unknownPoints.length)} 个</span>{footerFreshness && data?.generated_at ? <span data-testid="geo-generated-at" className={footerFreshnessLabel !== '新快照' ? 'tj-geo-generated-warning font-medium' : undefined}>后端生成 <span className="tj-nums font-mono">{formatDateTime(data.generated_at)}</span>{footerFreshnessLabel ? ' · ' + footerFreshnessLabel : ''}{footerFreshness.ageMs !== null ? ' · 数据年龄 ' + formatFreshnessAge(footerFreshness.ageMs) : ''}</span> : null}<span className="ml-auto inline-flex items-center gap-1.5 text-ink-4">{isFlat ? '等距圆柱平面投影 · 离线矢量底图 · 无外网依赖' : '球面 3D 投影 · 离线矢量底图 · 无外网依赖'}</span>
               </div>
             </>}
         </ScreenPanel>
 
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3">
-          <div className="shrink-0" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
-            <ScreenPanel title="实时攻击流" eyebrow="LIVE ATTACK STREAM" tone="danger" className="h-[286px] min-h-0" bodyClassName="tj-geo-scroll tj-screen-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 pb-2.5" actions={<ScreenBadge tone="danger" dot>实时</ScreenBadge>} data-testid="geo-attack-stream">
+        <div className="tj-geo-side col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-3" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
+          <div className="tj-geo-stream-panel shrink-0" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
+            {narrowViewport ? <button type="button" data-testid="geo-stream-toggle" aria-expanded={streamExpanded} aria-controls="geo-live-stream-region" onClick={() => setStreamExpanded((v) => !v)} className="tj-geo-stream-toggle"><Radio size={13} aria-hidden /><span>{streamExpanded ? '收起实时攻击流' : `展开实时攻击流 · ${formatNumber(arcs.length)} 条`}</span><span aria-hidden>{streamExpanded ? '−' : '+'}</span></button> : null}
+            <div id="geo-live-stream-region" hidden={narrowViewport && !streamExpanded}>
+            {!narrowViewport || streamExpanded ? <ScreenPanel title="实时攻击流" eyebrow="LIVE ATTACK STREAM" tone="danger" className="h-[286px] min-h-0" bodyClassName="tj-geo-scroll tj-screen-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 pb-2.5" actions={<ScreenBadge tone="danger" dot>实时</ScreenBadge>} data-testid="geo-attack-stream">
               {loading ? <ScreenSkeleton rows={4} /> : arcs.length === 0 ? <ScreenEmpty icon={<Radio size={18} />} title="暂无攻击弧线" description="当前时间窗内没有可定位的公网到公网流量；内网与未定位 IP 不参与弧线绘制。" className="min-h-[120px]" /> : <ul className="flex flex-col gap-1" aria-label="实时攻击流列表，滚轮可上下滚动">
                 {arcs.map(({ key, arc, color }) => {
                   const active = key === focusKey;
@@ -506,16 +632,17 @@ export default function GeoPage() {
                     <span className="min-w-0 flex-1"><span className="flex items-center justify-between gap-2"><span className="flex min-w-0 items-center gap-1 truncate text-[12px] text-ink-1"><span className="truncate">{countryName(arc.src_country)}</span><span className="shrink-0 text-cyan-400">→</span><span className="truncate">{countryName(arc.dst_country)}</span></span><span className="tj-nums shrink-0 font-mono text-[11px] text-ink-2">{formatBytes(arc.bytes)}</span></span><span className="mt-0.5 flex items-center justify-between gap-2 font-mono text-[10px] text-ink-4"><span className="min-w-0 truncate">{arc.src_ip} → {arc.dst_ip}</span><span className="shrink-0">{formatNumber(arc.flows)} 会话</span></span></span>
                   </button></li>;
                 })}</ul>}
-            </ScreenPanel>
+            </ScreenPanel> : null}
+            </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
-            <ScreenPanel title="国家 / 地区排行" eyebrow="TOP COUNTRIES" subtitle="按流量 · 点击定位球面" tone="gold" className="min-h-[240px] flex-1 max-h-[440px]" bodyClassName="tj-geo-scroll tj-screen-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-2.5" actions={<ScreenBadge tone="gold">{formatNumber(countries.length)}</ScreenBadge>} data-testid="geo-country-list">
+          <div className="tj-geo-country-wrap flex min-h-0 flex-1 flex-col" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
+            <ScreenPanel title="国家 / 地区排行" eyebrow="TOP COUNTRIES" subtitle={isFlat ? '按流量 · 点击定位平面地图' : '按流量 · 点击定位球面'} tone="gold" className="min-h-[240px] flex-1 max-h-[440px]" bodyClassName="tj-geo-scroll tj-screen-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-2.5" actions={<ScreenBadge tone="gold">{formatNumber(countries.length)}</ScreenBadge>} data-testid="geo-country-list">
               {loading ? <ScreenSkeleton rows={6} /> : countries.length === 0 ? <ScreenEmpty icon={<Globe2 size={18} />} title="暂无国家流量统计" description="仅统计已定位的公网 IP；内网与未知归属 IP 不计入国家排行。" className="min-h-[150px]" /> : (() => {
                 const maxBytes = Math.max(1, ...countries.map((c) => c.bytes));
                 return <ul className="flex flex-col gap-1" aria-label="国家地区排行列表，滚轮可上下滚动">{countries.slice(0, 12).map((c, idx) => {
                   const code = ccLabel(c.country_code); const target = firstPointByCountry.get(code); const selected = Boolean(target && selectedIp === target.ip); const pct = Math.max(2, Math.round((c.bytes / maxBytes) * 100));
-                  return <li key={`${code}-${idx}`}><button type="button" disabled={!target} onClick={() => { if (!target) return; setSelectedIp(target.ip); setAutoCycle(false); setCamera((cam) => focusGlobeLocation(cam, target.longitude as number, target.latitude as number)); }} title={target ? `定位到 ${target.ip}` : '当前无已定位点位'} aria-label={target ? `定位到 ${countryName(c.country_code)}，${target.ip}` : `${countryName(c.country_code)}，当前无已定位点位`} className={cn('group w-full rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-bg-3/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500 disabled:cursor-default disabled:hover:bg-transparent', selected && 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)]')}>
+                  return <li key={`${code}-${idx}`}><button type="button" disabled={!target} onClick={() => { if (!target) return; setSelectedIp(target.ip); setAutoCycle(false); if (isFlat) setFlatCamera((cam) => focusFlatLocation(cam, target.longitude as number, target.latitude as number)); else setCamera((cam) => focusGlobeLocation(cam, target.longitude as number, target.latitude as number)); }} title={target ? `定位到 ${target.ip}` : '当前无已定位点位'} aria-label={target ? `定位到 ${countryName(c.country_code)}，${target.ip}` : `${countryName(c.country_code)}，当前无已定位点位`} className={cn('group w-full rounded-sm px-1.5 py-1.5 text-left transition-colors hover:bg-bg-3/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500 disabled:cursor-default disabled:hover:bg-transparent', selected && 'bg-[color-mix(in_srgb,var(--tj-cyan-500)_12%,transparent)]')}>
                     <span className="flex items-center gap-2"><span className="tj-nums w-4 shrink-0 font-mono text-[10px] text-ink-4">{String(idx + 1).padStart(2, '0')}</span><span className="shrink-0 rounded-sm border border-line-1 bg-bg-3/70 px-1 py-px font-mono text-[10px] text-cyan-400">{code}</span><span className="min-w-0 flex-1 truncate text-[12px] text-ink-1" title={countryName(c.country_code)}>{countryName(c.country_code)}</span><span className="tj-nums shrink-0 font-mono text-[11px] text-ink-1">{formatBytes(c.bytes)}</span></span>
                     <span className="mt-1 flex items-center gap-2 pl-6"><span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-bg-3"><span className="block h-full rounded-full" style={{ width: `${pct}%`, background: 'linear-gradient(90deg, color-mix(in srgb, var(--tj-cyan-500) 45%, transparent), var(--tj-gold-500))' }} /></span><span className="tj-nums shrink-0 text-[10px] text-ink-4">会话 {formatNumber(c.flows)}</span>{c.alerts > 0 ? <span className="tj-nums shrink-0 text-[10px] text-cinnabar-400">告警 {formatNumber(c.alerts)}</span> : null}</span>
                   </button></li>;
@@ -524,7 +651,7 @@ export default function GeoPage() {
             </ScreenPanel>
           </div>
 
-          <div className="shrink-0" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
+          <div className="tj-geo-unknown-wrap shrink-0" data-zoom-pan-ignore data-zoom-pan-wheel-ignore>
             <ScreenPanel title="未知位置" eyebrow="UNLOCATED" subtitle="GeoIP 未命中公网 IP / 内网汇总" className="h-[194px] min-h-0" bodyClassName="tj-geo-scroll tj-screen-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pb-2.5" actions={<ScreenBadge tone={unknownPoints.length > 0 || geoSource === 'none' ? 'gold' : 'muted'}>{formatNumber(unknownPoints.length)}</ScreenBadge>} data-testid="geo-unknown-panel">
               {loading ? <ScreenSkeleton rows={2} /> : <div className="flex flex-col gap-1.5">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-4"><span>内网资产 {formatNumber(internalCount)} 个（不落图）</span>{geoSource === 'none' ? <span className="text-gold-500">未配置 GeoIP 数据库</span> : null}</div>

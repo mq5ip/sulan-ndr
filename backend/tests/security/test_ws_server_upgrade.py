@@ -66,13 +66,27 @@ def _http(method: str, url: str, payload: dict | None = None, token: str | None 
 
 @pytest.fixture(scope="module")
 def live_server():
+    from sqlalchemy.engine import make_url
+
+    from tests.conftest import create_database, drop_database
+
     data_dir = Path(tempfile.mkdtemp(prefix="ndr_ws_reg_"))
     port = _free_port()
+    base_url = os.environ.get(
+        "NDR_TEST_DATABASE_URL",
+        "postgresql+psycopg://postgres@127.0.0.1:55432/sulan_ndr_test",
+    )
+    base = make_url(base_url)
+    db_url = create_database(
+        base.set(database=f"{base.database}_wsup").render_as_string(hide_password=False)
+    )
     env = dict(os.environ)
     env.update(
         {
             "NDR_DATA_DIR": str(data_dir),
-            "DATABASE_URL": f"sqlite:///{(data_dir / 'ndr.db').as_posix()}",
+            "DATABASE_URL": db_url,
+            "NDR_DATABASE_URL": db_url,
+            "NDR_TSDB_ENABLED": "0",
             "NDR_DEMO_MODE": "false",
             "NDR_SEED_DEMO": "false",
             "NDR_RESPONSE_LIVE_ENABLED": "false",
@@ -126,6 +140,7 @@ def live_server():
             proc.wait(timeout=10)
         log_file.close()
         shutil.rmtree(data_dir, ignore_errors=True)
+        drop_database(db_url)
 
 
 class RawWebSocket:

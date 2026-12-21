@@ -95,16 +95,16 @@ def _seed(db):
     db.add_all([l1, l2, l3])
     al1 = Alert(alert_uid="uid-alert-1", title="Port scan detected",
                 description="nmap scan against 10.1.0.20", severity="critical", status="new",
-                alert_type="scan", source="ids", engine="signature", rule_id="R-001",
+                alert_type="scan", source="ids", engine="signature", rule_id="1001",
                 src_ip="10.1.0.10", dst_ip="10.1.0.20", asset_id=a1.id, flow_id=f4.id,
                 first_seen=now - timedelta(hours=2), last_seen=now - timedelta(hours=2),
                 evidence={"detail": "x"})
     al2 = Alert(alert_uid="uid-alert-2", title="Brute force login", description="many failed logins",
                 severity="high", status="resolved", alert_type="brute_force", source="siem",
-                rule_id="R-002", src_ip="10.1.0.20", dst_ip="10.1.0.30",
+                rule_id="1002", src_ip="10.1.0.20", dst_ip="10.1.0.30",
                 first_seen=now - timedelta(hours=1), last_seen=now - timedelta(minutes=50))
     al3 = Alert(alert_uid="uid-alert-3", title="Old beacon", description="old c2 beacon",
-                severity="low", status="closed", alert_type="beacon", source="ndr", rule_id="R-003",
+                severity="low", status="closed", alert_type="beacon", source="ndr", rule_id="1003",
                 src_ip="10.1.0.10", dst_ip="1.2.3.4",
                 first_seen=now - timedelta(hours=100), last_seen=now - timedelta(hours=100))
     db.add_all([al1, al2, al3])

@@ -1,5 +1,7 @@
 # 溯澜 NDR 运维手册（OPERATIONS）
 
+> **PostgreSQL/TimescaleDB 改造优先提示（2026-12-18）**：原生安装/升级会尝试准备 PostgreSQL 16 + TimescaleDB（官方源、预装复检、本地离线包和显式跳过/兜底）；备份/恢复为 PostgreSQL 自定义归档。下文旧 SQLite 热备、默认 SQLite 路径及历史验收数字仅作历史记录。请先读 [POSTGRESQL_DEPLOYMENT.md](POSTGRESQL_DEPLOYMENT.md)，其中区分真实 PG16.2 备份/搬迁证据与仅在假命令测试的 Linux 自动安装（openEuler 包依赖真机未验证）。
+
 > 适用版本：v1.0.0 ｜ 适用部署：openEuler 24.03 LTS（x86_64 / aarch64，原生 systemd 默认或 Docker 可选）以及 Windows 本地演示模式。
 > 部署步骤与脚本参数以 [docs/DEPLOYMENT.md](DEPLOYMENT.md) 和仓库根 [README.md](../README.md) 为准；本文聚焦上线后的日常运维、变更、排障与安全边界。
 > **验证边界（T72 最新，2026-12-16）**：本地隔离模拟验证在 Windows 开发机 + Git Bash + mockbin 完成；**T72 最终**：对最终 `releases/sulan-ndr-1.0.0-offline-all.zip`（构建 `1.0.0.20261216033959.nogit`）运行 `verify_deploy.sh` **19 段（1–18 节 + 2b 生产模式安全节）PASS=680 / FAIL=0**（退出码 0；第 18 节 helper 自测 115 项 + 安装/卸载/旧包兼容 + 18.1 UMask=0022 + 18.5 umask 077 权限回归；后端队列 API 由 T74 提供，见 §5.5 与 `docs/modules/system.md` §18.7）；探针安装器 `verify_probe_install.sh` **PASS=150 / FAIL=0**；`verify_wheelhouse.py --lock` PASS（各 36 wheel）；发布扫描 10 标签 0 违规；后端全量 pytest **1023 passed / 31 deselected（重复 wrapper 去重，非 skip）/ 0 failed/error**；前端 `tsc` 0 / Vitest **63 文件 497 用例** / build 成功；冒烟 **88/88**（32.8s）。**真实主机验收**：新正式主机 `203.0.113.10`（`198.51.100.20`，openEuler 24.03 LTS-SP4 x86_64）完成部署升级、控制台系统内离线升级、ET Open 真实公网特征库升级/回滚与 38 项 Playwright E2E；旧实验主机 `192.0.2.138` 已取消，仅保留历史记录。详细门禁、实机证据与未验证边界见 `docs/DEPLOYMENT_VERIFICATION.md` T72 节与 `docs/QA_REPORT.md` §17。

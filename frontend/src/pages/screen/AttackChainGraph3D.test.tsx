@@ -59,6 +59,61 @@ beforeEach(() => {
     addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn(), dispatchEvent: vi.fn(() => false),
   }) as unknown as MediaQueryList);
 });
+
+describe('F37-01 矮舞台 packed：阶段标签、真实 viewBox 与卡片边界', () => {
+  it('1280 场景实际仅 606×201 时保持 138×48 可读节点；阶段标签跟随卡片，环境门环仍随旋转变化', () => {
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute?.('data-testid') === 'attack-chain-graph') {
+        return { x: 0, y: 0, top: 0, left: 0, right: 606, bottom: 201, width: 606, height: 201, toJSON: () => ({}) } as DOMRect;
+      }
+      return original.call(this);
+    });
+    mount();
+    const svg = graph().querySelector('svg')!;
+    // 不再把 201px 的矮舞台抬起后等比缩为 77%；viewBox 与真实舞台一致。
+    expect(svg.getAttribute('viewBox')).toBe('0 0 606 201');
+    expect(graph().querySelectorAll('[data-phase-key] .tj-ac-3d-gate')).toHaveLength(3);
+    const labels = [...graph().querySelectorAll<SVGTextElement>('.tj-ac-3d-packed-phase-label')];
+    expect(labels).toHaveLength(nodes.length);
+    expect(graph().querySelectorAll('.tj-ac-3d-phase-label:not(.tj-ac-3d-packed-phase-label)')).toHaveLength(0);
+
+    const boxes = nodes.map((item) => {
+      const el = node(item.node_key);
+      const box = el.querySelector('.tj-ac-node-box')!;
+      const w = Number(box.getAttribute('width'));
+      const h = Number(box.getAttribute('height'));
+      expect(w).toBe(138);
+      expect(h).toBe(48);
+      const x = Number(el.getAttribute('data-x'));
+      const y = Number(el.getAttribute('data-y'));
+      const label = graph().querySelector<SVGTextElement>('.tj-ac-3d-packed-phase-label[data-packed-node="' + item.node_key + '"]')!;
+      expect(label).not.toBeNull();
+      expect(label.getAttribute('data-packed-phase')).toBe(el.getAttribute('data-phase-key'));
+      expect(Number(label.getAttribute('x'))).toBeCloseTo(x, 1);
+      expect(Number(label.getAttribute('y'))).toBeCloseTo(y - h / 2 - 8, 1);
+      expect(label.textContent).toMatch(/^\d{2} · .+ · 1$/);
+      expect(x - w / 2).toBeGreaterThanOrEqual(2);
+      expect(x + w / 2).toBeLessThanOrEqual(604);
+      expect(y - h / 2).toBeGreaterThanOrEqual(40);
+      expect(y + h / 2).toBeLessThanOrEqual(177);
+      return { x, y };
+    });
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        expect(Math.abs(boxes[i].x - boxes[j].x) >= 138 || Math.abs(boxes[i].y - boxes[j].y) >= 48).toBe(true);
+      }
+    }
+
+    const gateBefore = graph().querySelector('.tj-ac-3d-gate')!.getAttribute('d');
+    const floor = root().querySelector('.tj-ac-3d-floor')!;
+    firePointer('pointerdown', floor, 400, 300);
+    firePointer('pointermove', graph(), 412, 300);
+    firePointer('pointerup', graph(), 412, 300);
+    expect(graph().getAttribute('data-yaw')).toBe('-13.2');
+    expect(graph().querySelector('.tj-ac-3d-gate')!.getAttribute('d')).not.toBe(gateBefore);
+  });
+});
 afterEach(() => { vi.restoreAllMocks(); });
 
 describe('攻击链 3D 路径舞台：构图、方向与可访问语义', () => {

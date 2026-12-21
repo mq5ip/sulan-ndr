@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, CreatedAtMixin, TimestampMixin, utcnow
@@ -30,10 +30,10 @@ class CaptureTask(TimestampMixin, Base):
     replay_speed: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     packet_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    packets_captured: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    bytes_captured: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    flows_parsed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    alerts_generated: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    packets_captured: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    bytes_captured: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    flows_parsed: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    alerts_generated: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     is_simulated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -93,9 +93,9 @@ class Flow(TimestampMixin, Base):
         # t21: distributed /stats counts only probe-ingested rows in a rolling
         # 24h created_at range. Partial covering index keeps that count off the
         # 7M-row table scan; local-capture rows (probe_id NULL) are not indexed.
-        Index("ix_flows_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
-        # Covering indexes for the 24h/7d/30d Geo & Topology dashboards: SQLite
-        # can answer the GROUP BY from the index without touching the huge
+        Index("ix_flows_probe_created_at", "created_at", postgresql_where=text("probe_id IS NOT NULL")),
+        # Covering indexes for the 24h/7d/30d Geo & Topology dashboards:
+        # PostgreSQL can answer the GROUP BY from the index without touching the huge
         # flows table for every row.
         Index("ix_flows_geo_cover", "start_time", "src_ip", "dst_ip", "bytes_total"),
         Index(
@@ -160,7 +160,7 @@ class DnsRecord(CreatedAtMixin, Base):
         Index("ix_dns_records_src_ip", "src_ip"),
         Index("ix_dns_records_asset_id", "asset_id"),
         Index("ix_dns_records_flow_id", "flow_id"),
-        Index("ix_dns_records_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
+        Index("ix_dns_records_probe_created_at", "created_at", postgresql_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -197,7 +197,7 @@ class TlsSession(CreatedAtMixin, Base):
         Index("ix_tls_sessions_flow_id", "flow_id"),
         Index("ix_tls_sessions_asset_id", "asset_id"),
         Index("ix_tls_sessions_handshake_time_id", "handshake_time", "id"),
-        Index("ix_tls_sessions_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
+        Index("ix_tls_sessions_probe_created_at", "created_at", postgresql_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -272,7 +272,7 @@ class RecoveredFile(CreatedAtMixin, Base):
         Index("ix_recovered_files_first_seen", "first_seen"),
         Index("ix_recovered_files_first_seen_id", "first_seen", "id"),
         # t21: probe-ingested recovered-file counts in distributed /stats.
-        Index("ix_recovered_files_probe_created_at", "created_at", sqlite_where=text("probe_id IS NOT NULL")),
+        Index("ix_recovered_files_probe_created_at", "created_at", postgresql_where=text("probe_id IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { AttackChainNode } from '@/types/ops';
 import {
-  ATTACK_CHAIN_X_HALF, INITIAL_ATTACK_CHAIN_CAMERA, buildAttackChainScene, buildChainGatePath,
-  buildChainSpinePath, chainEdgeBend, chainEdgeMidpoint, chainEdgePath, isAttackChainCameraDirty,
-  sameAttackChainCamera, trimChainEdge,
+  ATTACK_CHAIN_X_HALF, INITIAL_ATTACK_CHAIN_CAMERA, attackChainLayoutInsets, buildAttackChainScene,
+  buildChainGatePath, buildChainSpinePath, chainEdgeBend, chainEdgeMidpoint, chainEdgePath,
+  isAttackChainCameraDirty, layoutAttackChainNodes, sameAttackChainCamera, trimChainEdge,
 } from './attackChain3d';
+import { projectTopologyPoint } from './topology/topology3d';
 
 const phases = [
   { key: 'recon', label: '侦察', color: 'c1' },
@@ -103,5 +104,92 @@ describe('阶段门环、轴线与有向边的确定性投影', () => {
     expect(isAttackChainCameraDirty({ ...INITIAL_ATTACK_CHAIN_CAMERA, yaw: -17 })).toBe(true);
     expect(sameAttackChainCamera({ ...INITIAL_ATTACK_CHAIN_CAMERA }, { ...INITIAL_ATTACK_CHAIN_CAMERA, yaw: -18.001 })).toBe(true);
     expect(sameAttackChainCamera({ ...INITIAL_ATTACK_CHAIN_CAMERA }, { ...INITIAL_ATTACK_CHAIN_CAMERA, zoom: 1.1 })).toBe(false);
+  });
+});
+
+describe('F37-01 攻击链自适应布局（真实舞台尺寸回归）', () => {
+  const responsivePhases = [
+    { key: 'recon', label: '侦察', color: 'c1' },
+    { key: 'initial_access', label: '初始访问', color: 'c2' },
+    { key: 'lateral_movement', label: '横向移动', color: 'c3' },
+    { key: 'exfiltration', label: '数据外传', color: 'c4' },
+  ];
+  const responsiveNodes = responsivePhases.map((phase, index) => make('n' + String(index + 1), phase.key, index));
+  const scene = buildAttackChainScene(responsiveNodes, responsivePhases);
+  const projected = (w: number, h: number) => new Map(scene.nodes.map((n) => [n.key, projectTopologyPoint(n.point, INITIAL_ATTACK_CHAIN_CAMERA, w, h)]));
+
+  function expectSeparatedAndInside(layout: ReturnType<typeof layoutAttackChainNodes>, w: number, h: number) {
+    expect(layout.fits).toBe(true);
+    const eps = 0.02;
+    expect(layout.content.left).toBeGreaterThanOrEqual(layout.safe.left - eps);
+    expect(layout.content.top).toBeGreaterThanOrEqual(layout.safe.top - eps);
+    expect(layout.content.right).toBeLessThanOrEqual(layout.safe.right + eps);
+    expect(layout.content.bottom).toBeLessThanOrEqual(layout.safe.bottom + eps);
+    expect(layout.content.left).toBeGreaterThanOrEqual(0);
+    expect(layout.content.right).toBeLessThanOrEqual(w);
+    expect(layout.content.top).toBeGreaterThanOrEqual(0);
+    expect(layout.content.bottom).toBeLessThanOrEqual(h);
+    const items = [...layout.positions.values()];
+    for (let i = 0; i < items.length; i++) {
+      expect(Number.isFinite(items[i].x + items[i].y)).toBe(true);
+      for (let j = i + 1; j < items.length; j++) {
+        const dx = Math.abs(items[i].x - items[j].x);
+        const dy = Math.abs(items[i].y - items[j].y);
+        expect(dx >= layout.nodeWidth - eps || dy >= layout.nodeHeight - eps).toBe(true);
+      }
+    }
+  }
+
+  it('1024/1920 保留原透视；宽而矮/窄屏自动蛇形网格，卡片完整可见且互不重叠', () => {
+    const desktop = layoutAttackChainNodes(scene, projected(913.61, 486.38), 913.61, 486.38);
+    expect(desktop.mode).toBe('projected');
+    expect(desktop.fits).toBe(true);
+    // 1920 原始首卡距舞台边约 9.5px，小于网格水平留白 14px，但仍在舞台内且可点击。
+    expect(desktop.content.left).toBeLessThan(desktop.safe.left);
+    expect(desktop.content.left).toBeGreaterThan(2);
+    expect(desktop.content.right).toBeLessThan(913.61 - 2);
+    expect(desktop.content.top).toBeGreaterThanOrEqual(desktop.safe.top);
+    expect(desktop.content.bottom).toBeLessThanOrEqual(desktop.safe.bottom);
+
+    const laptop = layoutAttackChainNodes(scene, projected(981.06, 416.75), 981.06, 416.75);
+    expect(laptop.mode).toBe('projected');
+    expect(laptop.positions.get('n1')?.x).toBeCloseTo(166.3, 1);
+
+    const cases = [
+      { w: 606.41, h: 200.77, cols: 4, rows: 1 },
+      { w: 735.28, h: 536.75, cols: 4, rows: 1 },
+      { w: 368, h: 430.02, cols: 2, rows: 2 },
+    ];
+    for (const c of cases) {
+      const layout = layoutAttackChainNodes(scene, projected(c.w, c.h), c.w, c.h);
+      expect(layout.mode).toBe('packed');
+      expect(layout.columns).toBe(c.cols);
+      expect(layout.rows).toBe(c.rows);
+      expect(layout.nodeWidth).toBeGreaterThanOrEqual(108);
+      expect(layout.nodeHeight).toBeGreaterThanOrEqual(40);
+      expectSeparatedAndInside(layout, c.w, c.h);
+    }
+    const narrow = layoutAttackChainNodes(scene, projected(368, 430.02), 368, 430.02);
+    expect([...narrow.positions.values()].map((p) => [p.key, p.row, p.column])).toEqual([
+      ['n1', 0, 0], ['n2', 0, 1], ['n3', 1, 1], ['n4', 1, 0],
+    ]);
+    const wideShort = layoutAttackChainNodes(scene, projected(606.41, 200.77), 606.41, 200.77);
+    expect(wideShort.positions.get('n1')?.y).toBe(wideShort.positions.get('n4')?.y);
+    expect(wideShort.positions.get('n1')!.x).toBeLessThan(wideShort.positions.get('n2')!.x);
+  });
+
+  it('390px 舞台仍可容纳 1–16 个节点（含同阶段多节点），不依赖缩小到不可读或裁切首卡', () => {
+    for (const count of [1, 2, 3, 4, 5, 6, 8, 12, 16]) {
+      const varied = Array.from({ length: count }, (_, index) => make('v' + String(index), responsivePhases[index % responsivePhases.length].key, index));
+      const variedScene = buildAttackChainScene(varied, responsivePhases);
+      const raw = new Map(variedScene.nodes.map((n) => [n.key, projectTopologyPoint(n.point, INITIAL_ATTACK_CHAIN_CAMERA, 368, 430.02)]));
+      const layout = layoutAttackChainNodes(variedScene, raw, 368, 430.02);
+      // 单节点在原相机下本来就在安全区，可继续保留透视；其余在 368px 舞台才触发 packed。
+      if (count > 1) expect(layout.mode).toBe('packed');
+      expect(layout.nodeWidth).toBeGreaterThanOrEqual(108);
+      expect(layout.nodeHeight).toBeGreaterThanOrEqual(40);
+      expectSeparatedAndInside(layout, 368, 430.02);
+      expect(layout.content.top).toBeGreaterThanOrEqual(attackChainLayoutInsets(368, 430.02).top);
+    }
   });
 });

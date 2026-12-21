@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import tempfile
+import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,10 @@ from .pcap_io import PcapError, RawPacket
 
 PCAP_SUFFIXES = (".pcap", ".pcapng", ".cap")
 MAX_PATH_LEN = 512
+# Python 3.14/Windows Path.resolve can transiently disagree while another
+# thread creates the same directory.  Serialize path resolution and parent
+# creation only; file data writes/fsyncs stay concurrent in t59 workers.
+_path_resolve_lock = threading.RLock()
 
 
 class StorageError(ValueError):
@@ -45,13 +50,14 @@ def _validate_relative(rel_path: str | Path) -> str:
 def resolve_data_path(rel_path: str | Path, *, must_exist: bool = False) -> Path:
     """Resolve a data/-relative path and guarantee it stays inside the data dir."""
     raw = _validate_relative(rel_path)
-    base = data_dir()
-    target = (base / raw).resolve()
-    if target != base and base not in target.parents:
-        raise StorageError("路径越界：仅允许 data/ 目录内的相对路径")
-    if must_exist and not target.is_file():
-        raise StorageError(f"文件不存在: {raw}")
-    return target
+    with _path_resolve_lock:
+        base = data_dir()
+        target = (base / raw).resolve()
+        if target != base and base not in target.parents:
+            raise StorageError("路径越界：仅允许 data/ 目录内的相对路径")
+        if must_exist and not target.is_file():
+            raise StorageError(f"文件不存在: {raw}")
+        return target
 
 
 def relative_to_data(path: Path) -> str:
@@ -71,7 +77,8 @@ def is_safe_relative(rel_path: str | Path) -> bool:
 
 
 def _atomic_write(target: Path, data: bytes, mode: int = 0o640) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    with _path_resolve_lock:
+        target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp-")
     try:
         with os.fdopen(fd, "wb") as fh:

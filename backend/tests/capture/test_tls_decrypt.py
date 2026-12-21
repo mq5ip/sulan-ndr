@@ -580,17 +580,17 @@ def test_metadata_contains_tls_session_keys_table():
     assert {"decrypt_status", "decrypted_protocol", "decrypt_error"} <= tls_cols
 
 
-def test_ensure_schema_compat_adds_tls_decrypt_columns_and_table(tmp_path, monkeypatch):
+def test_ensure_schema_compat_adds_tls_decrypt_columns_and_table(pg_database_url, monkeypatch):
     from app.core import db as db_module
 
-    db_path = tmp_path / "legacy_tls.db"
-    engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    # A legacy PostgreSQL schema: only the original tls_sessions columns exist.
+    engine = create_engine(pg_database_url, future=True)
     with engine.begin() as conn:
         conn.exec_driver_sql(
-            "CREATE TABLE tls_sessions (id INTEGER PRIMARY KEY, flow_id INTEGER, sni VARCHAR(255))"
+            "CREATE TABLE tls_sessions (id SERIAL PRIMARY KEY, flow_id INTEGER, sni VARCHAR(255))"
         )
         conn.exec_driver_sql(
-            "INSERT INTO tls_sessions (id, flow_id, sni) VALUES (1, NULL, 'legacy.example.com')"
+            "INSERT INTO tls_sessions (flow_id, sni) VALUES (NULL, 'legacy.example.com')"
         )
     monkeypatch.setattr(db_module, "engine", engine)
     try:
@@ -601,7 +601,8 @@ def test_ensure_schema_compat_adds_tls_decrypt_columns_and_table(tmp_path, monke
         assert "tls_session_keys" in insp.get_table_names()
         with engine.connect() as conn:
             row = conn.exec_driver_sql(
-                "SELECT decrypt_status, decrypted_protocol, decrypt_error FROM tls_sessions WHERE id = 1"
+                "SELECT decrypt_status, decrypted_protocol, decrypt_error "
+                "FROM tls_sessions WHERE sni = 'legacy.example.com'"
             ).one()
         assert tuple(row) == ("not_attempted", None, None)
         # Idempotent on a second startup

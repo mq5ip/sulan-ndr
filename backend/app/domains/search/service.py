@@ -636,7 +636,7 @@ def _run_scope(
     model = _MODELS[scope]
     conds = scope_conditions(scope, filters, start, end, tokens)
     # Total via an uncorrelated scalar subquery instead of COUNT(*) OVER ().
-    # The window form makes SQLite evaluate a window over every matching row
+    # The window form makes the planner evaluate a window over every matching row
     # (6.97M flows for a 24h window) *before* LIMIT can stop; the scalar form is
     # computed once (index-only for the common time-window case) while the page
     # itself is read from the (time,id) index with LIMIT/OFFSET. Same value:
@@ -873,7 +873,7 @@ def _facet_top_rows(
     The original shape issued one GROUP BY per field: for flows that meant six
     independent passes over the whole window (7M rows) plus six sorts. Here the
     filtered facet columns are materialised once in a CTE (referenced once per
-    field, so SQLite/PostgreSQL materialise it instead of re-scanning the
+    field, so PostgreSQL materialises it instead of re-scanning the
     table), every field aggregates over that copy in a UNION ALL arm, and
     ROW_NUMBER() keeps the top FACET_LIMIT per field with the exact previous
     ordering: count DESC, CAST(col AS TEXT) ASC.

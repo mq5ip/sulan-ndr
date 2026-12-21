@@ -143,9 +143,22 @@ def places_metadata_path() -> Path:
     return data_files_dir() / "geoip_places.json"
 
 
+_GEO_DIR_CACHE: dict[str, Path] = {}
+
+
 def geoip_data_dir() -> Path:
+    """Return (and lazily create) the GeoIP data directory.
+
+    Lookup paths call this for every address, so avoid a filesystem mkdir
+    syscall per lookup: cache the created directory per configured data_dir.
+    """
+    key = str(settings.data_dir)
+    cached = _GEO_DIR_CACHE.get(key)
+    if cached is not None:
+        return cached
     directory = Path(settings.data_dir) / "geoip"
     directory.mkdir(parents=True, exist_ok=True)
+    _GEO_DIR_CACHE[key] = directory
     return directory
 
 
@@ -896,13 +909,15 @@ def start_warmup() -> None:
 
 
 _upgrade_lock = threading.RLock()
-_upgrade_cache: dict[str, Any] = {"key": None, "dataset": None}
+_upgrade_cache: dict[str, Any] = {"key": None, "dataset": None, "checked_at": 0.0}
+_UPGRADE_META_TTL_SECONDS = 1.0
 
 
 def _invalidate_upgrade_cache() -> None:
     with _upgrade_lock:
         _upgrade_cache["key"] = None
         _upgrade_cache["dataset"] = None
+        _upgrade_cache["checked_at"] = 0.0
 
 
 def reset_caches(*, include_builtin: bool = False) -> None:
@@ -934,14 +949,27 @@ def _section_meta(directory: Path) -> dict[str, Any] | None:
 
 
 def _load_upgrade_dataset() -> GeoDataset | None:
+    # Geo lookups happen per IP (thousands per dashboard build).  Checking
+    # meta.json (stat + read_text) on every lookup dominated geo snapshot CPU;
+    # cache the checked state briefly.  Apply/rollback call
+    # _invalidate_upgrade_cache() so deliberate changes are immediate.
+    now = time.monotonic()
+    with _upgrade_lock:
+        checked_at = float(_upgrade_cache.get("checked_at") or 0.0)
+        if checked_at and (now - checked_at) < _UPGRADE_META_TTL_SECONDS:
+            return _upgrade_cache.get("dataset")
     current = _current_dir()
     meta = _section_meta(current)
     if meta is None:
-        _invalidate_upgrade_cache()
+        with _upgrade_lock:
+            _upgrade_cache["key"] = None
+            _upgrade_cache["dataset"] = None
+            _upgrade_cache["checked_at"] = time.monotonic()
         return None
     key = (str(meta.get("version")), str(meta.get("updated_at")), int(meta.get("record_count") or 0))
     with _upgrade_lock:
-        if _upgrade_cache.get("key") == key:
+        if _upgrade_cache.get("key") == key and _upgrade_cache.get("checked_at"):
+            _upgrade_cache["checked_at"] = time.monotonic()
             return _upgrade_cache.get("dataset")
         try:
             data = (current / "data.csv.gz").read_bytes()
@@ -958,9 +986,11 @@ def _load_upgrade_dataset() -> GeoDataset | None:
             logger.warning("failed to load GeoIP upgrade dataset: %s", exc)
             _upgrade_cache["key"] = key
             _upgrade_cache["dataset"] = None
+            _upgrade_cache["checked_at"] = time.monotonic()
             return None
         _upgrade_cache["key"] = key
         _upgrade_cache["dataset"] = dataset
+        _upgrade_cache["checked_at"] = time.monotonic()
         return dataset
 
 

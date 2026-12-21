@@ -986,3 +986,44 @@ describe('TopologyPage 工作台下钻', () => {
     }
   });
 });
+
+describe('F26 TopologyPage 后端新鲜度与窄屏首屏结构', () => {
+  it('后端 generated_at + snapshot_stale 驱动头部陈旧徽章，不用客户端更新时间伪装新鲜', async () => {
+    const oldIso = new Date(Date.now() - 300_000).toISOString();
+    mocks.topology.mockResolvedValue(makeResponse({ generated_at: oldIso, snapshot_stale: true, snapshot_age_ms: 300_000 }));
+    await mountReady();
+    const badge = screen.getByTestId('backend-freshness');
+    expect(badge.getAttribute('data-state')).toBe('stale');
+    expect(badge.getAttribute('data-stale')).toBe('true');
+    expect(badge.getAttribute('data-generated-at')).toBe(oldIso);
+    expect(Number(badge.getAttribute('data-age-ms'))).toBeGreaterThanOrEqual(300_000);
+    expect(badge.querySelector('summary')!.textContent).toContain('数据陈旧 · 后台重建中');
+    expect(badge.textContent).toContain('不是客户端请求完成时间');
+    expect(screen.queryByTestId('screen-freshness')).toBeNull();
+    // 陈旧徽章不表示冻结：3D 场景与选中入口仍然存在。
+    expect(screen.getByTestId('topology-viewport')).not.toBeNull();
+    expect(node(INT1)).not.toBeNull();
+  });
+
+  it('3D 视口外层保留独立响应式宿主，窄屏样式去掉标题占高并允许画布首屏出现', async () => {
+    const { container } = await mountReady();
+    const page = screen.getByTestId('topology-page');
+    expect(page.className).toContain('tj-topology-page');
+    const host = page.querySelector('.tj-topology-graph-host');
+    expect(host).not.toBeNull();
+    expect(host!.contains(screen.getByTestId('topology-viewport'))).toBe(true);
+    expect(host!.contains(screen.getByTestId('topology-canvas'))).toBe(true);
+    expect(screen.getByTestId('topology-legend').querySelector('.tj-topology-legend__hint')).not.toBeNull();
+    // 页面图容器仍由既有独立滚动面承载，不引入第三个竖向压缩内框。
+    const layout = container.querySelector('.tj-screen-grid.tj-topology-layout-grid');
+    expect(layout).not.toBeNull();
+    const extraCss = readFileSync(resolve(__dirname, 'screenF26.css'), 'utf-8');
+    expect(extraCss).toContain('@media (max-width: 1279px)');
+    expect(extraCss).toContain('@media (max-width: 640px)');
+    expect(extraCss).toContain('.tj-topology-page .tj-topology-graph-host { min-height: 360px; }');
+    expect(extraCss).toContain('.tj-topology-page .tj-topology-graph-host .tj-topology-viewport.tj-topology-viewport--3d { min-height: 360px; }');
+    expect(extraCss).toContain('.tj-topology-page .tj-topology-legend__hint { display: none; }');
+    expect(extraCss).toMatch(/\.tj-topology-page \[data-testid='topology-relation-filter'\][\s\S]*?overflow-x: auto;/);
+    expect(extraCss).toMatch(/@media \(max-width: 640px\)[\s\S]*?\.tj-topology-page \.tj-topology-graph-host,[\s\S]*?min-height: 340px;/);
+  });
+});

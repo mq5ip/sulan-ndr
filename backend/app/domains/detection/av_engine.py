@@ -113,6 +113,17 @@ class ScanSegments:
         self.segments = segments
         self.size = size
         self.truncated = truncated
+        # r16: a batch scans the same file bytes against thousands of
+        # signatures.  Lower-casing every segment once (lazily, only for
+        # case-insensitive lookups) is observably identical to calling
+        # data.lower() inside each find_ne_bytes_ci() but avoids rebuilding
+        # the same lowered copy for every signature.
+        self._lower_segments: Optional[list[tuple[int, bytes]]] = None
+
+    def _lowered(self) -> list[tuple[int, bytes]]:
+        if self._lower_segments is None:
+            self._lower_segments = [(base, data.lower()) for base, data in self.segments]
+        return self._lower_segments
 
     def find_ne_bytes(self, needle: bytes, offset: Optional[int] = None) -> Optional[int]:
         if not needle:
@@ -147,8 +158,8 @@ class ScanSegments:
                         return offset
                     return None
             return None
-        for base, data in self.segments:
-            idx = data.lower().find(low)
+        for base, data in self._lowered():
+            idx = data.find(low)
             if idx >= 0:
                 return base + idx
         return None

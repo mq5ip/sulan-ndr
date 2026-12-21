@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .base import Base, CreatedAtMixin, TimestampMixin, utcnow
@@ -111,7 +111,8 @@ class Broadcast(CreatedAtMixin, Base):
     ref_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     template: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source: Mapped[str] = mapped_column(String(32), default="manual", nullable=False)
-    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # t31: the API accepts fractional spoken durations (e.g. 7.5s).
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     spoken_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

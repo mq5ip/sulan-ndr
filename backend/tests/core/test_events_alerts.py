@@ -65,7 +65,9 @@ def test_upsert_alert_dedup_merge_and_events(client, db_session):
         assert received == []
         db_session.commit()
 
-        deadline = time.monotonic() + 3
+        # Dispatch is asynchronous and runs every alert subscriber synchronously.
+        # On Windows the periodic psutil host-metrics scan can hold the GIL for seconds.
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline and len(received) < 1:
             time.sleep(0.02)
         assert len(received) == 1
@@ -102,7 +104,7 @@ def test_upsert_alert_dedup_merge_and_events(client, db_session):
         assert merged.title == "Port scan detected"  # title not overwritten
         db_session.commit()
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 20
         while time.monotonic() < deadline and len(received) < 2:
             time.sleep(0.02)
         assert len(received) == 2

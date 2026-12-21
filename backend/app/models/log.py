@@ -53,7 +53,7 @@ class LogEntry(Base):
         Index(
             "ix_log_entries_probe_created_at",
             "created_at",
-            sqlite_where=text("source_name LIKE 'probe:%'"),
+            postgresql_where=text("source_name LIKE 'probe:%'"),
         ),
     )
 

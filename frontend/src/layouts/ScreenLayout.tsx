@@ -19,6 +19,7 @@ import { shouldScreenSoftRefresh } from '@/pages/screen/realtime';
 import { ScreenRealtimeStatusBar } from '@/pages/screen/components/RealtimeStatusBar';
 import { UpdateNoticeChip } from '@/components/UpdateNotice';
 import '@/pages/screen/screen.css';
+import '@/pages/screen/screenF26.css';
 
 /** 软刷新间隔（15s）：失效 ['screen' | 'stats' | 'alerts' | 'incidents' | 'dashboard'] 前缀的查询 */
 export const SCREEN_REFRESH_MS = 15_000;
@@ -30,6 +31,34 @@ export const SCREEN_ZOOM_STEP = 0.1;
 export function clampScreenZoom(value: number): number {
   if (!Number.isFinite(value)) return 1;
   return Math.round(Math.min(SCREEN_ZOOM_MAX, Math.max(SCREEN_ZOOM_MIN, value)) * 100) / 100;
+}
+
+/**
+ * 页面本身或滚轮事件路径上的容器还能沿滚轮方向滚动时，把滚轮留给原生滚动，
+ * 不把它改成大屏缩放。只在到达滚轮缩放容器（boundary）前检查已渲染的祖先，
+ * 因 hidden/clip 或已到边界而无法继续滚动的容器不算可消费。
+ */
+export function canScrollWheelTarget(
+  target: EventTarget | null,
+  deltaY: number,
+  boundary: HTMLElement,
+): boolean {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return false;
+  let node: Element | null = target instanceof Element ? target : null;
+  while (node) {
+    if (node instanceof HTMLElement && node.scrollHeight > node.clientHeight + 1) {
+      const overflowY = window.getComputedStyle(node).overflowY;
+      if (overflowY === 'auto' || overflowY === 'scroll') {
+        const canMove = deltaY > 0
+          ? node.scrollTop + node.clientHeight < node.scrollHeight - 1
+          : node.scrollTop > 1;
+        if (canMove) return true;
+      }
+    }
+    if (node === boundary) break;
+    node = node.parentElement;
+  }
+  return false;
 }
 
 function useNow(intervalMs = 1000): Date {
@@ -148,6 +177,8 @@ export default function ScreenLayout() {
         return;
       }
       if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+      // 窄屏/矮屏页面是原生纵向滚动区域：优先滚动内容，到边界后才回到大屏缩放。
+      if (canScrollWheelTarget(e.target, e.deltaY, el)) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       const x = rect.width > 0 ? Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100)) : 50;

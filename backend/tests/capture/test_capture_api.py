@@ -414,7 +414,9 @@ def test_dns_tls_files_queries_and_download(client, analyst_headers, viewer_head
         _sql_text("SELECT detail FROM audit_logs WHERE action = :a ORDER BY id DESC LIMIT 1"),
         {"a": "capture.file.download"},
     ).scalar()
-    assert pdf["sha256"] in (audit_row or "")
+    # audit_logs.detail is JSON (parsed to a dict by PostgreSQL); compare textually
+    # so the audit assertion still proves the sha256 was recorded.
+    assert pdf["sha256"] in str(audit_row or "")
     exe_content = client.get(f"{PREFIX}/files/{exe['id']}/download", headers=analyst_headers).content
     assert exe_content.startswith(b"MZ")
     assert client.get(f"{PREFIX}/files/999999/download", headers=analyst_headers).status_code == 404

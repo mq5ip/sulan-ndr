@@ -1,6 +1,7 @@
 """API tests for log source management (CRUD, start/stop, validation, permissions)."""
 from __future__ import annotations
 
+import random
 import socket
 
 from app.domains.logs import service
@@ -29,22 +30,32 @@ def _create(client, headers, **payload):
 
 
 def _free_udp_tcp_port() -> int:
-    """Return one numeric port bindable on loopback for both UDP and TCP."""
-    for _ in range(128):
+    """Return one numeric loopback port bindable on both UDP and TCP.
+
+    bind(..., 0) draws from the OS ephemeral range; on Windows that shared
+    49152-65535 pool can be largely occupied or excluded after a long test
+    run, so repeated UDP ephemeral picks may never yield a port on which TCP
+    can also bind. Probe a shuffled set of ordinary unprivileged ports
+    instead, still requiring BOTH binds on the same numeric port to succeed.
+    """
+    candidates = list(range(20000, 60001))
+    random.shuffle(candidates)
+    last_error: OSError | None = None
+    for port in candidates:
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            udp.bind(("127.0.0.1", 0))
-            port = udp.getsockname()[1]
             try:
+                udp.bind(("127.0.0.1", port))
                 tcp.bind(("127.0.0.1", port))
-            except OSError:
+            except OSError as exc:
+                last_error = exc
                 continue
             return port
         finally:
             tcp.close()
             udp.close()
-    raise RuntimeError("no loopback port bindable for both UDP and TCP")
+    raise RuntimeError("no loopback port bindable for both UDP and TCP") from last_error
 
 
 def test_source_permissions(client, admin_headers, analyst_headers, viewer_headers):

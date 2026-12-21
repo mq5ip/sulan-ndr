@@ -1381,24 +1381,23 @@ def _audit_ws_ticket_best_effort(
     role: str,
     expires_at: datetime,
 ) -> None:
-    """Persist the ticket audit row without letting a write lock stall ws-ticket.
+    """Persist the ticket audit row without letting a lock wait stall ws-ticket.
 
-    Ticket issuance is a hot reconnect path.  A SQLite writer (capture or a
-    long aggregation transaction) may hold the write lock for longer than the
-    30 second default busy_timeout; waiting that long caused HTTP 500 and a
-    browser reconnect loop.  The audit INSERT therefore runs with a short
-    busy_timeout on this request's pooled connection, which is restored before
-    the session is committed/closed.  Normal operation still persists the row;
-    under contention write_audit logs the failure and the ticket is returned.
+    Ticket issuance is a hot reconnect path.  A long writer transaction used to
+    hold the lock past the busy timeout; waiting that long caused HTTP 500 and a
+    browser reconnect loop.  PostgreSQL
+    replaces that with a transaction-local lock_timeout: the audit INSERT waits
+    at most _WS_TICKET_AUDIT_BUSY_TIMEOUT_MS for a conflicting row/table lock
+    and then gives up.  SET LOCAL scopes the timeout to this transaction, so
+    the pooled connection is unaffected after commit/rollback.  Normal
+    operation still persists the row; under contention write_audit logs the
+    failure and the ticket is returned.
     """
-    conn = None
-    previous_timeout: int | None = None
     audit_failed = False
     try:
-        conn = db.connection()
-        if conn.dialect.name == "sqlite":
-            previous_timeout = int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar() or 0)
-            conn.exec_driver_sql(f"PRAGMA busy_timeout={int(_WS_TICKET_AUDIT_BUSY_TIMEOUT_MS)}")
+        db.connection().exec_driver_sql(
+            f"SET LOCAL lock_timeout = '{int(_WS_TICKET_AUDIT_BUSY_TIMEOUT_MS)}ms'"
+        )
         _audit(
             db, request, "auth.ws_ticket", "auth", user=user, outcome="success", status_code=201,
             detail={"auth_kind": auth_kind, "role": role, "expires_at": to_iso(expires_at)},
@@ -1409,12 +1408,6 @@ def _audit_ws_ticket_best_effort(
             logger.warning("ws ticket issued but audit skipped: database is busy")
         else:
             logger.exception("ws ticket issued but audit failed")
-    finally:
-        if conn is not None and previous_timeout is not None:
-            try:
-                conn.exec_driver_sql(f"PRAGMA busy_timeout={int(previous_timeout)}")
-            except Exception:  # pragma: no cover - defensive restore
-                logger.warning("failed to restore sqlite busy_timeout after ws ticket audit")
     if audit_failed:
         try:
             db.rollback()
@@ -1448,8 +1441,8 @@ def create_ws_ticket(
 ) -> tuple[str, datetime]:
     """Issue a one-time ticket from bounded process memory (t19).
 
-    The database is no longer written on the ticket issue path: SQLite lock
-    contention must not block browser reconnects for the 30s busy_timeout.
+    The database is no longer written on the ticket issue path: lock
+    contention must not block browser reconnects.
     The audit row is still attempted with a short bounded wait.
     """
     plain, expires_at = _ws_ticket_store.issue_ticket(

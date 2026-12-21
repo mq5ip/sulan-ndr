@@ -232,9 +232,12 @@ def test_external_config_is_encrypted_redacted_and_audited(client, admin_headers
     # Encryption is randomized: same plaintext does not yield the same envelope.
     enc2 = encrypt_secret(SECRET)
     assert enc2 != row.api_key_encrypted and SECRET not in enc2
-    raw = SessionLocal().get(TtsConfig, 1)
-    assert raw.api_key_encrypted == row.api_key_encrypted
-    SessionLocal().close()
+    raw_db = SessionLocal()
+    try:
+        raw = raw_db.get(TtsConfig, 1)
+        assert raw.api_key_encrypted == row.api_key_encrypted
+    finally:
+        raw_db.close()
 
     audits = _audits("tts.config.update")
     assert len(audits) == 1

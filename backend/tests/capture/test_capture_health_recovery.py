@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 from datetime import timedelta
@@ -785,45 +784,37 @@ LEGACY_ROWS = [
 
 
 def test_ensure_schema_compat_adds_restart_policy_and_backfills_only_interrupted_live(
-    tmp_path, monkeypatch,
+    pg_database_url, monkeypatch,
 ):
-    """Legacy capture_tasks table → compat migration adds + backfills restart_policy.
+    """Legacy PostgreSQL capture_tasks → compat adds + backfills restart_policy.
 
-    Runs against an isolated legacy SQLite engine (not the shared session DB) so
-    the schema mutation cannot race background writers/scheduler threads from
-    other tests in the same process.
+    Runs against an isolated legacy PostgreSQL database (not the shared session
+    DB) so the schema mutation cannot race background writers/scheduler threads
+    from other tests in the same process.
     """
     from sqlalchemy import create_engine
 
     import app.core.db as db_module
 
-    legacy_engine = create_engine("sqlite:///" + (tmp_path / "legacy_schema.db").as_posix())
+    legacy_engine = create_engine(pg_database_url, future=True)
     try:
         with legacy_engine.begin() as conn:
-            conn.execute(sql_text(
+            conn.exec_driver_sql(
                 "CREATE TABLE capture_tasks ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(128) NOT NULL, "
-                "interface VARCHAR(64), mode VARCHAR(16) NOT NULL DEFAULT 'live', "
-                "status VARCHAR(16) NOT NULL DEFAULT 'pending', bpf_filter VARCHAR(512), "
-                "pcap_path VARCHAR(1024), replay_speed FLOAT NOT NULL DEFAULT 1.0, "
-                "packet_limit INTEGER, duration_seconds INTEGER, "
-                "packets_captured INTEGER NOT NULL DEFAULT 0, "
-                "bytes_captured INTEGER NOT NULL DEFAULT 0, "
-                "flows_parsed INTEGER NOT NULL DEFAULT 0, "
-                "alerts_generated INTEGER NOT NULL DEFAULT 0, "
-                "is_simulated BOOLEAN NOT NULL DEFAULT 0, started_at DATETIME, "
-                "stopped_at DATETIME, last_error TEXT, "
-                "config JSON NOT NULL DEFAULT '{}', created_by INTEGER, "
-                "created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
-            ))
+                "id SERIAL PRIMARY KEY, name VARCHAR(128) NOT NULL, interface VARCHAR(64), "
+                "mode VARCHAR(16) NOT NULL DEFAULT 'live', "
+                "status VARCHAR(16) NOT NULL DEFAULT 'pending', "
+                "is_simulated BOOLEAN NOT NULL DEFAULT FALSE, "
+                "created_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+                "updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+            )
             for name, mode, status, simulated, _expected in LEGACY_ROWS:
                 conn.execute(
                     sql_text(
-                        "INSERT INTO capture_tasks (name, mode, status, is_simulated, "
-                        "created_at, updated_at) VALUES (:n, :m, :s, :sim, "
-                        "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                        "INSERT INTO capture_tasks (name, mode, status, is_simulated) "
+                        "VALUES (:n, :m, :s, :sim)"
                     ),
-                    {"n": name, "m": mode, "s": status, "sim": simulated},
+                    {"n": name, "m": mode, "s": status, "sim": bool(simulated)},
                 )
         monkeypatch.setattr(db_module, "engine", legacy_engine)
 
@@ -843,83 +834,75 @@ def test_ensure_schema_compat_adds_restart_policy_and_backfills_only_interrupted
         legacy_engine.dispose()
 
 
-def test_deploy_migrate_script_backfills_legacy_db(tmp_path):
+def test_deploy_migrate_script_backfills_legacy_db(pg_database_url, tmp_path):
     repo_root = Path(__file__).resolve().parents[3]
-    db_path = tmp_path / "legacy.db"
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    conn = sqlite3.connect(str(db_path))
+    from sqlalchemy import create_engine
+
+    legacy_engine = create_engine(pg_database_url, future=True)
     try:
-        conn.execute(
-            "CREATE TABLE capture_tasks ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR(128) NOT NULL, interface VARCHAR(64), "
-            "mode VARCHAR(16) NOT NULL DEFAULT 'live', status VARCHAR(16) NOT NULL DEFAULT 'pending', "
-            "bpf_filter VARCHAR(512), pcap_path VARCHAR(1024), replay_speed FLOAT NOT NULL DEFAULT 1.0, "
-            "packet_limit INTEGER, duration_seconds INTEGER, packets_captured INTEGER NOT NULL DEFAULT 0, "
-            "bytes_captured INTEGER NOT NULL DEFAULT 0, flows_parsed INTEGER NOT NULL DEFAULT 0, "
-            "alerts_generated INTEGER NOT NULL DEFAULT 0, is_simulated BOOLEAN NOT NULL DEFAULT 0, "
-            "started_at DATETIME, stopped_at DATETIME, last_error TEXT, config JSON NOT NULL DEFAULT '{}', "
-            "created_by INTEGER, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
-        )
-        for name, mode, status, simulated, _expected in LEGACY_ROWS:
-            conn.execute(
-                "INSERT INTO capture_tasks (name, mode, status, is_simulated, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                (name, mode, status, simulated),
+        with legacy_engine.begin() as conn:
+            conn.exec_driver_sql(
+                "CREATE TABLE capture_tasks ("
+                "id SERIAL PRIMARY KEY, name VARCHAR(128) NOT NULL, interface VARCHAR(64), "
+                "mode VARCHAR(16) NOT NULL DEFAULT 'live', "
+                "status VARCHAR(16) NOT NULL DEFAULT 'pending', "
+                "is_simulated BOOLEAN NOT NULL DEFAULT FALSE, "
+                "created_at TIMESTAMPTZ NOT NULL DEFAULT now(), "
+                "updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
             )
-        conn.commit()
+            for name, mode, status, simulated, _expected in LEGACY_ROWS:
+                conn.execute(
+                    sql_text(
+                        "INSERT INTO capture_tasks (name, mode, status, is_simulated) "
+                        "VALUES (:n, :m, :s, :sim)"
+                    ),
+                    {"n": name, "m": mode, "s": status, "sim": bool(simulated)},
+                )
+
+        env = dict(os.environ)
+        env.update(
+            {
+                "NDR_DATA_DIR": str(data_dir),
+                "DATABASE_URL": pg_database_url,
+                "NDR_DATABASE_URL": pg_database_url,
+                "NDR_TSDB_ENABLED": "0",
+                "NDR_ENV": "production",
+                "NDR_DEMO_MODE": "false",
+                "NDR_SEED_DEMO": "false",
+                "NDR_LOG_LEVEL": "WARNING",
+                "NDR_CAPTURE_AUTO_CREATE": "0",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(repo_root / "deploy" / "migrate.py")],
+            cwd=str(repo_root / "backend"),
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300,
+        )
+        assert proc.returncode == 0, f"stdout={proc.stdout[-2000:]}\nstderr={proc.stderr[-2000:]}"
+        summary = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert summary["ok"] is True
+        cols = {(item["table"], item["column"]) for item in summary["added_columns"]}
+        assert ("capture_tasks", "restart_policy") in cols
+        assert summary["backfills"] == [{"table": "capture_tasks", "column": "restart_policy", "rows": 1}]
+
+        with legacy_engine.connect() as conn:
+            got = dict(conn.execute(sql_text("SELECT name, restart_policy FROM capture_tasks")).all())
+        for name, _mode, _status, _sim, expected in LEGACY_ROWS:
+            assert got[name] == expected, name
+
+        # Second run on the migrated DB is a no-op.
+        proc2 = subprocess.run(
+            [sys.executable, "-B", str(repo_root / "deploy" / "migrate.py")],
+            cwd=str(repo_root / "backend"),
+            env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=300,
+        )
+        assert proc2.returncode == 0, proc2.stderr[-2000:]
+        summary2 = json.loads(proc2.stdout.strip().splitlines()[-1])
+        assert summary2["added_columns"] == [] and summary2["backfills"] == []
     finally:
-        conn.close()
-
-    env = dict(os.environ)
-    env.update(
-        {
-            "NDR_DATA_DIR": str(data_dir),
-            "DATABASE_URL": "sqlite:///" + db_path.as_posix(),
-            "NDR_ENV": "production",
-            "NDR_DEMO_MODE": "false",
-            "NDR_SEED_DEMO": "false",
-            "NDR_LOG_LEVEL": "WARNING",
-            "NDR_CAPTURE_AUTO_CREATE": "0",
-            "PYTHONDONTWRITEBYTECODE": "1",
-        }
-    )
-    proc = subprocess.run(
-        [sys.executable, "-B", str(repo_root / "deploy" / "migrate.py")],
-        cwd=str(repo_root / "backend"),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout[-2000:]}\nstderr={proc.stderr[-2000:]}"
-    summary = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert summary["ok"] is True
-    cols = {(item["table"], item["column"]) for item in summary["added_columns"]}
-    assert ("capture_tasks", "restart_policy") in cols
-    assert summary["backfills"] == [{"table": "capture_tasks", "column": "restart_policy", "rows": 1}]
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        got = dict(conn.execute("SELECT name, restart_policy FROM capture_tasks").fetchall())
-    finally:
-        conn.close()
-    for name, _mode, _status, _sim, expected in LEGACY_ROWS:
-        assert got[name] == expected, name
-
-    # Second run on the migrated DB is a no-op.
-    proc2 = subprocess.run(
-        [sys.executable, "-B", str(repo_root / "deploy" / "migrate.py")],
-        cwd=str(repo_root / "backend"),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-    )
-    assert proc2.returncode == 0, proc2.stderr[-2000:]
-    summary2 = json.loads(proc2.stdout.strip().splitlines()[-1])
-    assert summary2["added_columns"] == [] and summary2["backfills"] == []
+        legacy_engine.dispose()

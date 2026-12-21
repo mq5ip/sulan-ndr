@@ -98,7 +98,6 @@ export default function AboutPage() {
     { label: '版本号', value: `v${runtime.version}（${runtime.source === 'runtime' ? '运行时' : '前端回退'}）`, mono: true },
     { label: '版本类型', value: editionLabel(effectiveEdition === 'release' ? 'release' : 'standard') + (effectiveEdition === 'release' ? '（release）' : '（standard）') },
     { label: 'API 版本', value: version?.api_version ? `${version.api_version}` : 'v1', mono: true },
-    { label: '构建编号', value: runtime.build ?? '—', mono: true },
     { label: 'Git 提交', value: version?.git_commit || '—', mono: true, copyable: !!version?.git_commit },
     { label: '运行环境', value: version?.python_version ? `Python ${version.python_version}` : '—', mono: true },
     { label: '启动时间', value: version?.started_at ? formatDateTime(version.started_at) : '—' },
@@ -180,12 +179,12 @@ export default function AboutPage() {
         <div className="xl:col-span-7">
           <SectionCard
             title="版本信息"
-            description="来自 GET /version；后端不可达时回退到前端构建版本。"
+            description="来自 GET /version；后端不可达时回退到前端版本。"
             className="h-full"
           >
             {versionQuery.isError && (
               <Banner tone="warn" inline className="mb-3">
-                无法读取后端版本信息（{errorMessage(versionQuery.error)}），以下仅展示前端已知版本 v{APP_VERSION}，build 与运行时字段未知。
+                无法读取后端版本信息（{errorMessage(versionQuery.error)}），以下仅展示前端已知版本 v{APP_VERSION}，运行时字段未知。
               </Banner>
             )}
             {versionQuery.isLoading ? (
@@ -255,7 +254,7 @@ export default function AboutPage() {
           )}
         </SectionCard>
         <div className="grid grid-cols-1 gap-4 xl:col-span-4">
-          <StatCard label="系统版本" value={`v${runtime.version}`} icon={<Info size={15} />} tone={runtime.source === 'runtime' ? 'cyan' : 'gold'} hint={runtime.source === 'runtime' ? `运行时 /version · build ${runtime.buildLabel}` : '后端 /version 不可用，显示前端构建版本'} />
+          <StatCard label="系统版本" value={`v${runtime.version}`} icon={<Info size={15} />} tone={runtime.source === 'runtime' ? 'cyan' : 'gold'} hint={runtime.source === 'runtime' ? '运行时 /version' : '后端 /version 不可用，显示前端版本'} />
           <StatCard
             label="运行时长"
             value={info ? formatUptime(info.app.uptime_seconds) : '—'}
@@ -284,7 +283,7 @@ export default function AboutPage() {
         <span className="inline-flex items-center gap-1.5">
           <Database size={12} /> {APP_NAME} · 以镜观流，以鉴断链
         </span>
-        <span className="font-mono">{runtime.source === 'runtime' ? `build ${runtime.buildLabel}` : `前端版本 v${APP_VERSION}（未取得后端 build）`}</span>
+        <span className="font-mono">v{runtime.version}</span>
       </div>
     </div>
   );

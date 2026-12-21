@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from bisect import bisect_right
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
@@ -558,6 +561,159 @@ def _intersects(want: set, have: set) -> bool:
     return bool(want & have)
 
 
+# Scope fields are immutable projections of a rule match dict.  Bit masks let
+# the hot scan reject a flow with absent/empty scope fields before evaluating
+# any rule predicate.  The legacy _scope_ok stays in place as the oracle.
+_SCOPE_PRESENCE_FIELDS = (
+    "app_protocol", "methods", "path", "host", "status_codes",
+    "content_types", "user_agents", "headers", "dst_ports", "src_ports",
+    "dns_qtypes", "file_types", "flow_direction",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _NormalizedScope:
+    app_protocol: tuple[str, ...] = ()
+    methods: frozenset[str] = frozenset()
+    path: Optional[str] = None
+    host: Optional[str] = None
+    status_codes: frozenset[int] = frozenset()
+    content_types: tuple[str, ...] = ()
+    user_agents: tuple[str, ...] = ()
+    # None is an explicit wildcard whose header name must still be present.
+    headers: tuple[tuple[str, Optional[str]], ...] = ()
+    dst_ports: frozenset[int] = frozenset()
+    src_ports: frozenset[int] = frozenset()
+    dns_qtypes: frozenset[str] = frozenset()
+    file_types: frozenset[str] = frozenset()
+    flow_direction: Optional[str] = None
+    required_mask: int = 0
+    always_false: bool = False
+
+
+def _normalize_scope_filter(m: dict) -> Optional[_NormalizedScope]:
+    """Lower/upper and convert each enabled scope constraint exactly once."""
+    if not m:
+        return None
+    values: dict[str, Any] = {}
+    mask = 0
+    aps = m.get("app_protocol")
+    if aps:
+        values["app_protocol"] = tuple(sorted({str(x).lower() for x in aps}))
+        mask |= 1 << 0
+    methods = m.get("methods")
+    if methods:
+        values["methods"] = frozenset(str(x).upper() for x in methods)
+        mask |= 1 << 1
+    path = m.get("path")
+    if path:
+        values["path"] = str(path).lower()
+        mask |= 1 << 2
+    host = m.get("host")
+    if host:
+        values["host"] = str(host).lower()
+        mask |= 1 << 3
+    codes = m.get("status_codes")
+    if codes:
+        want = frozenset(c for c in (_as_int(x) for x in codes) if c is not None)
+        if want:
+            values["status_codes"] = want
+            mask |= 1 << 4
+    cts = m.get("content_types")
+    if cts:
+        values["content_types"] = tuple(sorted({str(c).lower() for c in cts}))
+        mask |= 1 << 5
+    uas = m.get("user_agents")
+    if uas:
+        values["user_agents"] = tuple(sorted({str(u).lower() for u in uas}))
+        mask |= 1 << 6
+    headers = m.get("headers")
+    if headers:
+        if not isinstance(headers, dict):
+            return _NormalizedScope(always_false=True)
+        entries: list[tuple[str, Optional[str]]] = []
+        for name, val in headers.items():
+            v = _s(val)
+            entries.append((str(name).lower(), None if v in ("", "*") else v.lower()))
+        values["headers"] = tuple(sorted(entries, key=lambda item: (item[0], item[1] or "")))
+        mask |= 1 << 7
+    for bit, key in ((8, "dst_ports"), (9, "src_ports")):
+        val = m.get(key)
+        if val:
+            want = frozenset(p for p in (_as_int(x) for x in val) if p is not None)
+            if want:
+                values[key] = want
+                mask |= 1 << bit
+    dq = m.get("dns_qtypes")
+    if dq:
+        values["dns_qtypes"] = frozenset(str(x).upper() for x in dq)
+        mask |= 1 << 10
+    ft = m.get("file_types")
+    if ft:
+        values["file_types"] = frozenset(str(x).lower() for x in ft)
+        mask |= 1 << 11
+    fd = m.get("flow_direction")
+    if fd:
+        values["flow_direction"] = str(fd).lower()
+        mask |= 1 << 12
+    # Unknown match keys are deliberately ignored, as in _scope_ok.
+    return _NormalizedScope(required_mask=mask, **values)
+
+
+def _scope_presence_mask(scope: dict) -> int:
+    mask = 0
+    for bit, key in enumerate(_SCOPE_PRESENCE_FIELDS):
+        if scope.get(key):
+            mask |= 1 << bit
+    return mask
+
+
+def _normalized_scope_ok(n: _NormalizedScope, scope: dict, presence: int) -> bool:
+    """Evaluate one normalized filter; truth table matches _scope_ok."""
+    if n.always_false or (n.required_mask & ~presence):
+        return False
+    if n.app_protocol:
+        have = scope.get("app_protocol") or set()
+        if not any((w == h or w in h or h in w) for w in n.app_protocol for h in have):
+            return False
+    if n.methods and n.methods.isdisjoint(scope.get("methods") or set()):
+        return False
+    if n.path is not None and n.path not in (scope.get("path") or "").lower():
+        return False
+    if n.host is not None and n.host not in (scope.get("host") or "").lower():
+        return False
+    if n.status_codes and n.status_codes.isdisjoint(scope.get("status_codes") or set()):
+        return False
+    if n.content_types:
+        have = scope.get("content_types") or set()
+        if not any(c in h for c in n.content_types for h in have):
+            return False
+    if n.user_agents:
+        have = scope.get("user_agents") or []
+        if not any(u in h for u in n.user_agents for h in have):
+            return False
+    if n.headers:
+        hh = scope.get("headers") or {}
+        for key, want in n.headers:
+            if key not in hh:
+                return False
+            if want is not None and want not in hh[key].lower():
+                return False
+    if n.dst_ports and n.dst_ports.isdisjoint(scope.get("dst_ports") or set()):
+        return False
+    if n.src_ports and n.src_ports.isdisjoint(scope.get("src_ports") or set()):
+        return False
+    if n.dns_qtypes and n.dns_qtypes.isdisjoint(scope.get("dns_qtypes") or set()):
+        return False
+    if n.file_types:
+        have = scope.get("file_types") or set()
+        if n.file_types.isdisjoint(have) and not any(w in h or h in w for w in n.file_types for h in have):
+            return False
+    if n.flow_direction is not None and n.flow_direction != (scope.get("flow_direction") or "").lower():
+        return False
+    return True
+
+
 def _scope_ok(m: dict, scope: dict) -> bool:
     if not m:
         return True
@@ -637,20 +793,25 @@ def _scope_ok(m: dict, scope: dict) -> bool:
 # ---------------------------------------------------------------------------
 # pattern matching
 # ---------------------------------------------------------------------------
-_REGEX_CACHE: dict[tuple[str, bool], re.Pattern] = {}
+# Compiled patterns are immutable and depend only on (pattern, case_sensitive).
+# Keep them in a bounded LRU: clearing the whole cache at a cardinality limit
+# made every batch with >2048 distinct regexes recompile almost all of them.
+_REGEX_CACHE_MAX = 4096
+_REGEX_CACHE: OrderedDict[tuple[str, bool], re.Pattern] = OrderedDict()
 
 
 def _compile(pattern: str, case_sensitive: bool) -> Optional[re.Pattern]:
     key = (pattern, bool(case_sensitive))
     rx = _REGEX_CACHE.get(key)
     if rx is not None:
+        _REGEX_CACHE.move_to_end(key)
         return rx
     try:
         rx = re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
     except re.error:
         return None
-    if len(_REGEX_CACHE) > 2048:
-        _REGEX_CACHE.clear()
+    if len(_REGEX_CACHE) >= _REGEX_CACHE_MAX:
+        _REGEX_CACHE.popitem(last=False)
     _REGEX_CACHE[key] = rx
     return rx
 
@@ -716,34 +877,556 @@ def match_part(rule: Any, part: Part) -> Optional[str]:
     return _snippet(text, idx, idx + len(pat))
 
 
-def scan_rules(rules: Iterable[Any], ctx: ScanContext) -> list[RuleMatch]:
-    results: list[RuleMatch] = []
-    parts = ctx.parts
-    scope = ctx.scope or {}
-    for rule in rules:
-        if rule is None:
+@dataclass(frozen=True, slots=True)
+class _PreparedRule:
+    """Immutable projection shared by validated batches for repeated scans."""
+
+    rule: Any
+    protocol: str
+    direction_key: Optional[str]
+    match_filter: dict
+    kind: int  # 0 contains, 1 exact, 2 prefix, 3 suffix, -1 regex
+    pattern: str
+    pat: str  # case-normalized pattern used by contains/prefix/suffix
+    pat_stripped: str
+    pat_len: int
+    cs: bool
+    regex: Any = None
+    # True when one search over newline-joined parts is equivalent to the
+    # legacy per-part search.  Anchors and lookarounds are boundary-sensitive.
+    joined_regex: bool = False
+    regex_literals: tuple[str, ...] = ()
+    # Shared, interned per batch: id() is then a stable cheap memo key for
+    # this flow only.  None means no filter (or a manually built projection).
+    scope_filter: Optional[_NormalizedScope] = None
+
+
+def _joined_regex_safe(pattern: str) -> bool:
+    """Conservatively decide whether newline-joining parts is transparent.
+
+    A joined hit is accepted only when it is wholly inside one original part
+    (see scan_prepared_rules); a crossing hit falls back to the per-part loop.
+    Anchors and lookarounds can observe the inserted separator without
+    consuming it, so they must stay on the per-part path.
+
+    This is deliberately a small lexical allow-list, not a regex parser.
+    Python syntax that changes tokenisation or boundary meaning (verbose or
+    multiline flags, scoped/unknown extensions, lookarounds, named groups and
+    backreferences) is routed to the original per-part search.  The common
+    global (?i) prefix is allowed; inline comments and bracket classes must be
+    skipped using Python's own escaping rules so text inside them can never
+    hide a real anchor from this check.
+    """
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == '\\':
+            # Outside a class these are the only string/boundary anchors.
+            # \b and \B remain transparent: start/end and the inserted
+            # newline are all non-word characters for boundary purposes.
+            # Numeric escapes are conservatively rejected too: depending on
+            # the capture count Python may parse them as backreferences.
+            if i + 1 >= n or pattern[i + 1] in ('A', 'Z', 'z') or pattern[i + 1].isdigit():
+                return False
+            i += 2
             continue
-        if getattr(rule, "enabled", True) is False:
+        if ch == '[':
+            # The optional ^ is a class negation, not a multiline anchor.
+            # A ] immediately after [ or [^ is a literal member, not the end.
+            i += 1
+            if i < n and pattern[i] == '^':
+                i += 1
+            if i < n and pattern[i] == ']':
+                i += 1
+            closed = False
+            while i < n:
+                if pattern[i] == '\\':
+                    i += 2
+                    continue
+                if pattern[i] == ']':
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                return False
+            continue
+        if ch in ('^', '$'):
+            return False
+        if ch == '(' and i + 1 < n and pattern[i + 1] == '?':
+            if pattern.startswith('(?:', i):
+                # Ordinary non-capturing group: its contents are still scanned.
+                i += 3
+                continue
+            if pattern.startswith('(?#', i):
+                # Comment bodies end at an unescaped ')' and are ignored by
+                # Python.  Brackets, anchors or extensions in them are text.
+                i += 3
+                while i < n:
+                    if pattern[i] == '\\':
+                        i += 2
+                        continue
+                    if pattern[i] == ')':
+                        i += 1
+                        break
+                    i += 1
+                else:
+                    return False
+                continue
+            # Only global flags with no boundary/tokenisation effect are
+            # accepted: ASCII/IGNORECASE/DOTALL/UNICODE.  (?x), (?m), scoped
+            # (?i:...), lookarounds, named groups, backrefs, conditionals,
+            # atomic groups and future extensions all fail closed.
+            j = i + 2
+            while j < n and pattern[j].isascii() and pattern[j].isalpha():
+                j += 1
+            flags = pattern[i + 2:j]
+            if flags and j < n and pattern[j] == ')' and all(f in 'aisu' for f in flags):
+                i = j + 1
+                continue
+            return False
+        i += 1
+    return True
+
+
+# Per-character aliases used by Python's Unicode IGNORECASE.  Normalize these
+# BEFORE lower/casefold: casefold("İ") yields two code points (i + combining
+# dot), which would hide an adjacent required literal such as "ik".
+_REGEX_GATE_TRANSLATION = str.maketrans({
+    "\u0130": "I",  # dotted capital I
+    "\u0131": "I",  # dotless small I
+    "\u017f": "S",  # long s
+    "\u212a": "K",  # Kelvin sign
+})
+_REGEX_LITERAL_CACHE: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+
+
+def _regex_literals(pattern: str) -> tuple[str, ...]:
+    """Return conservative literal alternatives required by a regex.
+
+    Every returned string must occur for the regex to match.  The caller may
+    skip regex.search only when none occur.  Unsupported/private parser
+    details fail open (empty tuple = no prefilter).  Matching is case-folded
+    so the prefilter remains a superset for both case modes.
+    """
+    cached = _REGEX_LITERAL_CACHE.get(pattern)
+    if cached is not None:
+        _REGEX_LITERAL_CACHE.move_to_end(pattern)
+        return cached
+    value: tuple[str, ...] = ()
+    try:
+        from re import _parser as parser
+        literal = parser.LITERAL
+        subpattern = parser.SUBPATTERN
+        atomic = parser.ATOMIC_GROUP
+        branch = parser.BRANCH
+        repeats = tuple(getattr(parser, n) for n in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT") if hasattr(parser, n))
+
+        def sequence(items: list) -> list[str]:
+            out: list[str] = []
+            run: list[str] = []
+
+            def flush() -> None:
+                if run:
+                    out.append("".join(run))
+                    run.clear()
+
+            for op, av in items:
+                if op == literal:
+                    ch = chr(av) if isinstance(av, int) else str(av)
+                    if len(ch) == 1 and " " <= ch <= "~":
+                        run.append(ch.lower())
+                    else:
+                        flush()
+                    continue
+                flush()
+                child = node(op, av)
+                if child:
+                    out.extend(child)
+            flush()
+            return out
+
+        def node(op, av) -> Optional[list[str]]:
+            if op == subpattern:
+                return sequence(av[-1])
+            if op == atomic:
+                return sequence(av)
+            if op == branch:
+                branches = [sequence(items) for items in av[1]]
+                # An alternation with an empty/unprovable branch has no
+                # mandatory literal; None differs from a proved empty list.
+                if not branches or any(not b for b in branches):
+                    return None
+                return [lit for b in branches for lit in b]
+            if op in repeats:
+                lo, _hi, items = av
+                if int(lo) < 1:
+                    return []
+                return sequence(items)
+            return []
+
+        found = sequence(list(parser.parse(pattern, 0)))
+        value = tuple(sorted(set(found), key=lambda s: (-len(s), s)))
+    except Exception:  # noqa: BLE001 - optional optimization only
+        value = ()
+    if len(_REGEX_LITERAL_CACHE) >= _REGEX_CACHE_MAX:
+        _REGEX_LITERAL_CACHE.popitem(last=False)
+    _REGEX_LITERAL_CACHE[pattern] = value
+    return value
+
+
+def prepare_scan_rules(rules: Iterable[Any]) -> list[_PreparedRule]:
+    """Compile attributes once for a batch; never retained across batches."""
+    prepared: list[_PreparedRule] = []
+    # Equivalent filters share one immutable object, so repeated rules hit one
+    # per-flow memo entry.  Nothing here is retained after this batch.
+    scope_intern: dict[_NormalizedScope, _NormalizedScope] = {}
+
+    def normalize(m: dict) -> Optional[_NormalizedScope]:
+        n = _normalize_scope_filter(m) if m else None
+        return scope_intern.setdefault(n, n) if n is not None else None
+
+    for rule in rules:
+        if rule is None or getattr(rule, "enabled", True) is False:
             continue
         protocol = _s(getattr(rule, "protocol", "http")).lower() or "http"
-        prefixes = _PROTO_PREFIXES.get(protocol)
-        if prefixes is None:
+        if _PROTO_PREFIXES.get(protocol) is None:
             continue
         m = getattr(rule, "match", None) or {}
         if not isinstance(m, dict):
             m = {}
-        if not _scope_ok(m, scope):
+        pattern = _s(getattr(rule, "pattern", ""))
+        if not pattern:
             continue
+        ptype = _s(getattr(rule, "pattern_type", "contains")).lower() or "contains"
+        cs = bool(m.get("case_sensitive", False))
         direction = _s(m.get("direction") or "both").lower()
-        candidates = [p for p in parts if p.field.startswith(prefixes)]
-        if direction in ("request", "response"):
-            candidates = [p for p in candidates if p.side in ("both", direction)]
-        for part in candidates:
-            snip = match_part(rule, part)
-            if snip is not None:
-                results.append(RuleMatch(rule=rule, field=part.field, side=part.side, matched_value=snip))
+        direction_key = direction if direction in ("request", "response") else None
+        if ptype == "regex":
+            if not bool(getattr(rule, "is_builtin", False)):
+                from app.core.regex_safety import regex_safety_error
+                if regex_safety_error(pattern) is not None:
+                    continue
+            rx = _compile(pattern, cs)
+            if rx is None:
+                continue
+            prepared.append(_PreparedRule(rule, protocol, direction_key, m, -1, pattern, pattern, pattern, 0, cs, rx, _joined_regex_safe(pattern), _regex_literals(pattern), scope_filter=normalize(m)))
+            continue
+        kind = {"exact": 1, "prefix": 2, "suffix": 3}.get(ptype, 0)
+        pat = pattern if cs else pattern.lower()
+        prepared.append(_PreparedRule(rule, protocol, direction_key, m, kind, pattern, pat, pat.strip(), len(pat), cs, scope_filter=normalize(m)))
+    return prepared
+
+
+_SCAN_GROUP_CACHE_LOCK = threading.Lock()
+_SCAN_GROUP_CACHE: "OrderedDict[int, tuple[Any, list, dict]]" = OrderedDict()
+_SCAN_GROUP_CACHE_MAX = 8
+
+
+def _prepared_rule_groups(rules: list[_PreparedRule]) -> tuple[list[list[Any]], dict[Any, dict]]:
+    """Group scan-equivalent prepared rules once per batch (cached by identity).
+
+    Large rule sets often repeat the same literal across many rules (ET rule
+    families).  Scanning every rule's ``hay.find`` / loop metadata per flow is
+    pure per-rule Python overhead.  Each group stores the representative rule,
+    its first original position, and every (position, rule) member so results
+    can still be emitted in the exact original rule order.
+
+    Literal contains groups sharing ``(protocol, direction, case_sensitive)``
+    form one fast bucket: a single alternation regex over the joined candidate
+    parts rejects every pattern on a clean flow, so neither regex searches nor
+    group scope checks run per pattern.  Only a flow whose joined text matches
+    the alternation resolves exact per-pattern matches/evidence on its parts.
+    """
+    cache_id = id(rules)
+    with _SCAN_GROUP_CACHE_LOCK:
+        entry = _SCAN_GROUP_CACHE.get(cache_id)
+        if entry is not None and entry[0] is rules:
+            _SCAN_GROUP_CACHE.move_to_end(cache_id)
+            return entry[1], entry[2]
+    slow_groups: list[list[Any]] = []
+    slow_index: dict[Any, int] = {}
+    fast_plan: dict[tuple[str, Optional[str], bool], dict[str, Any]] = {}
+    for pos, rule in enumerate(rules):
+        cacheable = rule.kind >= 0 and (rule.scope_filter is not None or not rule.match_filter)
+        if cacheable and rule.kind == 0 and rule.pat:
+            bucket = (rule.protocol, rule.direction_key, rule.cs)
+            plan = fast_plan.get(bucket)
+            if plan is None:
+                plan = fast_plan[bucket] = {
+                    "patterns": [],
+                    "by_pat": {},
+                    "index": {},
+                    "regex": None,
+                }
+            gkey = (rule.kind, rule.pat, rule.pat_stripped, rule.scope_filter)
+            try:
+                pat_groups = plan["by_pat"].get(rule.pat)
+                gid = plan["index"].get((rule.pat, gkey))
+            except TypeError:
+                cacheable = False
+                gid = None
+            if gid is not None:
+                pat_groups[gid][2].append((pos, rule))
+                continue
+            if pat_groups is None:
+                pat_groups = plan["by_pat"][rule.pat] = []
+                plan["patterns"].append(rule.pat)
+            plan["index"][(rule.pat, gkey)] = len(pat_groups)
+            pat_groups.append([rule, pos, [(pos, rule)], True])
+            continue
+        if cacheable:
+            gkey = (
+                rule.protocol, rule.direction_key, rule.cs, rule.kind,
+                rule.pat, rule.pat_stripped, rule.scope_filter,
+            )
+            try:
+                gid = slow_index.get(gkey)
+            except TypeError:
+                cacheable = False
+                gid = None
+            if gid is not None:
+                slow_groups[gid][2].append((pos, rule))
+                continue
+            gid = len(slow_groups)
+            slow_index[gkey] = gid
+            slow_groups.append([rule, pos, [(pos, rule)], True])
+            continue
+        slow_groups.append([rule, pos, [(pos, rule)], False])
+    for plan in fast_plan.values():
+        try:
+            plan["regex"] = re.compile("|".join(re.escape(pat) for pat in plan["patterns"]))
+            plan["patterns"] = tuple(plan["patterns"])
+        except re.error:  # pragma: no cover - escape() output is always valid
+            plan["regex"] = None
+            plan["patterns"] = ()
+    with _SCAN_GROUP_CACHE_LOCK:
+        _SCAN_GROUP_CACHE[cache_id] = (rules, slow_groups, fast_plan)
+        _SCAN_GROUP_CACHE.move_to_end(cache_id)
+        while len(_SCAN_GROUP_CACHE) > _SCAN_GROUP_CACHE_MAX:
+            _SCAN_GROUP_CACHE.popitem(last=False)
+    return slow_groups, fast_plan
+
+
+def scan_prepared_rules(rules: list[_PreparedRule], ctx: ScanContext) -> list[RuleMatch]:
+    """Scan with batch-prepared rule projections (same semantics/order as scan_rules)."""
+    if not rules:
+        return []
+    ordered: list[tuple[int, RuleMatch]] = []
+    scope = ctx.scope or {}
+    presence = _scope_presence_mask(scope)
+    scope_cache: dict[int, bool] = {}
+    # Lowercase normalization is shared by case-insensitive rules only.  Keep
+    # the original text and part order so case-sensitive comparisons and
+    # evidence snippets never use transformed coordinates.
+    text_parts = [(p, p.text or "", (p.text or "").lower()) for p in ctx.parts]
+    buckets: dict[tuple[str, Optional[str], bool], list] = {}
+    joined_buckets: dict[tuple[str, Optional[str], bool], tuple] = {}
+    slow_groups, fast_plan = _prepared_rule_groups(rules)
+
+    def _scope_ok_for(rule: _PreparedRule) -> bool:
+        normalized = rule.scope_filter
+        if normalized is not None:
+            cache_id = id(normalized)
+            allowed = scope_cache.get(cache_id)
+            if allowed is None:
+                allowed = _normalized_scope_ok(normalized, scope, presence)
+                scope_cache[cache_id] = allowed
+            return allowed
+        if rule.match_filter:
+            return _scope_ok(rule.match_filter, scope)
+        return True
+
+    # Literal contains fast buckets: one alternation regex over the joined
+    # candidate parts rejects every pattern on a clean flow, so neither regex
+    # searches nor group scope checks run per pattern.  A hit resolves exact
+    # per-pattern matches/evidence on the original part order.
+    for key, plan in fast_plan.items():
+        protocol, direction_key, cs = key
+        candidates = buckets.get(key)
+        if candidates is None:
+            prefixes = _PROTO_PREFIXES[protocol]
+            if direction_key is None:
+                selected = [t for t in text_parts if t[0].field.startswith(prefixes)]
+            else:
+                allowed = ("both", direction_key)
+                selected = [t for t in text_parts if t[0].field.startswith(prefixes) and t[0].side in allowed]
+            hay_index = 1 if cs else 2
+            candidates = [(t[0], t[1], t[hay_index]) for t in selected]
+            buckets[key] = candidates
+        if not candidates:
+            continue
+        rx = plan["regex"]
+        if rx is None:
+            continue
+        joined = "\n".join(hay for _part, _text, hay in candidates if hay)
+        if not joined or rx.search(joined) is None:
+            continue
+        matches: dict[str, tuple[str, str, str]] = {}
+        unresolved = list(plan["patterns"])
+        for part, text, hay in candidates:
+            if not text:
+                continue
+            if rx.search(hay) is None:
+                continue
+            remaining: list[str] = []
+            for pat in unresolved:
+                idx = hay.find(pat)
+                if idx >= 0:
+                    matches[pat] = (
+                        part.field, part.side, _snippet(text, idx, idx + len(pat)),
+                    )
+                else:
+                    remaining.append(pat)
+            unresolved = remaining
+            if not unresolved:
                 break
-    return results
+        if not matches:
+            continue
+        for pat, (field, side, matched) in matches.items():
+            for entry in plan["by_pat"].get(pat, ()):
+                rule = entry[0]
+                if not _scope_ok_for(rule):
+                    continue
+                for mpos, member in entry[2]:
+                    ordered.append((mpos, RuleMatch(
+                        rule=member.rule, field=field, side=side, matched_value=matched,
+                    )))
+
+    # Slow groups: exact/prefix/suffix literals, regex rules, unprepared
+    # projections and manual rules keep the original per-group path.
+    for rep_rule, first_pos, members, cacheable in slow_groups:
+        rule = rep_rule
+        key = (rule.protocol, rule.direction_key, rule.cs)
+        candidates = buckets.get(key)
+        if candidates is None:
+            prefixes = _PROTO_PREFIXES[rule.protocol]
+            if rule.direction_key is None:
+                selected = [t for t in text_parts if t[0].field.startswith(prefixes)]
+            else:
+                allowed = ("both", rule.direction_key)
+                selected = [t for t in text_parts if t[0].field.startswith(prefixes) and t[0].side in allowed]
+            hay_index = 1 if rule.cs else 2
+            candidates = [(t[0], t[1], t[hay_index]) for t in selected]
+            buckets[key] = candidates
+        if not candidates:
+            continue
+        normalized = rule.scope_filter
+        if normalized is not None:
+            cache_id = id(normalized)
+            allowed = scope_cache.get(cache_id)
+            if allowed is None:
+                allowed = _normalized_scope_ok(normalized, scope, presence)
+                scope_cache[cache_id] = allowed
+            if not allowed:
+                continue
+        elif rule.match_filter and not _scope_ok(rule.match_filter, scope):
+            continue
+        if not cacheable:
+            # Regex rules and unprepared/manual projections keep the exact
+            # legacy per-rule path (including the joined-regex fast path).
+            if rule.kind == -1:
+                info = joined_buckets.get(key)
+                if info is None:
+                    selected = [(part, text) for part, text, _hay in candidates if text]
+                    starts: list[int] = []
+                    pos = 0
+                    for _part, text in selected:
+                        starts.append(pos)
+                        pos += len(text) + 1
+                    joined = "\n".join(text for _part, text in selected)
+                    folded = joined.translate(_REGEX_GATE_TRANSLATION).lower()
+                    info = (joined, folded, selected, starts, {})
+                    joined_buckets[key] = info
+                joined, folded, selected, starts, gate_cache = info
+                literals = rule.regex_literals
+                if literals:
+                    gate_ok = gate_cache.get(literals)
+                    if gate_ok is None:
+                        if len(literals) == 1:
+                            gate_ok = literals[0] in folded
+                        else:
+                            gate_ok = any(lit in folded for lit in literals)
+                        gate_cache[literals] = gate_ok
+                    if not gate_ok:
+                        continue
+                if rule.joined_regex:
+                    hit = rule.regex.search(joined) if joined else None
+                    if hit is None:
+                        continue
+                    start, end = hit.span()
+                    idx = bisect_right(starts, start) - 1
+                    part, text = selected[idx]
+                    part_start = starts[idx]
+                    part_end = part_start + len(text)
+                    if start < part_end and end <= part_end:
+                        matched = _snippet(text, start - part_start, end - part_start)
+                        ordered.append((first_pos, RuleMatch(rule=rule.rule, field=part.field, side=part.side, matched_value=matched)))
+                        continue
+            for part, text, hay in candidates:
+                if not text:
+                    continue
+                if rule.kind == -1:
+                    hit = rule.regex.search(text)
+                    if not hit:
+                        continue
+                    matched = _snippet(text, hit.start(), hit.end())
+                elif rule.kind == 0:
+                    idx = hay.find(rule.pat)
+                    if idx < 0:
+                        continue
+                    matched = _snippet(text, idx, idx + rule.pat_len)
+                elif rule.kind == 1:
+                    if hay.strip() != rule.pat_stripped:
+                        continue
+                    matched = text[:MAX_EVIDENCE_VALUE]
+                elif rule.kind == 2:
+                    if not hay.startswith(rule.pat):
+                        continue
+                    matched = text[:MAX_EVIDENCE_VALUE]
+                else:
+                    if not hay.endswith(rule.pat):
+                        continue
+                    matched = text[-MAX_EVIDENCE_VALUE:]
+                ordered.append((first_pos, RuleMatch(rule=rule.rule, field=part.field, side=part.side, matched_value=matched)))
+                break
+            continue
+        # Cacheable literal family: evaluate the representative pattern once
+        # and fan the same evidence out to every member in original order.
+        match_info = None
+        for part, text, hay in candidates:
+            if not text:
+                continue
+            if rule.kind == 0:
+                idx = hay.find(rule.pat)
+                if idx < 0:
+                    continue
+                matched = _snippet(text, idx, idx + rule.pat_len)
+            elif rule.kind == 1:
+                if hay.strip() != rule.pat_stripped:
+                    continue
+                matched = text[:MAX_EVIDENCE_VALUE]
+            elif rule.kind == 2:
+                if not hay.startswith(rule.pat):
+                    continue
+                matched = text[:MAX_EVIDENCE_VALUE]
+            else:
+                if not hay.endswith(rule.pat):
+                    continue
+                matched = text[-MAX_EVIDENCE_VALUE:]
+            match_info = (part.field, part.side, matched)
+            break
+        if match_info is not None:
+            field, side, matched = match_info
+            for mpos, member in members:
+                ordered.append((mpos, RuleMatch(rule=member.rule, field=field, side=side, matched_value=matched)))
+    ordered.sort(key=lambda item: item[0])
+    return [match for _, match in ordered]
+
+
+def scan_rules(rules: Iterable[Any], ctx: ScanContext) -> list[RuleMatch]:
+    return scan_prepared_rules(prepare_scan_rules(rules), ctx)
 
 
 def alert_kwargs(rule: Any, match: RuleMatch, ctx: ScanContext, *, now: Optional[datetime] = None, window_seconds: int = 300) -> dict:
@@ -809,7 +1492,7 @@ def alert_kwargs(rule: Any, match: RuleMatch, ctx: ScanContext, *, now: Optional
         "alert_type": alert_type,
         "severity": _s(getattr(rule, "severity", "")) or "medium",
         "confidence": confidence,
-        "rule_id": _as_int(getattr(rule, "id", None)),
+        "rule_id": (str(getattr(rule, "id")) if getattr(rule, "id", None) is not None else None),
         "rule_sid": sid[:64],
         "mitre_tactic": mitre_tactic,
         "mitre_technique": mitre_technique,

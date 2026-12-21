@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { BackendFreshness } from './components/BackendFreshness';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -33,7 +34,6 @@ import {
   ScreenBadge,
   ScreenEmpty,
   ScreenError,
-  ScreenFreshness,
   ScreenHeader,
   ScreenPanel,
   ScreenSkeleton,
@@ -453,14 +453,15 @@ export default function AttackChainPage() {
   const noneLabel = '—';
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-3" data-testid="attack-chain-page">
+    <div className="tj-attack-chain-page flex h-full min-h-0 flex-col gap-3" data-testid="attack-chain-page">
       <ScreenHeader
         eyebrow="SCREEN · 04 / ATTACK-CHAIN"
         title="攻击链"
         description="以 Kill Chain 十个阶段还原事件攻击路径：阶段泳道、节点证据、MITRE ATT&CK 映射与事件时间线联动。"
       >
-        <ScreenFreshness
-          updatedAt={incidentsQ.dataUpdatedAt || chainsIndexQ.dataUpdatedAt || null}
+        <BackendFreshness
+          sources={[chainsIndexQ.data, chain]}
+          fallbackUpdatedAt={incidentsQ.dataUpdatedAt || chainsIndexQ.dataUpdatedAt || null}
           isError={incidentsQ.isError || chainsIndexQ.isError || chainQ.isError || timelineQ.isError}
           loading={initialLoading}
         />

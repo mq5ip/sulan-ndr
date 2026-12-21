@@ -358,3 +358,375 @@ describe('GeoPage 点位工作台下钻', () => {
     }
   });
 });
+
+function installNarrowMatchMedia(matches: boolean) {
+  const base = window.matchMedia.bind(window);
+  vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => {
+    const mq = base(query);
+    return {
+      ...mq,
+      matches: query.includes('max-width: 1279px') ? matches : mq.matches,
+      addEventListener: mq.addEventListener?.bind(mq) ?? (() => {}),
+      removeEventListener: mq.removeEventListener?.bind(mq) ?? (() => {}),
+    } as MediaQueryList;
+  });
+}
+
+describe('F26 GeoPage 响应式与后端快照新鲜度', () => {
+  it('窄屏默认折叠实时流与浮动详情卡，显式展开/收起不移动 3D 相机', async () => {
+    installNarrowMatchMedia(true);
+    renderPage(); await ready();
+    const map = screen.getByTestId('geo-map');
+    const camera = () => [ds(map, 'lon'), ds(map, 'lat'), ds(map, 'pan-x'), ds(map, 'pan-y')];
+    const before = camera();
+    expect(screen.queryByTestId('geo-attack-stream')).toBeNull();
+    const streamToggle = screen.getByTestId('geo-stream-toggle');
+    expect(streamToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(streamToggle.getAttribute('aria-controls')).toBe('geo-live-stream-region');
+    expect(streamToggle.textContent).toContain('展开实时攻击流 · 3 条');
+    expect(document.getElementById('geo-live-stream-region')?.hidden).toBe(true);
+    fireEvent.click(streamToggle);
+    expect(screen.getByTestId('geo-attack-stream')).not.toBeNull();
+    expect(streamToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(streamToggle.textContent).toContain('收起实时攻击流');
+    fireEvent.click(streamToggle);
+    expect(screen.queryByTestId('geo-attack-stream')).toBeNull();
+    expect(streamToggle.getAttribute('aria-expanded')).toBe('false');
+
+    // 自动轮播选中的焦点弧线仍有数据，但窄屏先折叠浮卡，只留紧凑入口。
+    expect(screen.getByTestId('geo-focus-toggle').getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('geo-focus-arc')).toBeNull();
+    fireEvent.click(screen.getByTestId('geo-focus-toggle'));
+    expect(screen.getByTestId('geo-focus-arc')).not.toBeNull();
+    expect(screen.getByTestId('geo-focus-toggle').getAttribute('aria-expanded')).toBe('true');
+
+    // 点落点后自动展开详情；收起、再展开、关闭后入口消失。
+    fireEvent.click(screen.getByTestId('geo-marker-' + CN_IP));
+    expect(await screen.findByTestId('geo-point-detail')).not.toBeNull();
+    const pointToggle = screen.getByTestId('geo-point-toggle');
+    expect(pointToggle.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(pointToggle);
+    expect(screen.queryByTestId('geo-point-detail')).toBeNull();
+    expect(pointToggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(pointToggle);
+    expect(screen.getByTestId('geo-point-detail')).not.toBeNull();
+    fireEvent.click(screen.getByLabelText('关闭点位详情'));
+    expect(screen.queryByTestId('geo-point-detail')).toBeNull();
+    expect(screen.queryByTestId('geo-point-toggle')).toBeNull();
+    expect(camera()).toEqual(before);
+  });
+
+  it('宽屏保持实时流与焦点卡默认可见且不出现折叠入口', async () => {
+    renderPage(); await ready();
+    expect(screen.queryByTestId('geo-stream-toggle')).toBeNull();
+    expect(screen.getByTestId('geo-attack-stream')).not.toBeNull();
+    expect(screen.getByTestId('geo-focus-arc')).not.toBeNull();
+    expect(screen.queryByTestId('geo-focus-toggle')).toBeNull();
+  });
+
+  it('头部与页脚读取后端 generated_at/stale 字段，刷新为新鲜快照后明确切换', async () => {
+    const oldIso = new Date(Date.now() - 300_000).toISOString();
+    m.geo.mockResolvedValue({ ...geoResponse(), generated_at: oldIso, snapshot_stale: true, snapshot_age_ms: 300_000 });
+    renderPage(); await ready();
+    const badge = screen.getByTestId('backend-freshness');
+    expect(badge.getAttribute('data-state')).toBe('stale');
+    expect(badge.getAttribute('data-stale')).toBe('true');
+    expect(badge.getAttribute('data-generated-at')).toBe(oldIso);
+    expect(Number(badge.getAttribute('data-age-ms'))).toBeGreaterThanOrEqual(300_000);
+    expect(badge.querySelector('summary')!.textContent).toContain('数据陈旧 · 后台重建中');
+    expect(badge.textContent).toContain('不是客户端请求完成时间');
+    const footer = screen.getByTestId('geo-generated-at');
+    expect(footer.textContent).toContain('后端生成');
+    expect(footer.textContent).toContain('数据陈旧 · 后台重建中');
+    expect(footer.textContent).toMatch(/数据年龄 5 分 \d+ 秒/);
+    expect(footer.className).toContain('tj-geo-generated-warning');
+    expect(footer.textContent).not.toContain('刚刚');
+
+    m.geo.mockResolvedValue({ ...geoResponse(), generated_at: new Date().toISOString(), snapshot_stale: false });
+    fireEvent.click(screen.getByLabelText('刷新地理态势数据'));
+    await waitFor(() => expect(screen.getByTestId('backend-freshness').getAttribute('data-state')).toBe('fresh'));
+    expect(screen.getByTestId('geo-generated-at').textContent).toContain('新快照');
+    expect(screen.getByTestId('geo-generated-at').className).not.toContain('tj-geo-generated-warning');
+  });
+
+  it('后端 degraded=true 时同时标注降级状态与未定位公网 IP，不再把降级混作正常数据', async () => {
+    m.geo.mockResolvedValue({ ...geoResponse(), generated_at: new Date().toISOString(), degraded: true, unmatched_public: 2 });
+    renderPage(); await ready();
+    const badge = screen.getByTestId('backend-freshness');
+    expect(badge.getAttribute('data-state')).toBe('degraded');
+    expect(badge.getAttribute('data-degraded')).toBe('true');
+    expect(badge.querySelector('summary')!.textContent).toContain('降级');
+    const note = screen.getByTestId('geo-degraded-note');
+    expect(note.textContent).toContain('后端标记降级（degraded=true）');
+    expect(note.textContent).toContain('2 个公网 IP 未命中 GeoIP 数据库');
+    expect(screen.getAllByText('降级数据').length).toBeGreaterThan(0);
+    expect(screen.getByTestId('geo-generated-at').textContent).toContain('降级数据');
+  });
+});
+
+describe('t30 地理态势双视角：3D 动态地球 / 平面世界地图', () => {
+  it('默认 3D 地球；视角切换是有 aria-pressed 的可访问按钮组，写 view 且保留时间窗与分享参数、不重复请求', async () => {
+    renderPage('/screen/geo?window=1h&from=share');
+    await ready();
+    expect(m.geo).toHaveBeenCalledTimes(1);
+    expect(m.geo).toHaveBeenLastCalledWith('1h', expect.anything());
+    const toggle = screen.getByTestId('geoview-toggle');
+    expect(toggle.getAttribute('role')).toBe('group');
+    expect(toggle.getAttribute('aria-label')).toBe('地图视角切换');
+    const globe = screen.getByTestId('geoview-globe');
+    const flat = screen.getByTestId('geoview-flat');
+    expect(globe.tagName).toBe('BUTTON'); expect(flat.tagName).toBe('BUTTON');
+    expect(globe.getAttribute('aria-pressed')).toBe('true');
+    expect(flat.getAttribute('aria-pressed')).toBe('false');
+    expect(globe.getAttribute('aria-label')).toBe('切换到 3D 动态地球');
+    expect(flat.getAttribute('aria-label')).toBe('切换到平面世界地图');
+    expect(screen.getByTestId('geo-map').getAttribute('data-projection')).toBe('orthographic-3d');
+    expect(screen.getByTestId('geo-viewport').getAttribute('data-projection')).toBe('orthographic');
+    const loc = () => new URL(screen.getByTestId('route-location').textContent!, 'http://test.local');
+    expect(loc().searchParams.has('view')).toBe(false);
+
+    fireEvent.click(flat);
+    expect(flat.getAttribute('aria-pressed')).toBe('true');
+    expect(globe.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByTestId('geo-map').getAttribute('data-projection')).toBe('equirectangular-flat');
+    expect(screen.getByTestId('geo-viewport').getAttribute('data-projection')).toBe('equirectangular-flat');
+    expect(loc().searchParams.get('view')).toBe('flat');
+    expect(loc().searchParams.get('window')).toBe('1h');
+    expect(loc().searchParams.get('from')).toBe('share');
+    expect(globe.textContent).toBe('3D 地球');
+    expect(flat.textContent).toBe('平面世界地图');
+    await act(async () => { await Promise.resolve(); });
+    expect(m.geo).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(globe);
+    expect(loc().searchParams.get('view')).toBe('globe');
+    expect(loc().searchParams.get('window')).toBe('1h');
+    expect(screen.getByTestId('geo-viewport').getAttribute('data-projection')).toBe('orthographic');
+    await act(async () => { await Promise.resolve(); });
+    expect(m.geo).toHaveBeenCalledTimes(1);
+  });
+
+  it('view=flat 深链刷新后仍是平面视角；非法 view 回落 3D；切换不丢 window/scope 参数', async () => {
+    renderPage('/screen/geo?view=legacy&window=1h&scope=public');
+    await ready();
+    expect(screen.getByTestId('geo-map').getAttribute('data-projection')).toBe('orthographic-3d');
+    expect(screen.getByTestId('geoview-globe').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByTestId('geoview-flat'));
+    const loc = new URL(screen.getByTestId('route-location').textContent!, 'http://test.local');
+    expect(loc.searchParams.get('view')).toBe('flat');
+    expect(loc.searchParams.get('window')).toBe('1h');
+    expect(loc.searchParams.get('scope')).toBe('public');
+
+    cleanup();
+    renderPage('/screen/geo?view=flat');
+    await ready();
+    expect(screen.getByTestId('geo-map').getAttribute('data-view')).toBe('flat');
+    expect(screen.getByTestId('geo-viewport').getAttribute('data-projection')).toBe('equirectangular-flat');
+    expect(screen.getByTestId('geoview-flat').getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('平面等距圆柱底图渲染陆地/经纬网与全部落点弧线；中文国名、原文城市、攻击详情与同一数据源联动', async () => {
+    renderPage('/screen/geo?view=flat');
+    await ready();
+    const map = screen.getByTestId('geo-map');
+    expect(map.className).toContain('tj-geo-map--flat');
+    expect(map.getAttribute('data-projection')).toBe('equirectangular-flat');
+    expect(map.querySelector('svg')!.getAttribute('viewBox')).toBe('0 0 1000 420');
+    expect(screen.getByTestId('geo-viewport').getAttribute('data-zoom')).toBe('1.000');
+    const land = map.querySelector('.tj-geo-land--flat') as SVGPathElement | null;
+    expect(land?.getAttribute('d')?.length).toBeGreaterThan(500);
+    expect(map.querySelectorAll('.tj-geo-graticule--flat path').length).toBeGreaterThan(5);
+    expect(map.querySelector('.tj-geo-graticule:not(.tj-geo-graticule--flat)')).toBeNull();
+    // 平面视角无需做球面背面裁剪：三颗已定位公网落点与三条有限坐标弧线都在场景中。
+    expect(document.querySelectorAll('[data-testid^="geo-marker-"]').length).toBe(3);
+    expect(screen.getByTestId('geo-marker-' + US_IP).getAttribute('aria-label')).toContain('美国 · New York');
+    expect(screen.getByTestId('geo-marker-' + US_IP).getAttribute('transform')).toMatch(/^translate\(/);
+    for (const key of [RISK_KEY, JP_IP + '->' + CN_IP + '#1', US_IP + '->8.8.8.8#2']) {
+      const arc = screen.getByTestId('geo-arc-' + key);
+      expect(arc.querySelector('path.tj-geo-arc')?.getAttribute('d')).toMatch(/^M /);
+      expect(arc.querySelector('[data-geo-direction-arrow]')).not.toBeNull();
+      expect(arc.querySelector('.tj-geo-flow-dot')).not.toBeNull();
+    }
+    fireEvent.click(screen.getByTestId('geo-marker-' + CN_IP));
+    expect(screen.getByTestId('geo-point-location').textContent).toBe('中国 · Beijing');
+    expect(screen.getByTestId('geo-point-country').textContent).toBe('中国');
+    expect(screen.getByTestId('geo-point-city').textContent).toBe('Beijing');
+    fireEvent.click(screen.getByLabelText('关闭点位详情'));
+    expect(screen.queryByTestId('geo-point-detail')).toBeNull();
+    fireEvent.click(screen.getByTestId('geo-arc-' + RISK_KEY));
+    const dialog = await screen.findByTestId('geo-attack-detail');
+    expect(dialog.textContent).toContain(CN_IP + ' → ' + JP_IP);
+    expect(m.flows).toHaveBeenCalledWith(expect.objectContaining({ src_ip: CN_IP, dst_ip: JP_IP, page_size: 5 }));
+    expect(m.geo).toHaveBeenCalledTimes(1);
+  });
+
+  it('平面视角滚轮/按钮/键盘缩放、拖拽/方向键平移与 0/Escape 复位；落点起拖不移动相机', async () => {
+    renderPage('/screen/geo?view=flat');
+    await ready();
+    const map = screen.getByTestId('geo-map');
+    const svg = map.querySelector('svg')!;
+    const marker = screen.getByTestId('geo-marker-' + CN_IP);
+    const markerBefore = marker.getAttribute('transform');
+    expect(ds(map, 'zoom')).toBe(100);
+    dispatchPointer(svg, 'pointerdown', 100, 100);
+    dispatchPointer(svg, 'pointermove', 140, 128);
+    expect(ds(map, 'pan-x')).toBe(40); expect(ds(map, 'pan-y')).toBe(28); expect(ds(map, 'zoom')).toBe(100);
+    expect(map.className).toContain('is-dragging-pan'); expect(map.className).not.toContain('is-dragging-rotate');
+    expect(marker.getAttribute('transform')).not.toBe(markerBefore);
+    expect(screen.getByTestId('geo-viewport').getAttribute('transform')).toContain('translate(40.00 28.00)');
+    dispatchPointer(svg, 'pointerup', 140, 128);
+    expect(map.className).not.toContain('is-dragging-pan');
+
+    const beforeMarkerDrag = [ds(map, 'zoom'), ds(map, 'pan-x'), ds(map, 'pan-y')];
+    const hitCircle = marker.querySelectorAll('circle')[marker.querySelectorAll('circle').length - 1];
+    dispatchPointer(hitCircle, 'pointerdown', 300, 300);
+    dispatchPointer(svg, 'pointermove', 335, 322);
+    dispatchPointer(svg, 'pointerup', 335, 322);
+    expect([ds(map, 'zoom'), ds(map, 'pan-x'), ds(map, 'pan-y')]).toEqual(beforeMarkerDrag);
+
+    fireEvent.keyDown(map, { key: '0' });
+    expect(ds(map, 'zoom')).toBe(100); expect(ds(map, 'pan-x')).toBe(0); expect(ds(map, 'pan-y')).toBe(0);
+    fireEvent.click(screen.getByTestId('geo-viewport-zoom-in'));
+    expect(ds(map, 'zoom')).toBe(125);
+    fireEvent.keyDown(map, { key: '+' });
+    expect(ds(map, 'zoom')).toBe(156);
+    expect(screen.getByTestId('geo-viewport-zoom-percent').textContent).toBe('156%');
+    fireEvent.click(screen.getByTestId('geo-viewport-zoom-out'));
+    expect(ds(map, 'zoom')).toBe(125);
+    fireEvent.keyDown(map, { key: '-' });
+    expect(ds(map, 'zoom')).toBe(100);
+    fireEvent.keyDown(map, { key: 'ArrowRight' }); expect(ds(map, 'pan-x')).toBe(36);
+    fireEvent.keyDown(map, { key: 'ArrowRight', shiftKey: true }); expect(ds(map, 'pan-x')).toBe(108);
+    fireEvent.keyDown(map, { key: 'ArrowUp' }); expect(ds(map, 'pan-y')).toBe(-36);
+    fireEvent.keyDown(map, { key: 'ArrowDown', shiftKey: true }); expect(ds(map, 'pan-y')).toBe(36);
+    fireEvent.keyDown(map, { key: 'Escape' });
+    expect([ds(map, 'zoom'), ds(map, 'pan-x'), ds(map, 'pan-y')]).toEqual([100, 0, 0]);
+
+    const wheel = new WheelEvent('wheel', { deltaY: -240, bubbles: true, cancelable: true });
+    let allowed = true;
+    act(() => { allowed = map.dispatchEvent(wheel); });
+    expect(allowed).toBe(false); expect(wheel.defaultPrevented).toBe(true); expect(ds(map, 'zoom')).toBeGreaterThan(100);
+    fireEvent.click(screen.getByTestId('geo-viewport-zoom-reset'));
+    expect(ds(map, 'zoom')).toBe(100);
+    const ctrlWheel = new WheelEvent('wheel', { deltaY: -240, ctrlKey: true, bubbles: true, cancelable: true });
+    act(() => { map.dispatchEvent(ctrlWheel); });
+    expect(ctrlWheel.defaultPrevented).toBe(true); expect(ds(map, 'zoom')).toBeGreaterThan(100);
+  });
+
+  it('平面视角国家排行定位与点击弧线聚焦直接用平面相机；两视角相机独立，刷新保相机/选中，切窗复位', async () => {
+    renderPage('/screen/geo?view=flat');
+    await ready();
+    const currentMap = () => screen.getByTestId('geo-map');
+    fireEvent.click(within(screen.getByTestId('geo-country-list')).getByTitle('定位到 ' + US_IP));
+    await waitFor(() => expect(ds(currentMap(), 'zoom')).toBeGreaterThanOrEqual(200));
+    expect(ds(currentMap(), 'pan-x')).toBeGreaterThan(0);
+    expect(screen.getByTestId('geo-point-country').textContent).toBe('美国');
+    expect(screen.getByTestId('geo-point-city').textContent).toBe('New York');
+    await waitFor(() => expect(screen.getByTestId('geo-marker-' + US_IP).getAttribute('transform')).toBe('translate(500.0 210.0)'));
+    fireEvent.keyDown(currentMap(), { key: '0' });
+    fireEvent.click(screen.getByTestId('geo-arc-' + RISK_KEY));
+    const dialog = await screen.findByTestId('geo-attack-detail');
+    expect(dialog.textContent).toContain(CN_IP + ' → ' + JP_IP);
+    expect(ds(currentMap(), 'zoom')).toBeGreaterThanOrEqual(200);
+    fireEvent.click(screen.getByTestId('geo-attack-detail-close'));
+
+    fireEvent.keyDown(currentMap(), { key: '0' });
+    fireEvent.keyDown(currentMap(), { key: '+' });
+    fireEvent.keyDown(currentMap(), { key: 'ArrowRight' });
+    const flatZoom = ds(currentMap(), 'zoom'); const flatPanX = ds(currentMap(), 'pan-x');
+    expect(flatZoom).toBe(125); expect(flatPanX).toBe(36);
+    fireEvent.click(screen.getByTestId('geo-marker-' + CN_IP));
+    expect(screen.getByTestId('geo-point-detail').textContent).toContain(CN_IP);
+    fireEvent.click(screen.getByTestId('geoview-globe'));
+    expect(ds(currentMap(), 'zoom')).toBe(100); expect(ds(currentMap(), 'pan-x')).toBe(0);
+    expect(screen.getByTestId('geo-point-detail').textContent).toContain(CN_IP);
+    fireEvent.click(screen.getByTestId('geoview-flat'));
+    expect(ds(currentMap(), 'zoom')).toBe(flatZoom); expect(ds(currentMap(), 'pan-x')).toBe(flatPanX);
+
+    const refreshed = geoResponse();
+    refreshed.points = [...points, { ip: '203.0.113.88', country_code: 'CN', city: 'Shanghai', latitude: 31.2304, longitude: 121.4737, flows: 1, bytes: 2, alerts: 0 }];
+    m.geo.mockResolvedValueOnce(refreshed);
+    fireEvent.click(screen.getByLabelText('刷新地理态势数据'));
+    await waitFor(() => expect(screen.getByTestId('geo-marker-203.0.113.88')).not.toBeNull());
+    expect(ds(currentMap(), 'zoom')).toBe(flatZoom); expect(ds(currentMap(), 'pan-x')).toBe(flatPanX);
+    expect(screen.getByTestId('geo-point-detail').textContent).toContain(CN_IP);
+    expect(m.geo).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('button', { name: '1H' }));
+    await waitFor(() => expect(m.geo).toHaveBeenCalledWith('1h', expect.anything()));
+    await waitFor(() => {
+      expect(ds(currentMap(), 'zoom')).toBe(100);
+      expect(ds(currentMap(), 'pan-x')).toBe(0);
+    });
+    expect(screen.queryByTestId('geo-point-detail')).toBeNull();
+    expect(new URL(screen.getByTestId('route-location').textContent!, 'http://test.local').searchParams.get('view')).toBe('flat');
+    fireEvent.click(screen.getByTestId('geoview-globe'));
+    expect(ds(currentMap(), 'zoom')).toBe(100); expect(ds(currentMap(), 'pan-x')).toBe(0);
+  });
+
+  it('双视角 CSS 契约：平面地图可缩放平移、活动切换按钮有焦点态/过渡，移动端与减少动效有规则', () => {
+    const css = readFileSync(resolve(__dirname, 'screen.css'), 'utf8');
+    expect(css).toContain('.tj-geo-viewbar {');
+    expect(css).toContain('.tj-geo-view-btn.is-active {');
+    expect(css).toMatch(/\.tj-geo-view-btn:focus-visible\s*\{[^}]*outline:/s);
+    expect(css).toMatch(/\.tj-geo-map--flat\s*\{[^}]*touch-action:\s*none/s);
+    expect(css).toContain('.tj-geo-map--flat.is-dragging-pan');
+    expect(css).toContain('.tj-geo-land--flat');
+    expect(css).toMatch(/@media \(max-width: 639px\)\s*\{[\s\S]*?\.tj-geo-map--flat\s*\{[^}]*min-height:\s*450px/s);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.tj-geo-view-btn\s*\{[^}]*transition:\s*none/s);
+    expect(css).toContain("html[data-reduce-motion='true'] .tj-geo-view-btn");
+  });
+});
+
+describe('F35-05 Geo computing 占位不等于真正无流量', () => {
+  function computingResponse(): GeoResponse {
+    return {
+      ...geoResponse(), generated_at: new Date().toISOString(),
+      points: [], arcs: [], countries: [], geo_source: 'none',
+      geoip: { available: true, source: 'builtin', version: 'test', record_count: 100 },
+      has_traffic: false, has_public_traffic: false, degraded: true, computing: true, unmatched_public: 0,
+    };
+  }
+
+  it('computing=true 只显示后台重建说明与占位标题，不断言暂无流量，也不叠降级空态说明', async () => {
+    m.geo.mockResolvedValue(computingResponse());
+    renderPage();
+    await ready();
+    const note = screen.getByTestId('geo-computing-note');
+    expect(note.textContent).toContain('数据重建中');
+    expect(note.textContent).toContain('自动更新');
+    expect(note.textContent).not.toContain('暂无流量');
+    expect(screen.queryByTestId('geo-no-traffic-note')).toBeNull();
+    expect(screen.queryByTestId('geo-no-public-note')).toBeNull();
+    expect(screen.queryByTestId('geo-backend-degraded-note')).toBeNull();
+    expect(document.body.textContent).not.toContain('当前时间窗暂无流量');
+    expect(document.body.textContent).not.toContain('捕获到流量后将自动落点');
+    expect(screen.getByTestId('geo-empty').textContent).toContain('数据重建中');
+    expect(screen.getByTestId('geo-empty').textContent).not.toContain('暂无流量');
+    expect(screen.getByTestId('backend-freshness').getAttribute('data-state')).toBe('computing');
+    expect(screen.getByTestId('geo-generated-at').textContent).toContain('数据重建中');
+    expect(screen.queryByTestId('geo-marker-' + CN_IP)).toBeNull();
+  });
+
+  it('computing=false 且确实空窗口时仍显示 GeoIP 已生效 / 暂无流量；仅内网时仍提示无公网流量', async () => {
+    m.geo.mockResolvedValue({ ...computingResponse(), computing: false, unmatched_public: 0 });
+    const first = renderPage();
+    await ready();
+    expect(screen.getByTestId('geo-no-traffic-note').textContent).toContain('暂无流量');
+    expect(screen.queryByTestId('geo-computing-note')).toBeNull();
+    expect(screen.getByTestId('geo-empty').textContent).toContain('当前时间窗暂无流量');
+    first.unmount();
+
+    m.geo.mockResolvedValue({
+      ...computingResponse(), computing: false, degraded: false,
+      has_traffic: true, has_public_traffic: false, unmatched_public: 0,
+      points: [{ ip: '10.9.0.1', is_internal: true, country_code: 'LAN', flows: 2, bytes: 100, alerts: 0 }],
+    });
+    renderPage('/screen/geo?view=flat');
+    await ready();
+    expect(screen.getByTestId('geo-no-public-note').textContent).toContain('仅有内网流量');
+    expect(screen.queryByTestId('geo-no-traffic-note')).toBeNull();
+    expect(screen.queryByTestId('geo-computing-note')).toBeNull();
+    expect(screen.getByTestId('geo-empty').textContent).toContain('当前时间窗暂无公网流量');
+  });
+});

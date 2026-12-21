@@ -66,6 +66,10 @@ TARGETS = {
         "platforms": [
             "manylinux2014_aarch64",
             "manylinux_2_17_aarch64",
+            # psycopg-binary 3.3 publishes its aarch64 build for glibc 2.28
+            # (openEuler 24.03 uses glibc 2.38; it is not valid on 2.17/2.27).
+            "manylinux_2_27_aarch64",
+            "manylinux_2_28_aarch64",
         ],
         "suffix": "_aarch64",
     },

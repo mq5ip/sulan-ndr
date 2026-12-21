@@ -154,7 +154,6 @@ export default function DeployGuideDrawer({ open, onOpenChange, onGoTokens, onGo
             <div className="flex flex-wrap items-center gap-2 text-caption text-ink-3" data-testid="deploy-guide-meta">
               <Tag tone="cyan">{String(info?.product ?? 'Sulan NDR Probe')}</Tag>
               <span>版本 <span className="font-mono text-ink-1">{String(info?.version ?? '—')}</span></span>
-              <span>构建 <span className="font-mono text-ink-1">{String(info?.build ?? '—')}</span></span>
               <span>当前中心 <code className="font-mono text-cyan-300" data-testid="deploy-guide-origin">{origin}</code></span>
             </div>
 

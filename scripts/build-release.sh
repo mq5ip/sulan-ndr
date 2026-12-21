@@ -9,7 +9,9 @@
 #   sulan-probe-<version>-linux-aarch64.zip     独立探针安装 ZIP 包（aarch64）
 #   SHA256SUMS                                  以上文件的 SHA-256 清单
 # 每个离线 ZIP 解压后顶层目录为 sulan-ndr-<version>/，内含 install.sh、VERSION、LICENSE（MPL-2.0）、RELEASE.json、backend/、
-# frontend/dist/、deploy/（wheelhouse、Dockerfile、compose、migrate.py、backup.py、healthcheck.py 等）、scripts/、docs/、manuals/。
+# frontend/dist/、deploy/（wheelhouse、Dockerfile、compose、migrate.py、backup.py、healthcheck.py、
+# restore_postgres.py、postgres_setup.py、postgres_install.py、migrate_sqlite_to_pg.py 等）、scripts/、docs/、manuals/。
+# 构建会对暂存目录与最终 ZIP 自检必需的 deploy 辅助脚本、文档与 manuals/*.md；缺项即非零失败。
 # 包名带版本号；RELEASE.json 记录 version / build / build_time / git_commit / license=MPL-2.0，安装后 /version、前端与安装清单一致。
 #
 # 用法：
@@ -20,10 +22,69 @@
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1
 
+# 正式发布包必需载荷清单（缺失即构建失败，不用 if [ -f ] 静默跳过）。
+# REQUIRED_DEPLOY_FILES 覆盖 install.sh copy_release_payload() 的原生安装清单，并包含当前
+# 正式包必须提供的离线升级助手；该助手在 install.sh 中仍按旧包兼容规则可选。
+REQUIRED_DEPLOY_FILES=(
+  Dockerfile
+  Dockerfile.dockerignore
+  docker-compose.yml
+  docker-compose.host.yml
+  docker-entrypoint.sh
+  healthcheck.py
+  migrate.py
+  backup.py
+  restore_postgres.py
+  postgres_setup.py
+  postgres_install.py
+  migrate_sqlite_to_pg.py
+  offline_upgrade_helper.py
+)
+# 运行/运维/功能文档必须随包提供。旧版已携带的审计/历史文档另列 OPTIONAL_DOC_FILES，沿用
+# 存在则复制的向后兼容行为；仓库内部的 GLOBAL_CHECK_REPORT.md、RELEASE_SIGNING.md 不随包发布。
+REQUIRED_DOC_FILES=(
+  POSTGRESQL_DEPLOYMENT.md
+  PERFORMANCE.md
+  STORAGE_ARCHITECTURE.md
+  HTTPS_CERTIFICATE.md
+  TLS_DECRYPTION.md
+  TTS.md
+  SANDBOX_REMOTE_RESEARCH.md
+)
+OPTIONAL_DOC_FILES=(
+  ARCHITECTURE.md
+  BENCHMARK.md
+  API.md
+  DESIGN_SYSTEM.md
+  OWNERSHIP.md
+  DEPLOYMENT.md
+  DEPLOYMENT_VERIFICATION.md
+  OPERATIONS.md
+  SECURITY_REPORT.md
+  SECURITY_AUDIT.md
+  ENV_AUDIT.md
+  RELEASE_SECURITY_CHECK.md
+  QA_REPORT.md
+  SMOKE.md
+  CONTRACT_CHANGES.md
+  CODE_REVIEW.md
+  UI_QA.md
+)
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 . "$ROOT/deploy/lib/common.sh"
+
+# 自检用的相对路径（统一切到顶层 sulan-ndr-<version>/ 之后）：必需 deploy、文档与全部 manuals/*.md。
+# manuals 由 copy_common 自动通配复制；若仓库没有手册，下方源校验会明确失败。
+REQUIRED_PAYLOAD_PATHS=()
+for _required_file in "${REQUIRED_DEPLOY_FILES[@]}"; do REQUIRED_PAYLOAD_PATHS+=("deploy/$_required_file"); done
+for _required_file in "${REQUIRED_DOC_FILES[@]}"; do REQUIRED_PAYLOAD_PATHS+=("docs/$_required_file"); done
+for _manual_file in "$REPO_ROOT"/manuals/*.md; do
+  if [ -f "$_manual_file" ]; then REQUIRED_PAYLOAD_PATHS+=("manuals/$(basename "$_manual_file")"); fi
+done
+unset _required_file _manual_file
 
 OUT_DIR="$REPO_ROOT/releases"
 ARCH_ARG="all"
@@ -32,7 +93,7 @@ BUILD_ID_OVERRIDE="${NDR_BUILD:-}"
 PYTHON_BIN="${PYTHON:-}"
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -117,6 +178,17 @@ release_security_scan() {
 for f in backend/app/main.py backend/requirements.txt frontend/dist/index.html deploy/lib/common.sh deploy/systemd/sulan-ndr.service.in install.sh; do
   [ -e "$ROOT/$f" ] || die "仓库缺少必要文件: $f（前端请先 npm run build 生成 frontend/dist）" 2
 done
+for f in "${REQUIRED_DEPLOY_FILES[@]}"; do
+  [ -f "$ROOT/deploy/$f" ] || die "仓库缺少必需部署辅助文件: deploy/$f" 2
+done
+for f in "${REQUIRED_DOC_FILES[@]}"; do
+  [ -f "$ROOT/docs/$f" ] || die "仓库缺少必需随包文档: docs/$f" 2
+done
+manual_count=0
+for f in "$REPO_ROOT"/manuals/*.md; do
+  if [ -f "$f" ]; then manual_count=$((manual_count + 1)); fi
+done
+[ "$manual_count" -gt 0 ] || die "仓库缺少中文用户手册 manuals/*.md" 2
 for arch in $ARCHES; do
   wh="$ROOT/deploy/wheelhouse/$arch"
   if [ ! -d "$wh" ] || ! ls "$wh"/*.whl >/dev/null 2>&1; then
@@ -156,10 +228,10 @@ copy_common() {
   ndr_inject_frontend_version "$dst/frontend/dist" "$VERSION" "$BUILD_ID"
   cp -R "$ROOT/deploy/lib" "$dst/deploy/lib"
   cp -R "$ROOT/deploy/systemd" "$dst/deploy/systemd"
-  [ -f "$ROOT/deploy/offline_upgrade_helper.py" ] && cp "$ROOT/deploy/offline_upgrade_helper.py" "$dst/deploy/offline_upgrade_helper.py"
   local f
-  for f in Dockerfile Dockerfile.dockerignore docker-compose.yml docker-compose.host.yml docker-entrypoint.sh healthcheck.py migrate.py backup.py; do
-    if [ -f "$ROOT/deploy/$f" ]; then cp "$ROOT/deploy/$f" "$dst/deploy/$f"; fi
+  # 必需部署辅助程序/配置：缺失已在源校验失败；这里直接复制，绝不静默跳过。
+  for f in "${REQUIRED_DEPLOY_FILES[@]}"; do
+    cp "$ROOT/deploy/$f" "$dst/deploy/$f"
   done
   [ -f "$ROOT/deploy/README.md" ] && cp "$ROOT/deploy/README.md" "$dst/deploy/README.md"
   # 探针部署模板、独立探针安装器与部署模拟验证脚本（含 mockbin；不含任何证书/私钥/数据）
@@ -185,10 +257,12 @@ copy_common() {
       if [ -f "$ROOT/deploy/wheelhouse/$f" ]; then cp "$ROOT/deploy/wheelhouse/$f" "$dst/deploy/wheelhouse/$f"; fi
     done
   fi
-  for f in ARCHITECTURE.md BENCHMARK.md API.md DESIGN_SYSTEM.md OWNERSHIP.md DEPLOYMENT.md DEPLOYMENT_VERIFICATION.md OPERATIONS.md SECURITY_REPORT.md SECURITY_AUDIT.md ENV_AUDIT.md RELEASE_SECURITY_CHECK.md QA_REPORT.md SMOKE.md CONTRACT_CHANGES.md CODE_REVIEW.md UI_QA.md; do
+  for f in "${OPTIONAL_DOC_FILES[@]}"; do
     if [ -f "$ROOT/docs/$f" ]; then cp "$ROOT/docs/$f" "$dst/docs/$f"; fi
   done
-  if [ -f "$ROOT/docs/TLS_DECRYPTION.md" ]; then cp "$ROOT/docs/TLS_DECRYPTION.md" "$dst/docs/TLS_DECRYPTION.md"; fi
+  for f in "${REQUIRED_DOC_FILES[@]}"; do
+    cp "$ROOT/docs/$f" "$dst/docs/$f"
+  done
   if [ -d "$ROOT/docs/modules" ]; then cp -R "$ROOT/docs/modules" "$dst/docs/modules"; fi
   # 中文用户手册（仓库根 manuals/，随发布包提供；只打包 Markdown，不打包截图资产）
   if [ -d "$REPO_ROOT/manuals" ]; then
@@ -208,7 +282,55 @@ copy_common() {
   find "$dst" -type f -name '*.pyc' -delete 2>/dev/null || true
   assert_no_pyc "$dst" "打包暂存目录 $(basename "$dst")"
   [ -f "$dst/LICENSE" ] || die "打包暂存目录缺少 LICENSE: $dst" 1
-  chmod 755 "$dst/install.sh" "$dst/deploy/docker-entrypoint.sh" "$dst/deploy/healthcheck.py" "$dst/deploy/migrate.py" "$dst/deploy/backup.py" "$dst/deploy/lib/pip_progress.py" "$dst/deploy/offline_upgrade_helper.py" "$dst/scripts/"*.sh "$dst/scripts/ndrctl" "$dst/scripts/"*.py "$dst/deploy/probe/run_probe.sh" "$dst/deploy/probe/probe_entry.py" "$dst/deploy/probe/install-probe.sh" "$dst/deploy/tests/verify_deploy.sh" "$dst/deploy/tests/"*.sh "$dst/deploy/tests/mockbin/"* 2>/dev/null || true
+  chmod 755 "$dst/install.sh" "$dst/deploy/docker-entrypoint.sh" "$dst/deploy/healthcheck.py" "$dst/deploy/migrate.py" "$dst/deploy/backup.py" "$dst/deploy/restore_postgres.py" "$dst/deploy/postgres_setup.py" "$dst/deploy/postgres_install.py" "$dst/deploy/migrate_sqlite_to_pg.py" "$dst/deploy/lib/pip_progress.py" "$dst/deploy/offline_upgrade_helper.py" "$dst/scripts/"*.sh "$dst/scripts/ndrctl" "$dst/scripts/"*.py "$dst/deploy/probe/run_probe.sh" "$dst/deploy/probe/probe_entry.py" "$dst/deploy/probe/install-probe.sh" "$dst/deploy/tests/verify_deploy.sh" "$dst/deploy/tests/"*.sh "$dst/deploy/tests/mockbin/"* 2>/dev/null || true
+}
+
+# ---- 发布载荷自检：在打包前检查暂存目录，打包后检查真实 ZIP 的成员与非空大小 ----
+verify_payload_tree() {
+  local dst="$1" label="$2" rel missing=()
+  for rel in "${REQUIRED_PAYLOAD_PATHS[@]}"; do
+    if [ ! -s "$dst/$rel" ]; then missing+=("$rel"); fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    log_error "$label 载荷自检失败：缺少或为空 ${#missing[@]} 项必需 deploy/文档/手册: ${missing[*]}"
+    return 1
+  fi
+  log_ok "$label 载荷自检通过：${#REQUIRED_PAYLOAD_PATHS[@]} 项必需 deploy/文档/手册齐全且非空"
+  return 0
+}
+
+verify_payload_archive() {
+  local pkg="$1" label="$2"
+  if ! "$PYTHON_BIN" -B - "$pkg" "$PKG_DIR" "${REQUIRED_PAYLOAD_PATHS[@]}" <<'PY'
+import sys
+import zipfile
+
+archive, pkg_dir, *required_rel = sys.argv[1:]
+prefix = pkg_dir.rstrip("/") + "/"
+with zipfile.ZipFile(archive) as zf:
+    members = {
+        zi.filename.replace("\\", "/"): zi
+        for zi in zf.infolist()
+        if not zi.is_dir()
+    }
+missing = []
+empty = []
+for rel in required_rel:
+    info = members.get(prefix + rel)
+    if info is None:
+        missing.append(rel)
+    elif info.file_size <= 0:
+        empty.append(rel)
+if missing or empty:
+    print(f"归档载荷自检失败: missing={missing} empty={empty}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"归档载荷自检通过: {len(required_rel)} 项必需 deploy/文档/手册齐全且非空")
+PY
+  then
+    log_error "$label ZIP 载荷自检失败: $pkg（缺少或为空必需 deploy/文档/手册，拒绝残留产物）"
+    return 1
+  fi
+  return 0
 }
 
 write_release_json() {
@@ -256,12 +378,14 @@ for arch in $ARCHES; do
   mkdir -p "$dst/deploy/wheelhouse"
   cp -R "$ROOT/deploy/wheelhouse/$arch" "$dst/deploy/wheelhouse/$arch"
   write_release_json "$dst" "$arch"
+  if ! verify_payload_tree "$dst" "staging-$arch"; then die "发布载荷自检未通过，阻止产出（$arch 暂存目录）" 1; fi
   if [ "$DO_DOCKER" = 1 ]; then build_docker_image "$arch" "$dst"; fi
   if ! release_security_scan "$dst" "staging-$arch"; then die "发布敏感扫描未通过，阻止产出（$arch 暂存目录）" 1; fi
   pkg="$OUT_DIR/sulan-ndr-$VERSION-linux-$arch.zip"
   log_info "打包 ZIP: $pkg"
   rm -f "$pkg"
   "$PYTHON_BIN" -B "$ROOT/scripts/release_zip.py" pack "$STAGE_ROOT" "$PKG_DIR" "$pkg" >/dev/null
+  if ! verify_payload_archive "$pkg" "archive-$arch"; then rm -f "$pkg"; die "发布载荷自检未通过，已删除产物（$arch）" 1; fi
   if ! "$PYTHON_BIN" -B "$ROOT/scripts/release_zip.py" has-pyc "$pkg" >/dev/null 2>&1; then
     rm -f "$pkg"
     die "发布包包含字节码缓存，拒绝发布: $pkg" 1
@@ -299,6 +423,7 @@ if [ "$ARCH_ARG" = "all" ]; then
     "product=$NDR_PRODUCT" "version=$VERSION" "build=$BUILD_ID" "build_time=$BUILD_TIME" "git_commit=$GIT_COMMIT" \
     "arch=all" "architectures=x86_64,aarch64" "release=sulan-ndr-$VERSION-offline-all" "created_at=$BUILD_TIME" \
     "package_format=1" "wheelhouse_arches=x86_64,aarch64" "edition=release" "license=MPL-2.0"
+  if ! verify_payload_tree "$dst" "staging-offline-all"; then die "发布载荷自检未通过，阻止产出（offline-all 暂存目录）" 1; fi
   if [ "$DO_DOCKER" = 1 ]; then
     for arch in x86_64 aarch64; do build_docker_image "$arch" "$dst"; done
   fi
@@ -307,6 +432,7 @@ if [ "$ARCH_ARG" = "all" ]; then
   log_info "打包 ZIP: $pkg"
   rm -f "$pkg"
   "$PYTHON_BIN" -B "$ROOT/scripts/release_zip.py" pack "$STAGE_ROOT" "$PKG_DIR" "$pkg" >/dev/null
+  if ! verify_payload_archive "$pkg" "archive-offline-all"; then rm -f "$pkg"; die "发布载荷自检未通过，已删除产物（offline-all）" 1; fi
   if ! "$PYTHON_BIN" -B "$ROOT/scripts/release_zip.py" has-pyc "$pkg" >/dev/null 2>&1; then
     rm -f "$pkg"
     die "发布包包含字节码缓存，拒绝发布: $pkg" 1

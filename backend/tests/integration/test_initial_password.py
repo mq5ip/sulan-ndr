@@ -47,11 +47,24 @@ _CHILD = textwrap.dedent('''
 ''')
 
 
-def _run_child(env_extra: dict[str, str], tmp_path: Path) -> tuple[dict, str, str]:
+def _temp_db(pg_database_url: str, suffix: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    from tests.conftest import create_database
+
+    base = make_url(pg_database_url)
+    return create_database(
+        base.set(database=f'{base.database}_{suffix}').render_as_string(hide_password=False)
+    )
+
+
+def _run_child(env_extra: dict[str, str], tmp_path: Path, database_url: str) -> tuple[dict, str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('NDR_', 'TJ_'))}
     env.update({
         'NDR_DATA_DIR': str(tmp_path),
-        'DATABASE_URL': 'sqlite:///' + (tmp_path / 'ndr.db').as_posix(),
+        'DATABASE_URL': database_url,
+        'NDR_DATABASE_URL': database_url,
+        'NDR_TSDB_ENABLED': '0',
         'NDR_ENV': 'production',
         'NDR_DEMO_MODE': 'false',
         'NDR_SEED_DEMO': 'false',
@@ -65,10 +78,16 @@ def _run_child(env_extra: dict[str, str], tmp_path: Path) -> tuple[dict, str, st
     return json.loads(line[len('CHILD_JSON:'):]), proc.stdout, proc.stderr
 
 
-def test_generated_initial_password_file_flow(tmp_path):
+def test_generated_initial_password_file_flow(tmp_path, pg_database_url):
+    from tests.conftest import drop_database
+
     data = tmp_path / 'data'
     data.mkdir()
-    result, stdout, stderr = _run_child({}, data)
+    db_url = _temp_db(pg_database_url, 'pwgen')
+    try:
+        result, stdout, stderr = _run_child({}, data, db_url)
+    finally:
+        drop_database(db_url)
     combined = stdout + '\n' + stderr
     assert result['exists_before'] is True
     assert result['password_len'] >= 20
@@ -86,10 +105,18 @@ def test_generated_initial_password_file_flow(tmp_path):
     assert 'TestOnly@2026' not in stdout.splitlines()[-1]
 
 
-def test_env_initial_password_no_generated_file_and_force_change(tmp_path):
+def test_env_initial_password_no_generated_file_and_force_change(tmp_path, pg_database_url):
+    from tests.conftest import drop_database
+
     data = tmp_path / 'data2'
     data.mkdir()
-    result, stdout, stderr = _run_child({'NDR_INITIAL_ADMIN_PASSWORD': 'EnvStart@20261'}, data)
+    db_url = _temp_db(pg_database_url, 'pwenv')
+    try:
+        result, stdout, stderr = _run_child(
+            {'NDR_INITIAL_ADMIN_PASSWORD': 'EnvStart@20261'}, data, db_url
+        )
+    finally:
+        drop_database(db_url)
     combined = stdout + '\n' + stderr
     assert result['exists_before'] is False
     assert result['fixed_status'] == 401

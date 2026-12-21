@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { BackendFreshness } from './components/BackendFreshness';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -29,7 +30,6 @@ import {
   ScreenBadge,
   ScreenEmpty,
   ScreenError,
-  ScreenFreshness,
   ScreenHeader,
   ScreenPanel,
   ScreenSkeleton,
@@ -322,8 +322,9 @@ export default function TopologyPage() {
         >
           含探针
         </button>
-        <ScreenFreshness
-          updatedAt={topoQ.dataUpdatedAt || null}
+        <BackendFreshness
+          sources={[data]}
+          fallbackUpdatedAt={topoQ.dataUpdatedAt || null}
           isError={topoQ.isError}
           loading={loading}
         />
@@ -526,7 +527,7 @@ export default function TopologyPage() {
                   <span aria-hidden>→</span> 箭头 = 访问方向
                 </span>
                 <span className="inline-flex items-center gap-1.5">节点色 = 风险等级 / 类型</span>
-                <span className="ml-auto text-ink-4">
+                <span className="tj-topology-legend__hint ml-auto text-ink-4">
                   左键拖拽旋转 · Shift / 右键拖拽平移 · 方向键旋转 · Shift + 方向键平移 · ＋ / － 或 Ctrl + 滚轮缩放 · 0 复位 · 普通滚轮滚动页面
                 </span>
               </div>
@@ -556,7 +557,7 @@ export default function TopologyPage() {
                   />
                 </div>
               ) : (
-                <div className="relative min-h-[480px] flex-1 sm:min-h-[520px]">
+                <div className="tj-topology-graph-host relative min-h-[480px] flex-1 sm:min-h-[520px]">
                   <TopologyGraph
                     nodes={relationFiltered.nodes}
                     edges={relationFiltered.edges}
@@ -574,7 +575,7 @@ export default function TopologyPage() {
         </ScreenPanel>
 
         {/* 右侧详情与统计 */}
-        <div className="col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
+        <div className="tj-topology-side col-span-1 flex min-h-0 flex-col gap-3 xl:col-span-4">
           {/* 选择详情：未选中时直接展示可点选的访问关系清单，不必先点细线 */}
           <ScreenPanel
             title={selectedNode ? '节点详情' : selectedEdge ? '关系详情' : '选择节点或关系'}

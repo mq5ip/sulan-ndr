@@ -97,6 +97,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level)
     settings.ensure_data_dirs()
     init_db()
+    try:
+        from app.core.event_worker import attach_event_worker_bridge, worker_mode_enabled
+
+        if worker_mode_enabled():
+            attach_event_worker_bridge(event_bus)
+            logger.info("event worker process mode enabled")
+    except Exception as exc:
+        logger.exception("failed to configure event worker process")
+        raise RuntimeError(f"事件处理工作进程配置失败: {exc}") from exc
     event_bus.start()
     scheduler.register("core.stats_tick", emit_stats_tick, 5, initial_delay=1)
     scheduler.start()
@@ -194,6 +203,34 @@ def _capture_component() -> dict[str, Any]:
         }
 
 
+def _tsdb_component() -> dict[str, Any]:
+    """TimescaleDB readiness (t32); additive and never breaks /health."""
+    try:
+        from app.core.tsdb import tsdb_status
+
+        status = tsdb_status()
+        if isinstance(status, dict):
+            return status
+        raise RuntimeError("tsdb_status returned non-dict result")
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("TimescaleDB status evaluation failed: %s", type(exc).__name__)
+        return {
+            "enabled": bool(getattr(settings, "tsdb_enabled", False)),
+            "ready": False,
+            "status": "error",
+            "extension_available": False,
+            "extension_installable": False,
+            "version": None,
+            "available_version": None,
+            "chunk_days": getattr(settings, "tsdb_chunk_days", None),
+            "compress_after_days": getattr(settings, "tsdb_compress_after_days", None),
+            "retention_days": getattr(settings, "tsdb_retention_days", None),
+            "hypertables": [],
+            "policies": {"compression": [], "retention": []},
+            "error": "status_probe_failed",
+        }
+
+
 def build_health_router() -> APIRouter:
     router = APIRouter(tags=["health"])
 
@@ -207,17 +244,51 @@ def build_health_router() -> APIRouter:
                 "database unavailable",
                 details={"component": "database"},
             )
+        bus_stats = event_bus.stats()
+        cycle_diagnostics = bus_stats.pop("last_cycle_diagnostics", None)
+        diagnostics: dict[str, Any] = {
+            "event_bus_cycle": cycle_diagnostics,
+            "detection_batch": None,
+            "prepared_cache": {
+                "supported": False,
+                "note": "observability_unavailable",
+            },
+        }
+        try:
+            from app.domains.detection import orchestrator as detection_orchestrator
+            from app.domains.detection import prepared_cache
+
+            det = detection_orchestrator.get_batch_diagnostics()
+            if det is None:
+                det = event_bus.worker_detection_batch()
+            diagnostics["detection_batch"] = det
+            diagnostics["prepared_cache"] = {
+                "supported": True,
+                "schema": "r19-xmin-v3",
+            }
+        except Exception:  # pragma: no cover - health must stay 200 if optional diagnostics fail
+            logger.warning("detection diagnostics unavailable", exc_info=True)
         return {
             "status": "ok",
             "version": get_version(),
             "edition": settings.edition,
             "uptime_seconds": uptime_seconds(),
             "components": {
-                "database": {"status": "ok", "latency_ms": latency_ms},
+                "database": {
+                    "status": "ok",
+                    "latency_ms": latency_ms,
+                    "dialect": engine.dialect.name,
+                    "driver": engine.dialect.driver,
+                },
                 "scheduler": {"status": "running" if scheduler.is_running else "stopped"},
-                "event_bus": {"status": "ok", "subscribers": event_bus.stats()["subscribers"]},
+                "event_bus": {
+                    "status": "ok", **bus_stats,
+                    "queue_depth": int(bus_stats.get("queued", 0) or 0),
+                    "diagnostics": diagnostics,
+                },
                 "capture": _capture_component(),
                 "websocket": {"connections": ws_manager.connection_count, "server": websocket_runtime_info()},
+                "tsdb": _tsdb_component(),
             },
             "timestamp": to_iso(utcnow()),
         }

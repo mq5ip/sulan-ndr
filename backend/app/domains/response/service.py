@@ -1514,6 +1514,17 @@ def resolve_policy_target(db: Session, alert: Alert, action_type: str) -> tuple[
 
 def process_alert_policies(db: Session, alert_id: int, event_type: str | None = None) -> list[ResponseAction]:
     """Evaluate enabled policies for an alert; first matching policy wins."""
+    # Disabled/empty policy sets are a common steady state.  Probe only ids
+    # (no ORM hydration and no alert read); if there is no enabled policy there
+    # is no possible action for any alert.
+    has_policy = db.scalar(
+        select(ResponsePolicy.id)
+        .where(ResponsePolicy.enabled.is_(True))
+        .order_by(ResponsePolicy.priority.asc(), ResponsePolicy.id.asc())
+        .limit(1)
+    )
+    if has_policy is None:
+        return []
     alert = db.get(Alert, int(alert_id))
     if alert is None:
         return []

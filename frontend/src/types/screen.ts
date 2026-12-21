@@ -20,6 +20,12 @@ export interface DashboardMeta {
   end?: string | null;
   generated_at?: string | null;
   degraded?: boolean;
+  /** 后端长快照命中但已超过有效期；由 dashboards/service.py 在响应顶层附带。 */
+  snapshot_stale?: boolean;
+  /** 后端测量到的快照年龄（毫秒），不是客户端请求耗时。 */
+  snapshot_age_ms?: number | null;
+  /** 后端尚无完整快照，当前返回占位数据并在后台重建。 */
+  computing?: boolean;
   /** T60：window=realtime 时后端固定最近 60 秒，realtime=true；其他窗口为 false */
   realtime?: boolean;
   /** T60：实时窗口建议刷新间隔（毫秒，实时=3000，其他窗口=null） */

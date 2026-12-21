@@ -386,15 +386,40 @@ def test_batch_subnet_reuses_risk_scoring(client, analyst_headers, db_session):
 
 def _select_insert_counts():
     import contextlib
+    import inspect
+    import threading
 
     state = {"select": 0, "insert": 0}
+    buckets = {}
+    request_keys = set()
+
+    def _in_batch_subnet_request():
+        # The engine is process-wide: identify the connection/thread slice
+        # belonging to this request by its asset batch call stack. Background
+        # work on other connections must not be charged to this measurement.
+        frame = inspect.currentframe()
+        try:
+            while frame is not None:
+                code = frame.f_code
+                filename = code.co_filename.replace("\\", "/")
+                if code.co_name == "batch_create_subnet" and filename.endswith(
+                    "/app/domains/assets/service.py"
+                ):
+                    return True
+                frame = frame.f_back
+            return False
+        finally:
+            del frame
 
     def _before(conn, cursor, statement, parameters, context, executemany):
+        key = (threading.get_ident(), id(conn))
+        if _in_batch_subnet_request():
+            request_keys.add(key)
         head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
         if head == "SELECT":
-            state["select"] += 1
+            buckets.setdefault(key, {"select": 0, "insert": 0})["select"] += 1
         elif head == "INSERT":
-            state["insert"] += 1
+            buckets.setdefault(key, {"select": 0, "insert": 0})["insert"] += 1
 
     @contextlib.contextmanager
     def _scope():
@@ -403,6 +428,15 @@ def _select_insert_counts():
             yield state
         finally:
             event.remove(engine, "before_cursor_execute", _before)
+        assert len(request_keys) == 1, (
+            "expected exactly one request-owned (thread, connection)",
+            sorted(request_keys),
+        )
+        state.update(buckets[next(iter(request_keys))])
+        assert state["select"] > 0 and state["insert"] > 0, (
+            "request-owned SQL was not observed",
+            state,
+        )
 
     return _scope()
 

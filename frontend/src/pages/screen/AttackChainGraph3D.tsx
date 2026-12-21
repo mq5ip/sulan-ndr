@@ -6,9 +6,9 @@ import { usePrefersReducedMotion } from './hooks';
 import { phaseColor, phaseLabel, truncateText } from './utils';
 import { ViewportControls } from './components/ViewportControls';
 import {
-  ATTACK_CHAIN_FALLBACK, ATTACK_CHAIN_NODE_H, ATTACK_CHAIN_NODE_W, INITIAL_ATTACK_CHAIN_CAMERA,
+  ATTACK_CHAIN_FALLBACK, INITIAL_ATTACK_CHAIN_CAMERA,
   buildAttackChainScene, buildChainGatePath, buildChainSpinePath, chainEdgeBend, chainEdgeMidpoint, chainEdgePath,
-  isAttackChainCameraDirty, trimChainEdge,
+  isAttackChainCameraDirty, layoutAttackChainNodes, trimChainEdge,
 } from './attackChain3d';
 import {
   cameraTransform, orbitCamera, panCamera, projectTopologyPoint,
@@ -93,8 +93,12 @@ export function AttackChainGraph3D({
     if (!el) return undefined;
     const measure = () => {
       const rect = el.getBoundingClientRect();
-      const width = Math.max(320, Math.round(rect.width) || ATTACK_CHAIN_FALLBACK.width);
-      const height = Math.max(260, Math.round(rect.height) || ATTACK_CHAIN_FALLBACK.height);
+      // 用真实舞台尺寸作为 viewBox；若把 200px 的矮舞台强行抬到 260 再让 SVG 等比缩小，
+      // 卡片与文字会无故缩到 77%。真正的自适应交给 layoutAttackChainNodes 处理。
+      const measuredWidth = Math.round(rect.width);
+      const measuredHeight = Math.round(rect.height);
+      const width = measuredWidth > 0 ? Math.max(240, measuredWidth) : ATTACK_CHAIN_FALLBACK.width;
+      const height = measuredHeight > 0 ? Math.max(160, measuredHeight) : ATTACK_CHAIN_FALLBACK.height;
       setDims((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
     };
     measure();
@@ -187,11 +191,36 @@ export function AttackChainGraph3D({
 
   const width = dims.width;
   const height = dims.height;
-  const projected = useMemo(() => {
+  const rawProjected = useMemo(() => {
     const map = new Map<string, ProjectedPoint>();
     for (const n of scene.nodes) map.set(n.key, projectTopologyPoint(n.point, camera, width, height));
     return map;
   }, [scene, camera, width, height]);
+
+  // 是否保留原始透视由“初始相机 + 当前容器”决定，并与用户旋转解耦：
+  // 1024/1920 等宽裕视口仍看到原来的透视走廊；1280/768/390 则持续使用完整避碰的自适应网格，
+  // 不会因为一次拖拽旋转突然在两种布局间跳变。
+  const preferProjected = useMemo(() => {
+    const atInitial = new Map<string, ProjectedPoint>();
+    for (const n of scene.nodes) atInitial.set(n.key, projectTopologyPoint(n.point, INITIAL_ATTACK_CHAIN_CAMERA, width, height));
+    return layoutAttackChainNodes(scene, atInitial, width, height).mode === 'projected';
+  }, [scene, width, height]);
+  const nodeLayout = useMemo(
+    () => layoutAttackChainNodes(scene, rawProjected, width, height, { allowProjected: preferProjected }),
+    [scene, rawProjected, width, height, preferProjected],
+  );
+  const nodeWidth = nodeLayout.nodeWidth;
+  const nodeHeight = nodeLayout.nodeHeight;
+  // 后续连线/命中区全部使用同一次适配后的中心点；depth 仍来自实时透视，供层级与测试观察。
+  const projected = useMemo(() => {
+    const map = new Map<string, ProjectedPoint>();
+    for (const n of scene.nodes) {
+      const raw = rawProjected.get(n.key);
+      const placed = nodeLayout.positions.get(n.key);
+      if (raw) map.set(n.key, placed ? { ...raw, x: placed.x, y: placed.y } : raw);
+    }
+    return map;
+  }, [scene, rawProjected, nodeLayout]);
 
   const visiblePhase = useCallback((key: string) => !selectedPhase || scene.byKey.get(key)?.phaseKey === selectedPhase, [scene, selectedPhase]);
   const edgeGeometry = useMemo(() => edges.flatMap((edge, idx) => {
@@ -201,12 +230,12 @@ export function AttackChainGraph3D({
     const sourcePoint = scene.byKey.get(edge.src_node_key) ? projected.get(source!.key) : undefined;
     const targetPoint = scene.byKey.get(edge.dst_node_key) ? projected.get(target!.key) : undefined;
     if (!source || !target || !sourcePoint || !targetPoint) return [];
-    const trimmed = trimChainEdge(sourcePoint, targetPoint, ATTACK_CHAIN_NODE_W, ATTACK_CHAIN_NODE_H, 3);
+    const trimmed = trimChainEdge(sourcePoint, targetPoint, nodeWidth, nodeHeight, 3);
     const start = trimmed?.start ?? { x: sourcePoint.x, y: sourcePoint.y };
     const end = trimmed?.end ?? { x: targetPoint.x, y: targetPoint.y };
     const bend = chainEdgeBend(idx);
     return [{ edge, idx, key, source, target, start, end, bend, d: chainEdgePath(start, end, bend) }];
-  }), [edges, scene, projected]);
+  }), [edges, scene, projected, nodeWidth, nodeHeight]);
 
   const selectedEdge = edges.find((edge, idx) => edgeDomKey(edge, idx) === selectedEdgeKey) ?? null;
   const selectedEdgeEnds = selectedEdgeKey ? (() => {
@@ -228,6 +257,11 @@ export function AttackChainGraph3D({
         tabIndex={0}
         data-testid="attack-chain-graph"
         data-projection="3d-perspective"
+        data-layout={nodeLayout.mode}
+        data-layout-columns={nodeLayout.columns}
+        data-layout-rows={nodeLayout.rows}
+        data-card-width={nodeWidth}
+        data-card-height={nodeHeight}
         data-zoom={camera.zoom.toFixed(3)}
         data-yaw={camera.yaw.toFixed(1)}
         data-pitch={camera.pitch.toFixed(1)}
@@ -237,7 +271,7 @@ export function AttackChainGraph3D({
         data-wheel-mode={wheelMode}
         data-zoom-pan-ignore
         data-zoom-pan-wheel-ignore
-        className="tj-viewport tj-screen-scroll tj-ac-3d-stage relative min-h-[400px] min-w-0 flex-1 touch-none select-none overflow-hidden outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
+        className="tj-viewport tj-screen-scroll tj-ac-3d-stage relative min-h-0 min-w-0 flex-1 touch-none select-none overflow-hidden outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]"
         onKeyDown={onKeyDown}
         onPointerDown={beginGesture}
         onPointerMove={moveGesture}
@@ -280,22 +314,41 @@ export function AttackChainGraph3D({
             </defs>
             <g data-testid="attack-chain-viewport" data-projection="3d-perspective">
               <ellipse aria-hidden="true" className="tj-topology-grid tj-ac-3d-floor" cx={width / 2} cy={height / 2} rx={width * 0.46} ry={height * 0.38} fill="url(#tj-ac-3d-floor-glow)" />
-              <path aria-hidden="true" className="tj-ac-3d-spine" d={buildChainSpinePath(scene.columns, camera, width, height)} fill="none" />
+              <path aria-hidden="true" className="tj-ac-3d-spine" d={buildChainSpinePath(scene.columns, camera, width, height)} fill="none" opacity={nodeLayout.mode === 'packed' ? 0.35 : undefined} />
               {scene.columns.map((col, ci) => {
                 const dim = selectedPhase != null && selectedPhase !== col.key;
                 const phaseIdx = KILL_CHAIN_PHASES.findIndex((p) => p.key === col.key);
                 const title = projectTopologyPoint(col.titlePoint, camera, width, height);
                 const ring = buildChainGatePath(col, camera, width, height);
                 return (
-                  <g key={col.key} data-phase-key={col.key} className={cn('tj-ac-3d-phase', dim && 'is-dim')} opacity={dim ? 0.28 : 1}>
+                  <g key={col.key} data-phase-key={col.key} className={cn('tj-ac-3d-phase', dim && 'is-dim')} opacity={dim ? 0.28 : nodeLayout.mode === 'packed' ? 0.46 : 1}>
                     <path className="tj-ac-3d-gate" d={ring} fill="none" stroke={col.color} strokeWidth={selectedPhase === col.key ? 2 : 1.15} strokeDasharray={col.count <= 1 ? '4 5' : undefined} />
-                    <circle cx={title.x} cy={title.y} r={2.2} fill={col.color} />
-                    <text className="tj-ac-3d-phase-label" x={title.x} y={title.y - 9} textAnchor="middle" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={10} letterSpacing="0.1em" fill={selectedPhase === col.key ? col.color : 'var(--tj-text-3)'}>
-                      {String(phaseIdx + 1).padStart(2, '0') + ' · ' + col.label + ' · ' + String(col.count)}
-                    </text>
+                    {nodeLayout.mode === 'projected' ? (
+                      <>
+                        <circle cx={title.x} cy={title.y} r={2.2} fill={col.color} />
+                        <text className="tj-ac-3d-phase-label" x={title.x} y={title.y - 9} textAnchor="middle" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={10} letterSpacing="0.1em" fill={selectedPhase === col.key ? col.color : 'var(--tj-text-3)'}>
+                          {String(phaseIdx + 1).padStart(2, '0') + ' · ' + col.label + ' · ' + String(col.count)}
+                        </text>
+                      </>
+                    ) : null}
                   </g>
                 );
               })}
+              {/* packed 时原始透视图环只作低亮度环境背景；阶段标签跟随实际卡片，避免标签与节点错位。 */}
+              {nodeLayout.mode === 'packed' ? scene.columns.map((col) => {
+                const dim = selectedPhase != null && selectedPhase !== col.key;
+                const phaseIdx = KILL_CHAIN_PHASES.findIndex((p) => p.key === col.key);
+                const tag = String(phaseIdx + 1).padStart(2, '0') + ' · ' + col.label + ' · ' + String(col.count);
+                return scene.nodes.filter((n) => n.phaseKey === col.key).map((n) => {
+                  const placed = nodeLayout.positions.get(n.key);
+                  if (!placed) return null;
+                  return (
+                    <text key={'packed-phase-' + n.key} className="tj-ac-3d-phase-label tj-ac-3d-packed-phase-label" data-packed-phase={col.key} data-packed-node={n.key} x={placed.x} y={placed.y - nodeHeight / 2 - 8} textAnchor="middle" opacity={dim ? 0.28 : 1} fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={10} letterSpacing="0.08em" fill={selectedPhase === col.key ? col.color : 'var(--tj-text-3)'}>
+                      {tag}
+                    </text>
+                  );
+                });
+              }) : null}
               <g className="tj-ac-3d-edges">
                 {edgeGeometry.map(({ edge, idx, key, source, target, start, bend, d, end }) => {
                   const touchesSelected = Boolean(selectedNodeKey) && (edge.src_node_key === selectedNodeKey || edge.dst_node_key === selectedNodeKey);
@@ -363,6 +416,11 @@ export function AttackChainGraph3D({
                   const order = node.order_index != null ? node.order_index : globalIdx;
                   const conf = node.confidence != null ? Math.round(node.confidence * 100) : null;
                   const aria = label + '，阶段：' + phaseLabel(n.phaseKey) + (conf != null ? '，置信度 ' + String(conf) + '%' : '') + (node.is_inferred ? '，推断节点' : '');
+                  const headerY = Math.round(nodeHeight * 0.271);
+                  const titleY = Math.round(nodeHeight * 0.5625);
+                  const subY = nodeHeight - 9;
+                  const titleLimit = Math.min(9, Math.max(4, Math.floor((nodeWidth - 18) / 11.5)));
+                  const subLimit = Math.min(19, Math.max(8, Math.floor((nodeWidth - 18) / 5.2)));
                   return (
                     <g
                       key={n.key}
@@ -374,7 +432,7 @@ export function AttackChainGraph3D({
                       data-y={p.y.toFixed(1)}
                       data-ac-no-drag
                       data-zoom-pan-ignore
-                      transform={'translate(' + String(p.x - ATTACK_CHAIN_NODE_W / 2) + ', ' + String(p.y - ATTACK_CHAIN_NODE_H / 2) + ')'}
+                      transform={'translate(' + String(p.x - nodeWidth / 2) + ', ' + String(p.y - nodeHeight / 2) + ')'}
                       className={cn('tj-ac-node tj-ac-3d-node', selected && 'is-selected', !visible && 'is-dim')}
                       role="button"
                       tabIndex={visible ? 0 : -1}
@@ -392,13 +450,13 @@ export function AttackChainGraph3D({
                       style={{ opacity: visible ? 1 : 0.18, pointerEvents: visible ? undefined : 'none' }}
                     >
                       <title>{label + ' · ' + phaseLabel(n.phaseKey) + (conf != null ? ' · 置信度 ' + String(conf) + '%' : '') + (node.is_inferred ? ' · 推断' : '')}</title>
-                      {selected ? <rect className="tj-selected-pulse" x={-4} y={-4} width={ATTACK_CHAIN_NODE_W + 8} height={ATTACK_CHAIN_NODE_H + 8} rx={6} fill="none" stroke={color} strokeWidth={1.2} strokeOpacity={0.85} /> : null}
-                      <rect className="tj-ac-node-box" width={ATTACK_CHAIN_NODE_W} height={ATTACK_CHAIN_NODE_H} rx={4} fill={selected ? 'color-mix(in srgb, var(--tj-bg-3) 96%, transparent)' : 'var(--tj-bg-2)'} stroke={selected ? color : 'color-mix(in srgb, ' + color + ' 55%, transparent)'} strokeWidth={selected ? 1.6 : 1} strokeDasharray={node.is_inferred ? '4 3' : undefined} />
-                      <rect x={0} y={0} width={3} height={ATTACK_CHAIN_NODE_H} rx={1.5} fill={color} />
-                      <text x={10} y={13} fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill="color-mix(in srgb, var(--tj-sev-info) 78%, var(--tj-bg-0))">{String(Number(order) + 1).padStart(2, '0')}</text>
-                      {conf != null ? <text x={ATTACK_CHAIN_NODE_W - 7} y={13} textAnchor="end" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill={conf >= 80 ? 'var(--tj-ok)' : 'var(--tj-sev-info)'}>{String(conf) + '%'}</text> : null}
-                      <text x={10} y={27} fontSize={11.5} fontWeight={600} fill={selected ? 'var(--tj-text-1)' : 'var(--tj-text-2)'}>{truncateText(label, 9)}</text>
-                      <text x={10} y={39} fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill="var(--tj-sev-info)">{truncateText(sub, 19)}</text>
+                      {selected ? <rect className="tj-selected-pulse" x={-4} y={-4} width={nodeWidth + 8} height={nodeHeight + 8} rx={6} fill="none" stroke={color} strokeWidth={1.2} strokeOpacity={0.85} /> : null}
+                      <rect className="tj-ac-node-box" width={nodeWidth} height={nodeHeight} rx={4} fill={selected ? 'color-mix(in srgb, var(--tj-bg-3) 96%, transparent)' : 'var(--tj-bg-2)'} stroke={selected ? color : 'color-mix(in srgb, ' + color + ' 55%, transparent)'} strokeWidth={selected ? 1.6 : 1} strokeDasharray={node.is_inferred ? '4 3' : undefined} />
+                      <rect x={0} y={0} width={3} height={nodeHeight} rx={1.5} fill={color} />
+                      <text x={10} y={headerY} fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill="color-mix(in srgb, var(--tj-sev-info) 78%, var(--tj-bg-0))">{String(Number(order) + 1).padStart(2, '0')}</text>
+                      {conf != null ? <text x={nodeWidth - 7} y={headerY} textAnchor="end" fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill={conf >= 80 ? 'var(--tj-ok)' : 'var(--tj-sev-info)'}>{String(conf) + '%'}</text> : null}
+                      <text x={10} y={titleY} fontSize={11.5} fontWeight={600} fill={selected ? 'var(--tj-text-1)' : 'var(--tj-text-2)'}>{truncateText(label, titleLimit)}</text>
+                      <text x={10} y={subY} fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace" fontSize={8.5} fill="var(--tj-sev-info)">{truncateText(sub, subLimit)}</text>
                     </g>
                   );
                 })}

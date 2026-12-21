@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import Numeric, case, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.alerts import (
@@ -215,6 +216,7 @@ def _add_timeline(
     ref_id: str | None = None,
     detail: dict[str, Any] | None = None,
     event_time: datetime | None = None,
+    flush: bool = True,
 ) -> IncidentTimeline:
     now = utcnow()
     entry = IncidentTimeline(
@@ -230,7 +232,9 @@ def _add_timeline(
         created_at=now,
     )
     db.add(entry)
-    db.flush()
+    # r22: multi-entry writers stage one timeline group and flush once.
+    if flush:
+        db.flush()
     return entry
 
 
@@ -1817,6 +1821,7 @@ def _create_correlated_incident(
         description=f"关联规则「{rule.name}」命中 {len(cluster)} 条告警，分组 {label or 'all'}",
         actor="system", detail={"rule_id": rule.id, "rule_name": rule.name, "group_key": group_key},
         event_time=min(firsts),
+        flush=False,
     )
     for a in cluster:
         a.incident_id = inc.id
@@ -1826,6 +1831,7 @@ def _create_correlated_incident(
             actor="system", ref_type="alert", ref_id=str(a.id),
             detail={"alert_id": a.id, "alert_uid": a.alert_uid, "severity": a.severity},
             event_time=_alert_ts(a, now),
+            flush=False,
         )
     db.flush()
     _audit(
@@ -1838,6 +1844,35 @@ def _create_correlated_incident(
     return inc
 
 
+def _merge_rule_candidate_filter(db: Session, rule: CorrelationRule) -> Any:
+    # Keep the same type-aware SQL prefilter as _find_merge_incident; Python
+    # remains authoritative for exact JSON value types before a match is used.
+    extra = Incident.extra
+    rule_id_candidates = extra["correlation_rule_id"].as_string() == str(rule.id)
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        json_type = func.json_typeof(extra["correlation_rule_id"])
+        numeric_rule_id = case(
+            (json_type == "number", cast(extra["correlation_rule_id"].as_string(), Numeric)),
+            else_=None,
+        )
+        rule_id_candidates = or_(rule_id_candidates, numeric_rule_id == rule.id)
+        if rule.id == 1:
+            rule_id_candidates = or_(
+                rule_id_candidates, extra["correlation_rule_id"].as_string() == "true"
+            )
+        elif rule.id == 0:
+            rule_id_candidates = or_(
+                rule_id_candidates, extra["correlation_rule_id"].as_string() == "false"
+            )
+    elif dialect == "sqlite":
+        rule_id_candidates = or_(
+            rule_id_candidates,
+            func.json_type(extra, "$.correlation_rule_id").in_(("real", "true", "false")),
+        )
+    return rule_id_candidates
+
+
 def _find_merge_incident(
     db: Session,
     rule: CorrelationRule,
@@ -1846,15 +1881,141 @@ def _find_merge_incident(
     cluster_last: datetime,
     window: timedelta,
 ) -> Incident | None:
-    rows = list(
-        db.execute(
-            select(Incident).where(Incident.status.in_(("open", "investigating"))).order_by(Incident.id.desc())
-        ).scalars().all()
-    )
-    for inc in rows:
-        extra = inc.extra if isinstance(inc.extra, dict) else {}
-        if extra.get("correlation_rule_id") != rule.id or extra.get("group_key") != group_key:
+    # SQL narrows open incidents to the rule/group key without materialising
+    # their ORM columns and JSON payloads.  The text extraction is only a
+    # prefilter: Python below remains the authority for exact value types.
+    # JSON booleans and fractional numbers can compare equal to an int in
+    # Python without rendering as its decimal text, so keep those (rare) JSON
+    # types as candidates too.  Strings/arrays/objects/null never equal an int.
+    extra = Incident.extra
+    rule_id_candidates = extra["correlation_rule_id"].as_string() == str(rule.id)
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        json_type = func.json_typeof(extra["correlation_rule_id"])
+        # PostgreSQL json_typeof calls JSON numbers "number" (not "numeric").
+        # Compare their numeric value so 1.0 can still reach the Python
+        # equality check without admitting every unrelated numeric rule id.
+        numeric_rule_id = case(
+            (json_type == "number", cast(extra["correlation_rule_id"].as_string(), Numeric)),
+            else_=None,
+        )
+        rule_id_candidates = or_(
+            rule_id_candidates,
+            numeric_rule_id == rule.id,
+        )
+        # In Python only JSON true/false compare equal to an integer rule id
+        # (1/0 respectively); include that exact boolean candidate too.
+        if rule.id == 1:
+            rule_id_candidates = or_(
+                rule_id_candidates, extra["correlation_rule_id"].as_string() == "true"
+            )
+        elif rule.id == 0:
+            rule_id_candidates = or_(
+                rule_id_candidates, extra["correlation_rule_id"].as_string() == "false"
+            )
+    elif dialect == "sqlite":
+        rule_id_candidates = or_(
+            rule_id_candidates,
+            func.json_type(extra, "$.correlation_rule_id").in_(("real", "true", "false")),
+        )
+    rows = db.execute(
+        select(Incident.id, Incident.extra, Incident.first_seen, Incident.last_seen)
+        .where(
+            Incident.status.in_(("open", "investigating")),
+            rule_id_candidates,
+            extra["group_key"].as_string() == group_key,
+        )
+        .order_by(Incident.id.desc())
+    ).all()
+    for inc_id, inc_extra, inc_first_raw, inc_last_raw in rows:
+        inc_extra = inc_extra if isinstance(inc_extra, dict) else {}
+        if inc_extra.get("correlation_rule_id") != rule.id or inc_extra.get("group_key") != group_key:
             continue
+        inc_first = ensure_utc(inc_first_raw)
+        inc_last = ensure_utc(inc_last_raw)
+        if inc_first is None or inc_last is None:
+            continue
+        if cluster_first <= inc_last + window and cluster_last >= inc_first - window:
+            return db.get(Incident, inc_id)
+    return None
+
+
+def _prefetch_merge_incident_index(
+    db: Session,
+    rule: CorrelationRule,
+    group_keys: Any,
+    *,
+    earliest: datetime | None = None,
+    latest: datetime | None = None,
+) -> dict[str, list[Incident]]:
+    """Load all open merge targets for this run in one query, grouped in memory.
+
+    The list for each group is newest-id first, matching the old query order.
+    Entries are the live Session objects, so incidents created or retimed later
+    in the same call are immediately visible to the in-memory lookup.  An
+    optional time bound (the union of all candidate cluster ranges ± the rule
+    window) is a conservative SQL superset: any incident that could merge with
+    any cluster must overlap that union, and Python still enforces the exact
+    per-cluster overlap check.
+    """
+    keys = [key for key in dict.fromkeys(group_keys) if isinstance(key, str)]
+    if not keys:
+        return {}
+    stmt = select(Incident).where(
+        Incident.status.in_(("open", "investigating")),
+        _merge_rule_candidate_filter(db, rule),
+    )
+    if earliest is not None:
+        stmt = stmt.where(Incident.last_seen >= earliest)
+    if latest is not None:
+        stmt = stmt.where(Incident.first_seen <= latest)
+    # A per-group JSONB IN list is useful for a handful of targets, but with
+    # hundreds of groups a literal IN list is unwieldy.  PostgreSQL can pass
+    # the same key set as one text[] bind and filter server-side; otherwise
+    # keep the broader SQL branch (the Python pass below still enforces the
+    # exact key/type membership).  Filtering server-side avoids hydrating all
+    # open incidents of a busy rule on every alert (thousands of ORM rows).
+    if len(keys) <= 64:
+        stmt = stmt.where(Incident.extra["group_key"].as_string().in_(keys))
+    else:
+        try:
+            dialect = db.get_bind().dialect.name
+        except Exception:  # pragma: no cover - defensive
+            dialect = ""
+        if dialect == "postgresql":
+            from sqlalchemy import String, any_, bindparam
+            from sqlalchemy.dialects.postgresql import ARRAY
+
+            stmt = stmt.where(
+                Incident.extra["group_key"].as_string()
+                == any_(bindparam("merge_group_keys", keys, type_=ARRAY(String)))
+            )
+    rows = db.execute(stmt.order_by(Incident.id.desc())).scalars().all()
+    wanted = set(keys)
+    by_group: dict[str, list[Incident]] = {}
+    for inc in rows:
+        inc_extra = inc.extra if isinstance(inc.extra, dict) else {}
+        key = inc_extra.get("group_key")
+        if (
+            not isinstance(key, str) or key not in wanted
+            or inc_extra.get("correlation_rule_id") != rule.id
+            or ensure_utc(inc.first_seen) is None
+            or ensure_utc(inc.last_seen) is None
+        ):
+            continue
+        by_group.setdefault(key, []).append(inc)
+    return by_group
+
+
+def _match_merge_incident(
+    candidates: list[Incident],
+    cluster_first: datetime,
+    cluster_last: datetime,
+    window: timedelta,
+) -> Incident | None:
+    # Read the live ORM attributes on every lookup: _recompute_incident may have
+    # widened an earlier target while this same correlation run was linking.
+    for inc in candidates:
         inc_first = ensure_utc(inc.first_seen)
         inc_last = ensure_utc(inc.last_seen)
         if inc_first is None or inc_last is None:
@@ -1862,6 +2023,60 @@ def _find_merge_incident(
         if cluster_first <= inc_last + window and cluster_last >= inc_first - window:
             return inc
     return None
+
+
+_ALERT_LITE_COLUMNS = (
+    Alert.id,
+    Alert.incident_id,
+    Alert.false_positive,
+    Alert.alert_uid,
+    Alert.title,
+    Alert.description,
+    Alert.severity,
+    Alert.source,
+    Alert.engine,
+    Alert.alert_type,
+    Alert.status,
+    Alert.src_ip,
+    Alert.src_port,
+    Alert.dst_ip,
+    Alert.dst_port,
+    Alert.protocol,
+    Alert.app_protocol,
+    Alert.asset_id,
+    Alert.kill_chain_phase,
+    Alert.mitre_tactic,
+    Alert.mitre_technique,
+    Alert.rule_sid,
+    Alert.tags,
+    Alert.probe_id,
+    Alert.first_seen,
+    Alert.last_seen,
+    Alert.created_at,
+)
+
+
+def _alert_lite_select(alert_id: int | None = None):
+    """Column projection used by correlation reads (r14).
+
+    evaluate_conditions/compute_group_key/group_label only read the whitelisted
+    alert fields; clustering needs id/timestamps and timeline rows need
+    title/description/alert_uid/severity.  Heavy evidence/note JSON stays in the
+    database until a cluster is actually written, when the ORM rows are loaded
+    by primary key for that cluster only.
+    """
+    stmt = select(*_ALERT_LITE_COLUMNS)
+    if alert_id is not None:
+        stmt = stmt.where(Alert.id == int(alert_id))
+    return stmt
+
+
+def _load_alert_orms(db: Session, ids: list[int]) -> dict[int, Alert]:
+    wanted = list(dict.fromkeys(int(i) for i in ids))
+    if not wanted:
+        return {}
+    rows = db.execute(select(Alert).where(Alert.id.in_(wanted))).scalars().all()
+    return {int(a.id): a for a in rows}
 
 
 def _correlate_rule(
@@ -1874,32 +2089,72 @@ def _correlate_rule(
 ) -> dict[str, Any]:
     window_seconds = int(rule.window_seconds or 600)
     since = now - timedelta(seconds=int(lookback_seconds or window_seconds))
-    alerts = list(
-        db.execute(
-            select(Alert)
-            .where(Alert.incident_id.is_(None), Alert.false_positive.is_(False), Alert.last_seen >= since)
-            .order_by(Alert.last_seen.asc(), Alert.id.asc())
-            .limit(5000)
-        ).scalars().all()
+    _window = (
+        _alert_lite_select()
+        .where(Alert.incident_id.is_(None), Alert.false_positive.is_(False), Alert.last_seen >= since)
+        .order_by(Alert.last_seen.asc(), Alert.id.asc())
+        .limit(5000)
     )
-    scanned = len(alerts)
-    matched = [a for a in alerts if rules_mod.evaluate_conditions(rule.conditions, a)]
-    groups: dict[str, list[Alert]] = {}
+    # r15: same rows and order as the original LIMIT-5000 window, but a
+    # conservative SQL prefilter removes rows that provably fail a rule leaf
+    # before they are fetched/evaluated in Python.  Applied *outside* the
+    # limited window so the 5000-row cut-off semantics are unchanged.
+    _bounded = _window.subquery()
+    _sub_model = SimpleNamespace(**{c.name: _bounded.c[c.name] for c in _ALERT_LITE_COLUMNS})
+    _prefilter = rules_mod.sql_prefilter(rule.conditions, _sub_model)
+    if _prefilter is not None:
+        # r17: ``scanned`` reports the whole bounded window (before the
+        # conservative SQL prefilter), including rows that fail the rule.
+        # The prefilter only narrows the candidates fetched for evaluation;
+        # the count uses the same limited subquery, preserving LIMIT 5000.
+        scanned = int(db.scalar(select(func.count()).select_from(_bounded)) or 0)
+        alerts = list(
+            db.execute(
+                select(_bounded)
+                .where(_prefilter)
+                .order_by(_bounded.c.last_seen.asc(), _bounded.c.id.asc())
+            ).all()
+        ) if scanned else []
+    else:
+        alerts = list(db.execute(_window).all())
+        scanned = len(alerts)
+    # r22: compiled closures are equivalent to the default public helpers.
+    # Keep the public calls when a caller/test supplies its own evaluator.
+    if rules_mod.evaluate_conditions is getattr(rules_mod, "_DEFAULT_EVALUATE_CONDITIONS", None):
+        _evaluate = rules_mod.compile_conditions(rule.conditions)
+        matched = [a for a in alerts if _evaluate(a)]
+    else:
+        matched = [a for a in alerts if rules_mod.evaluate_conditions(rule.conditions, a)]
+    groups: dict[str, list[Any]] = {}
+    _group_key = rules_mod.compile_group_key(rule.group_by)
     for a in matched:
-        groups.setdefault(rules_mod.compute_group_key(rule, a), []).append(a)
+        groups.setdefault(_group_key(a), []).append(a)
     window = timedelta(seconds=window_seconds)
     min_alerts = max(1, int(rule.min_alerts or 1))
     created = 0
     linked = 0
     incidents_out: list[Incident] = []
+    merge_index = None
+    if use_existing and groups:
+        all_ts = [_alert_ts(a, now) for a in matched]
+        merge_index = _prefetch_merge_incident_index(
+            db, rule, groups.keys(),
+            earliest=(min(all_ts) - window) if all_ts else None,
+            latest=(max(all_ts) + window) if all_ts else None,
+        )
 
     for group_key, items in groups.items():
+        # r20: a group below the rule threshold cannot promote anything.  If
+        # the merge index has no open incident for it either, none of its
+        # clusters can write; skip sorting/scanning the common noise case.
+        if len(items) < min_alerts and not (merge_index or {}).get(group_key):
+            continue
         items.sort(key=lambda a: (_alert_ts(a, now), a.id))
         n = len(items)
         idx = 0
         while idx < n:
             start_ts = _alert_ts(items[idx], now)
-            cluster: list[Alert] = []
+            cluster: list[Any] = []
             j = idx
             while j < n and (_alert_ts(items[j], now) - start_ts) <= window:
                 cluster.append(items[j])
@@ -1907,18 +2162,29 @@ def _correlate_rule(
             if not cluster:
                 idx = j
                 continue
-            label = rules_mod.group_label(rule, cluster[0])
             end_ts = _alert_ts(cluster[-1], now)
-            target = _find_merge_incident(db, rule, group_key, start_ts, end_ts, window) if use_existing else None
+            target = (
+                _match_merge_incident(merge_index.get(group_key, []), start_ts, end_ts, window)
+                if merge_index is not None else None
+            )
             if len(cluster) < min_alerts:
                 # Below the rule threshold, but a later alert in the same group
                 # can still belong to an existing open incident within its window.
                 if target is None:
                     idx = j
                     continue
-                label = rules_mod.group_label(rule, cluster[0])
+            label = rules_mod.group_label(rule, cluster[0])
+            # Only clusters that are actually written (linked or promoted to a
+            # new incident) need full ORM rows (evidence/note for MITRE
+            # resolution and mutable incident_id/updated_at).  One bulk read by
+            # primary key per such cluster; the scan above never hydrates them.
+            orm_by_id = _load_alert_orms(db, [int(a.id) for a in cluster])
+            orm_cluster = [orm_by_id[int(a.id)] for a in cluster if int(a.id) in orm_by_id]
+            if not orm_cluster:
+                idx = j
+                continue
             if target is not None:
-                for a in cluster:
+                for a in orm_cluster:
                     a.incident_id = target.id
                     a.updated_at = now
                     _add_timeline(
@@ -1926,16 +2192,23 @@ def _correlate_rule(
                         actor="system", ref_type="alert", ref_id=str(a.id),
                         detail={"alert_id": a.id, "alert_uid": a.alert_uid, "severity": a.severity, "rule_id": rule.id},
                         event_time=_alert_ts(a, now),
+                        flush=False,
                     )
                 db.flush()
                 _recompute_incident(db, target)
                 publish_after_commit(db, "incident.updated", _incident_event_payload(target))
-                linked += len(cluster)
+                linked += len(orm_cluster)
                 incidents_out.append(target)
             else:
-                inc = _create_correlated_incident(db, rule, cluster, group_key, label, now)
+                inc = _create_correlated_incident(db, rule, orm_cluster, group_key, label, now)
+                if merge_index is not None:
+                    # Flush assigned the new id. Keep the same newest-first
+                    # order as the prefetch without issuing another query.
+                    pending = merge_index.setdefault(group_key, [])
+                    pending.append(inc)
+                    pending.sort(key=lambda item: item.id or 0, reverse=True)
                 created += 1
-                linked += len(cluster)
+                linked += len(orm_cluster)
                 incidents_out.append(inc)
             idx = j
     return {"scanned": scanned, "matched": len(matched), "created": created, "linked": linked, "incidents": incidents_out}
@@ -1982,24 +2255,28 @@ def handle_alert_event(event: dict[str, Any]) -> None:
         if alert_id is None:
             return
         with session_scope() as db:
-            alert = db.get(Alert, int(alert_id))
+            alert = db.execute(_alert_lite_select(int(alert_id))).first()
             if alert is None or alert.incident_id is not None or alert.false_positive:
                 return
+            rule_rows = db.execute(
+                select(CorrelationRule.id, CorrelationRule.conditions)
+                .where(CorrelationRule.enabled.is_(True))
+                .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
+            ).all()
+            # r22: a rule whose conditions already fail on the alert snapshot
+            # cannot start correlation. The selected rule is still re-read and
+            # re-evaluated inside its own write session below.
             rule_ids = [
-                int(rid)
-                for rid in db.execute(
-                    select(CorrelationRule.id)
-                    .where(CorrelationRule.enabled.is_(True))
-                    .order_by(CorrelationRule.priority.asc(), CorrelationRule.id.asc())
-                ).scalars().all()
+                int(rid) for rid, conditions in rule_rows
+                if rules_mod.evaluate_conditions(conditions, alert)
             ]
         # t18: one short write transaction per rule.  Previously a rule that
-        # linked alerts kept the SQLite write lock until every later rule had
-        # finished, delaying live-capture flushes behind a long transaction.
+        # linked alerts held one transaction open until every later rule had
+        # finished, delaying writers behind a long transaction.
         for rule_id in rule_ids:
             try:
                 with session_scope() as db:
-                    alert = db.get(Alert, int(alert_id))
+                    alert = db.execute(_alert_lite_select(int(alert_id))).first()
                     if alert is None or alert.incident_id is not None or alert.false_positive:
                         return
                     rule = db.get(CorrelationRule, rule_id)

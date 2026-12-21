@@ -36,7 +36,11 @@ def _configure_env(args: argparse.Namespace) -> Path:
     data_dir.mkdir(parents=True, exist_ok=True)
     # Environment must be set before app.core.config is imported.
     os.environ["NDR_DATA_DIR"] = str(data_dir)
-    os.environ["DATABASE_URL"] = f"sqlite:///{(data_dir / 'ndr.db').as_posix()}"
+    if not (os.environ.get("DATABASE_URL") or os.environ.get("NDR_DATABASE_URL")):
+        raise SystemExit(
+            "DATABASE_URL / NDR_DATABASE_URL must point to PostgreSQL, e.g. "
+            "postgresql+psycopg://user@127.0.0.1:5432/sulan_ndr"
+        )
     os.environ["NDR_DEMO_MODE"] = "true"
     # The script invokes run_demo_seeds() itself inside the app lifespan; keep the
     # startup hook from running a second pass.

@@ -20,7 +20,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Integer, and_, bindparam, case, cast, func, literal, or_, select, text, union_all
+from sqlalchemy import Integer, String, and_, bindparam, case, cast, func, literal, or_, select, text, union_all
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -202,13 +202,14 @@ def _bucket_sql_expr(db: Session, column: Any, win: dict[str, Any], n: int) -> A
     dialect = db.get_bind().dialect.name
     step = int(win["step"])
     try:
-        if dialect == "sqlite":
-            epoch = cast(cast(func.strftime("%s", column), Integer) - int(win["start"].timestamp()), Integer)
-        elif dialect in ("postgresql", "postgres"):
-            epoch = cast(func.floor(func.extract("epoch", column) - int(win["start"].timestamp())), Integer)
-        else:
+        if dialect not in ("postgresql", "postgres"):
             return None
-        return cast(epoch / step, Integer).label("bucket")
+        # t31: PostgreSQL CAST(numeric AS integer) rounds to nearest instead of
+        # truncating like SQLite.  Dividing first and flooring gives the same
+        # [start + i*step, start + (i+1)*step) bucket boundaries as the Python
+        # _bucket_index fallback; rounding could push the last rows into bucket n.
+        epoch = func.extract("epoch", column) - int(win["start"].timestamp())
+        return cast(func.floor(epoch / float(step)), Integer).label("bucket")
     except Exception:
         logger.debug("SQL bucket expression unavailable", exc_info=True)
         return None
@@ -376,8 +377,16 @@ def _db_stamp(db: Session) -> str:
     )
     # One UNION ALL statement instead of eight round-trips. Each branch uses
     # index-backed MAX() lookups, and the literal ordinal keeps results stable.
+    # PostgreSQL requires every UNION branch to share column types; the
+    # tables mix integer / probe_id string primary keys and timestamp types.
+    # Cast AFTER max() (a pre-cast textual max would order ids lexically) so
+    # the stamp stays an exact max-pk + max-time fingerprint on PG.
     branches = [
-        select(literal(idx), func.max(pk_col), func.max(col)).select_from(model)
+        select(
+            literal(idx),
+            cast(func.max(pk_col), String),
+            cast(func.max(col), String),
+        ).select_from(model)
         for idx, (model, pk_col, col) in enumerate(pairs)
     ]
     try:
@@ -427,14 +436,14 @@ def _cache_key(endpoint: str, params: dict[str, Any], stamp: str) -> str:
 SNAPSHOT_ENDPOINTS = ("traffic", "geo", "topology")
 
 # Forced covering-index aggregation for the two grouped Flow scans (t17).
-# The SQLite query planner otherwise picks ix_flows_src_dst for the geo
-# GROUP BY on the 7M-flow host (hundreds of thousands of random table
-# lookups, >250s).  SQLAlchemy with_hint() is a no-op on SQLite, so these
-# two statements are parameterised text SQL; callers fall back to the ORM
+# The query planner otherwise picks ix_flows_src_dst for the geo GROUP BY on
+# the 7M-flow host (hundreds of thousands of random table lookups, >250s).
+# PostgreSQL cannot take a table hint without an extension, so these two
+# statements are parameterised text SQL; callers fall back to the ORM
 # statement when an older database lacks the index.
 _GEO_FLOW_SQL = text(
     "SELECT src_ip, dst_ip, COALESCE(SUM(bytes_total), 0), COUNT(id) "
-    "FROM flows INDEXED BY ix_flows_geo_cover "
+    "FROM flows "
     "WHERE start_time >= :start AND start_time < :end "
     "GROUP BY src_ip, dst_ip"
 ).bindparams(
@@ -446,7 +455,7 @@ _TOPOLOGY_FLOW_SQL = text(
     "SELECT src_ip, dst_ip, protocol, app_protocol, direction, "
     "COALESCE(SUM(bytes_total), 0), COALESCE(SUM(packets_total), 0), COUNT(id), "
     "COALESCE(SUM(alert_count), 0), MIN(start_time), MIN(id) "
-    "FROM flows INDEXED BY ix_flows_topology_cover "
+    "FROM flows "
     "WHERE start_time >= :start AND start_time < :end "
     "GROUP BY src_ip, dst_ip, protocol, app_protocol, direction"
 ).bindparams(
@@ -463,7 +472,7 @@ _TOPOLOGY_FLOW_SQL = text(
 _TRAFFIC_FLOW_SQL = text(
     "SELECT id, src_ip, dst_ip, dst_port, protocol, app_protocol, direction, "
     "bytes_total, packets_total, start_time, src_asset_id, dst_asset_id "
-    "FROM flows NOT INDEXED "
+    "FROM flows "
     "WHERE start_time >= :start AND start_time < :end"
 ).bindparams(
     bindparam("start", type_=Flow.start_time.type),
@@ -478,8 +487,8 @@ def _traffic_bound_sql(sql: str):
     )
 
 
-_TRAFFIC_WINDOW = "FROM flows INDEXED BY ix_flows_traffic_cover WHERE start_time >= :start AND start_time < :end"
-# t21 pushdown: the eight traffic dimensions each aggregate in SQLite using
+_TRAFFIC_WINDOW = "FROM flows WHERE start_time >= :start AND start_time < :end"
+# t21 pushdown: the eight traffic dimensions each aggregate in SQL using
 # ix_flows_traffic_cover.  A Python pass over 5M rows held the GIL/allocated
 # conversation dictionaries and took ~141s; the same output via SQL takes
 # ~58s on the synthetic 7M DB.  Ordering below preserves the prior Python
@@ -522,11 +531,13 @@ _TRAFFIC_AGG_SQL = {
         + " AND src_asset_id IS NOT NULL UNION ALL SELECT dst_asset_id AS aid, 0 AS bo, bytes_total AS bi, "
         + "CASE WHEN src_asset_id IS NULL OR src_asset_id != dst_asset_id THEN 1 ELSE 0 END AS fc "
         + _TRAFFIC_WINDOW + " AND dst_asset_id IS NOT NULL"
-        + ") GROUP BY aid ORDER BY bytes_out + bytes_in DESC, aid ASC LIMIT 10"
+        # PostgreSQL only allows a bare output alias in ORDER BY, not inside an
+        # expression, so repeat the aggregate expression instead of bytes_out+bytes_in.
+        + ") GROUP BY aid ORDER BY COALESCE(SUM(bo), 0) + COALESCE(SUM(bi), 0) DESC, aid ASC LIMIT 10"
     ),
 }
 _TRAFFIC_TIMELINE_SQL = _traffic_bound_sql(
-    "SELECT CAST((CAST(strftime('%s', start_time) AS INTEGER) - :start_epoch) / :bucket_step AS INTEGER) AS bucket, "
+    "SELECT CAST((CAST(EXTRACT(EPOCH FROM start_time) AS BIGINT) - :start_epoch) / :bucket_step AS INTEGER) AS bucket, "
     "COALESCE(SUM(bytes_total), 0), COALESCE(SUM(packets_total), 0), COUNT(*) "
     + _TRAFFIC_WINDOW + " GROUP BY bucket ORDER BY bucket"
 ).bindparams(bindparam("start_epoch", type_=Integer), bindparam("bucket_step", type_=Integer))
@@ -613,6 +624,48 @@ def _snapshot_placeholder(endpoint: str, win: dict[str, Any], params: dict[str, 
     return payload
 
 
+def _snapshot_build_window(win: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a named rolling window at build time, not request/closure time.
+
+    A persisted snapshot must not refresh yesterday's [start, end): each
+    rebuild anchors the named window to the moment that rebuild actually
+    starts.  Realtime/custom windows keep their explicit boundaries.
+    """
+    name = win.get("window")
+    if not win.get("realtime") and name in WINDOW_SECONDS:
+        return resolve_window(name)
+    return win
+
+
+def _geo_is_degraded(geo_source: str, public_ips: int, unmatched_public: int) -> bool:
+    matched_public = max(0, public_ips - unmatched_public)
+    return geo_source == "none" or (public_ips > 0 and matched_public == 0)
+
+
+def _snapshot_response(key: str, entry: dict[str, Any], rebuild: Any, endpoint: str) -> dict[str, Any]:
+    """Decorate a stored payload with its real age/freshness budget."""
+    now = time.time()
+    computed_at = float(entry.get("computed_at") or 0.0)
+    age = max(0.0, now - computed_at)
+    duration_ms = max(0.0, float(entry.get("duration_ms") or 0.0))
+    fresh_for = long_snapshots.freshness_for(key, duration_ms / 1000.0)
+    payload = copy.deepcopy(entry["payload"])
+    payload["snapshot_age_ms"] = int(age * 1000)
+    payload["build_duration_ms"] = int(round(duration_ms))
+    payload["fresh_for_ms"] = int(round(fresh_for * 1000))
+    if fresh_for <= 0 or age > fresh_for:
+        payload["snapshot_stale"] = True
+        long_snapshots.request_refresh(key, rebuild, endpoint=endpoint)
+    else:
+        payload.pop("snapshot_stale", None)
+    # Even a fresh hit registers the refresher: the scheduler then starts the
+    # next build before this entry's freshness budget expires.
+    long_snapshots.register_refresh(
+        key, rebuild, endpoint=endpoint, computed_at=computed_at, duration_ms=duration_ms
+    )
+    return payload
+
+
 def _cached_long(endpoint: str, params: dict[str, Any], rebuild: Any, placeholder: Any) -> Any:
     """Serve the latest long-window snapshot; refresh it in the background.
 
@@ -624,25 +677,16 @@ def _cached_long(endpoint: str, params: dict[str, Any], rebuild: Any, placeholde
       degraded computing placeholder.
     """
     key = _snapshot_key(endpoint, params)
-    ttl = long_snapshots.snapshot_ttl()
     entry = long_snapshots.load(key)
     if entry is not None:
-        age = max(0.0, time.time() - float(entry.get("computed_at") or 0.0))
-        payload = copy.deepcopy(entry["payload"])
-        payload["snapshot_age_ms"] = int(age * 1000)
-        if age > ttl:
-            payload["snapshot_stale"] = True
-            long_snapshots.request_refresh(key, rebuild, endpoint=endpoint)
-        return payload
+        return _snapshot_response(key, entry, rebuild, endpoint)
     event = long_snapshots.request_refresh(key, rebuild, endpoint=endpoint)
+    long_snapshots.register_refresh(key, rebuild, endpoint=endpoint)
     if event is not None:
         event.wait(timeout=long_snapshots.snapshot_wait())
     entry = long_snapshots.load(key)
     if entry is not None:
-        payload = copy.deepcopy(entry["payload"])
-        age = max(0.0, time.time() - float(entry.get("computed_at") or 0.0))
-        payload["snapshot_age_ms"] = int(age * 1000)
-        return payload
+        return _snapshot_response(key, entry, rebuild, endpoint)
     return placeholder()
 
 
@@ -1029,13 +1073,13 @@ def overview(db: Session, *, window: str | None = None, start: str | None = None
 # Traffic
 # ---------------------------------------------------------------------------
 def _traffic_pushdown(dbs: Session, win: dict[str, Any], start_dt: Any, end_dt: Any) -> dict[str, Any] | None:
-    """Aggregate all traffic dimensions in SQLite on ix_flows_traffic_cover (t21).
+    """Aggregate all traffic dimensions in SQL on ix_flows_traffic_cover (t21).
 
-    Returns None for other dialects so the portable streaming Python builder
+    Returns None for unsupported dialects so the portable streaming Python builder
     stays the fallback.  The caller catches OperationalError (for example an
     older DB without the index) and rolls back to that same fallback.
     """
-    if dbs.get_bind() is None or dbs.get_bind().dialect.name != "sqlite":
+    if dbs.get_bind() is None or dbs.get_bind().dialect.name not in ("postgresql", "postgres"):
         return None
     bounds = {"start": start_dt, "end": end_dt}
     buckets = _buckets(win)
@@ -1120,15 +1164,16 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
 
     def build(session: Session | None = None) -> dict[str, Any]:
         dbs = session if session is not None else db
-        start_dt, end_dt = win["start"], win["end"]
+        build_win = _snapshot_build_window(win)
+        start_dt, end_dt = build_win["start"], build_win["end"]
         flow_window = (Flow.start_time >= start_dt, Flow.start_time < end_dt)
-        # t21: SQLite aggregates eight dimensions on ix_flows_traffic_cover
+        # t21: SQL aggregates eight dimensions on ix_flows_traffic_cover
         # (~58s for 5M rows) instead of pulling every row into Python (~141s).
         # The single streaming pass below is still the fallback for other
         # dialects and for older databases missing the covering index.
-        if dbs.get_bind() is not None and dbs.get_bind().dialect.name == "sqlite":
+        if dbs.get_bind() is not None and dbs.get_bind().dialect.name in ("postgresql", "postgres"):
             try:
-                pushed = _traffic_pushdown(dbs, win, start_dt, end_dt)
+                pushed = _traffic_pushdown(dbs, build_win, start_dt, end_dt)
                 if pushed is not None:
                     return pushed
             except OperationalError:
@@ -1164,7 +1209,7 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         port_acc: Counter = Counter()
         asset_acc: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])
 
-        buckets = _buckets(win)
+        buckets = _buckets(build_win)
         n = len(buckets)
         bucket_bytes = [0] * n
         bucket_packets = [0] * n
@@ -1198,7 +1243,7 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
             row_started = r.start_time
             if isinstance(row_started, str):
                 row_started = datetime.fromisoformat(row_started)
-            idx = _bucket_index(row_started, win, n)
+            idx = _bucket_index(row_started, build_win, n)
             if idx is not None:
                 bucket_bytes[idx] += b
                 bucket_packets[idx] += p
@@ -1273,7 +1318,7 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
             "top_ports": top_ports,
             "degraded": False,
         }
-        result.update(_window_meta(win))
+        result.update(_window_meta(build_win))
         return result
 
     return _cached(
@@ -1286,7 +1331,6 @@ def traffic(db: Session, *, window: str | None = None, start: str | None = None,
         placeholder=lambda: _snapshot_placeholder("traffic", win, params),
     )
 
-
 # ---------------------------------------------------------------------------
 # Threats
 # ---------------------------------------------------------------------------
@@ -1297,27 +1341,21 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
     def build() -> dict[str, Any]:
         start_dt, end_dt = win["start"], win["end"]
         now_dt = utcnow()
-        # One raw pass over the window keeps SQLite page latency low. Fourteen
-        # grouped subqueries benchmark ~2.2x slower here (repeated table scans
-        # and temporary sorts); see src/docs/PERFORMANCE.md before changing.
         alert_rows = _alert_rows(db, win)
         alerts_total = len(alert_rows)
-        alerts_open = 0
-        alerts_critical = 0
-        alerts_high = 0
-        fp_count = 0
-        resolved_durations: list[float] = []
-        for r in alert_rows:
-            if r.status in OPEN_ALERT_STATUSES:
-                alerts_open += 1
-            if r.severity == "critical":
-                alerts_critical += 1
-            elif r.severity == "high":
-                alerts_high += 1
-            if r.false_positive or r.status == "false_positive":
-                fp_count += 1
-            if r.status == "resolved" and r.resolved_at is not None and r.first_seen is not None:
-                resolved_durations.append((ensure_utc(r.resolved_at) - ensure_utc(r.first_seen)).total_seconds())
+        alerts_open = sum(1 for r in alert_rows if r.status in OPEN_ALERT_STATUSES)
+        alerts_critical = sum(1 for r in alert_rows if r.severity == "critical")
+        alerts_high = sum(1 for r in alert_rows if r.severity == "high")
+        fp_count = sum(
+            1
+            for r in alert_rows
+            if r.false_positive or r.status == "false_positive"
+        )
+        resolved_durations = [
+            (ensure_utc(r.resolved_at) - ensure_utc(r.first_seen)).total_seconds()
+            for r in alert_rows
+            if r.resolved_at is not None and r.first_seen is not None and r.status == "resolved"
+        ]
         mttr = _f(sum(resolved_durations) / len(resolved_durations), 1) if resolved_durations else None
 
         new_24h = int(
@@ -1328,13 +1366,12 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
             )
             or 0
         )
-        inc_window = (Incident.last_seen >= start_dt, Incident.last_seen < end_dt)
-        inc_counts: Counter = Counter()
-        for status, count in db.execute(
-            select(Incident.status, func.count(Incident.id)).where(*inc_window).group_by(Incident.status)
-        ).all():
-            inc_counts[status] += int(count or 0)
-        active_incidents = sum(c for s, c in inc_counts.items() if s in ACTIVE_INCIDENT_STATUSES)
+        inc_rows = db.execute(
+            select(Incident.last_seen, Incident.status).where(
+                Incident.last_seen >= start_dt, Incident.last_seen < end_dt
+            )
+        ).all()
+        active_incidents = sum(1 for r in inc_rows if r.status in ACTIVE_INCIDENT_STATUSES)
         ioc_hits = int(
             db.scalar(
                 select(func.coalesce(func.sum(Ioc.hit_count), 0)).where(Ioc.is_active.is_(True))
@@ -1360,24 +1397,40 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
             {"bucket": to_iso(buckets[i]), "count": tl_count[i], "critical": tl_crit[i], "high": tl_high[i]}
             for i in range(n)
         ]
-        severity_counts = Counter((r.severity or "info") for r in alert_rows)
-        source_counts: Counter = Counter()
-        engine_counts: Counter = Counter()
+
+        # distributions
+        source_counts = Counter((r.source or "unknown") for r in alert_rows)
+        source_distribution = [{"source": s, "count": c} for s, c in source_counts.most_common()]
+        engine_counts = Counter((r.engine or "unknown") for r in alert_rows)
+        engine_distribution = [{"engine": s, "count": c} for s, c in engine_counts.most_common()]
+
         type_acc: dict[str, list[Any]] = {}
+        for r in alert_rows:
+            key = r.alert_type or "unknown"
+            entry = type_acc.setdefault(key, [0, None])
+            entry[0] += 1
+            entry[1] = _max_severity([entry[1], r.severity])
+        attack_type_top = [
+            {"attack_type": k, "count": v[0], "severity": v[1]}
+            for k, v in sorted(type_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
+        ]
+
         mitre_acc: Counter = Counter()
-        phase_acc: Counter = Counter()
+        for r in alert_rows:
+            if r.mitre_tactic:
+                mitre_acc[(r.mitre_tactic, r.mitre_technique or None)] += 1
+        mitre_distribution = [
+            {"tactic": k[0], "technique": k[1], "count": c} for k, c in mitre_acc.most_common(20)
+        ]
+
+        phase_acc = Counter(r.kill_chain_phase for r in alert_rows if r.kill_chain_phase)
+        kill_chain_distribution = [
+            {"phase": p, "count": c} for p, c in phase_acc.most_common()
+        ]
+
         src_acc: dict[str, list[Any]] = {}
         dst_acc: dict[str, list[Any]] = {}
         for r in alert_rows:
-            source_counts[r.source or "unknown"] += 1
-            engine_counts[r.engine or "unknown"] += 1
-            entry = type_acc.setdefault(r.alert_type or "unknown", [0, None])
-            entry[0] += 1
-            entry[1] = _max_severity([entry[1], r.severity])
-            if r.mitre_tactic:
-                mitre_acc[(r.mitre_tactic, r.mitre_technique or None)] += 1
-            if r.kill_chain_phase:
-                phase_acc[r.kill_chain_phase] += 1
             if r.src_ip:
                 entry = src_acc.setdefault(r.src_ip, [0, None])
                 entry[0] += 1
@@ -1386,28 +1439,14 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
                 entry = dst_acc.setdefault(r.dst_ip, [0, None])
                 entry[0] += 1
                 entry[1] = _max_severity([entry[1], r.severity])
-        source_distribution = [{"source": s, "count": c} for s, c in source_counts.most_common()]
-        engine_distribution = [{"engine": s, "count": c} for s, c in engine_counts.most_common()]
-        attack_type_top = [
-            {"attack_type": k, "count": v[0], "severity": v[1]}
-            for k, v in sorted(type_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
-        ]
-        mitre_distribution = [
-            {"tactic": k[0], "technique": k[1], "count": c} for k, c in mitre_acc.most_common(20)
-        ]
-        kill_chain_distribution = [
-            {"phase": p, "count": c} for p, c in phase_acc.most_common()
-        ]
         top_attackers = [
             {"ip": ip, "count": v[0], "max_severity": v[1]}
             for ip, v in sorted(src_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
         ]
         target_items = sorted(dst_acc.items(), key=lambda kv: (-kv[1][0], kv[0]))[:10]
-        asset_map: dict[str, Any] = {}
+        asset_map: dict[str, Asset] = {}
         if target_items:
-            for a in db.execute(
-                select(Asset.id, Asset.ip, Asset.hostname).where(Asset.ip.in_([ip for ip, _ in target_items]))
-            ).all():
+            for a in db.scalars(select(Asset).where(Asset.ip.in_([ip for ip, _ in target_items]))).all():
                 asset_map[a.ip] = a
         top_targets = []
         for ip, v in target_items:
@@ -1435,9 +1474,7 @@ def threats(db: Session, *, window: str | None = None, start: str | None = None,
                 "ioc_hits": ioc_hits,
             },
             "timeline": timeline,
-            "severity_distribution": [
-                {"severity": s, "count": int(severity_counts.get(s, 0))} for s in ALL_SEVERITIES
-            ],
+            "severity_distribution": _severity_distribution(alert_rows),
             "source_distribution": source_distribution,
             "engine_distribution": engine_distribution,
             "attack_type_top": attack_type_top,
@@ -1483,7 +1520,8 @@ def topology(
 
     def build(session: Session | None = None) -> dict[str, Any]:
         dbs = session if session is not None else db
-        start_dt, end_dt = win["start"], win["end"]
+        build_win = _snapshot_build_window(win)
+        start_dt, end_dt = build_win["start"], build_win["end"]
         # Group protocol/app/direction in SQL. For each (src,dst) pair we only
         # need sums plus small label histograms, not every raw flow record.
         grouped_stmt = (
@@ -1495,8 +1533,6 @@ def topology(
                 func.coalesce(func.sum(Flow.packets_total), 0),
                 func.count(Flow.id),
                 func.coalesce(func.sum(Flow.alert_count), 0),
-                # Earliest raw event orders tie labels/counters exactly like the
-                # former first-seen raw scan (group rows arrive in key order).
                 func.min(Flow.start_time), func.min(Flow.id),
             ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
             .group_by(Flow.src_ip, Flow.dst_ip, Flow.protocol, Flow.app_protocol, Flow.direction)
@@ -1508,62 +1544,22 @@ def topology(
             # Older database without the covering index: plain ORM statement.
             dbs.rollback()
             grouped = dbs.execute(grouped_stmt).all()
+        # t27: two lean passes over the grouped rows.  The former single pass
+        # kept Counters/first-event maps for every observed IP pair (hundreds of
+        # thousands on the production host, >1GB Python heap) even though only
+        # pairs between the top N nodes can appear in the response.  Rank nodes
+        # first, then aggregate label histograms for the kept pairs only.
         ip_bytes: dict[str, int] = defaultdict(int)
         ip_flows: dict[str, int] = defaultdict(int)
-        pairs: dict[tuple[str, str], dict[str, Any]] = {}
-        for src_ip, dst_ip, protocol, app_protocol, direction, b, p, flow_count, alert_total, first_seen, first_id in grouped:
+        for src_ip, dst_ip, _protocol, _app, _direction, b, _p, flow_count, _al, _fs, _fid in grouped:
             if not src_ip or not dst_ip:
                 continue
             b = int(b or 0)
-            p = int(p or 0)
             fc = int(flow_count or 0)
-            if isinstance(first_seen, str):
-                first_seen = datetime.fromisoformat(first_seen)
-            first_key = (first_seen.isoformat() if first_seen is not None else "", int(first_id or 0))
             ip_bytes[src_ip] += b
             ip_bytes[dst_ip] += b
             ip_flows[src_ip] += fc
             ip_flows[dst_ip] += fc
-            acc = pairs.get((src_ip, dst_ip))
-            if acc is None:
-                acc = {
-                    "bytes": 0,
-                    "packets": 0,
-                    "flows": 0,
-                    "alert_count": 0,
-                    "app": Counter(),
-                    "proto": Counter(),
-                    "dir": Counter(),
-                    "app_first": {},
-                    "proto_first": {},
-                    "dir_first": {},
-                    "first": first_key,
-                }
-                pairs[(src_ip, dst_ip)] = acc
-            if first_key < acc["first"]:
-                acc["first"] = first_key
-            acc["bytes"] += b
-            acc["packets"] += p
-            acc["flows"] += fc
-            acc["alert_count"] += int(alert_total or 0)
-            if app_protocol:
-                acc["app"][app_protocol] += fc
-                if app_protocol not in acc["app_first"] or first_key < acc["app_first"][app_protocol]:
-                    acc["app_first"][app_protocol] = first_key
-            if protocol:
-                acc["proto"][protocol] += fc
-                if protocol not in acc["proto_first"] or first_key < acc["proto_first"][protocol]:
-                    acc["proto_first"][protocol] = first_key
-            if direction:
-                acc["dir"][direction] += fc
-                if direction not in acc["dir_first"] or first_key < acc["dir_first"][direction]:
-                    acc["dir_first"][direction] = first_key
-        # Counter.most_common() breaks equal counts by insertion order. Rebuild
-        # each histogram in earliest-event order, since SQL groups arrive sorted.
-        for acc in pairs.values():
-            for dim in ("app", "proto", "dir"):
-                first = acc[dim + "_first"]
-                acc[dim] = Counter({key: acc[dim][key] for key in sorted(first, key=first.get)})
 
         asset_rows = dbs.execute(
             select(
@@ -1660,9 +1656,56 @@ def topology(
         nodes = all_nodes[:limit_i]
         kept = {n["id"] for n in nodes}
 
+        pairs: dict[tuple[str, str], dict[str, Any]] = {}
+        for src_ip, dst_ip, protocol, app_protocol, direction, b, p, flow_count, alert_total, first_seen, first_id in grouped:
+            if not src_ip or not dst_ip:
+                continue
+            src_id = node_id_for(src_ip)
+            dst_id = node_id_for(dst_ip)
+            if src_id == dst_id or src_id not in kept or dst_id not in kept:
+                continue
+            b = int(b or 0)
+            p = int(p or 0)
+            fc = int(flow_count or 0)
+            if isinstance(first_seen, str):
+                first_seen = datetime.fromisoformat(first_seen)
+            first_key = (first_seen.isoformat() if first_seen is not None else "", int(first_id or 0))
+            acc = pairs.get((src_ip, dst_ip))
+            if acc is None:
+                acc = {
+                    "bytes": 0, "packets": 0, "flows": 0, "alert_count": 0,
+                    "app": Counter(), "proto": Counter(), "dir": Counter(),
+                    "app_first": {}, "proto_first": {}, "dir_first": {},
+                    "first": first_key,
+                }
+                pairs[(src_ip, dst_ip)] = acc
+            if first_key < acc["first"]:
+                acc["first"] = first_key
+            acc["bytes"] += b
+            acc["packets"] += p
+            acc["flows"] += fc
+            acc["alert_count"] += int(alert_total or 0)
+            if app_protocol:
+                acc["app"][app_protocol] += fc
+                if app_protocol not in acc["app_first"] or first_key < acc["app_first"][app_protocol]:
+                    acc["app_first"][app_protocol] = first_key
+            if protocol:
+                acc["proto"][protocol] += fc
+                if protocol not in acc["proto_first"] or first_key < acc["proto_first"][protocol]:
+                    acc["proto_first"][protocol] = first_key
+            if direction:
+                acc["dir"][direction] += fc
+                if direction not in acc["dir_first"] or first_key < acc["dir_first"][direction]:
+                    acc["dir_first"][direction] = first_key
+        # Counter.most_common() breaks equal counts by insertion order. Rebuild
+        # each histogram in earliest-event order, since SQL groups arrive sorted.
+        for acc in pairs.values():
+            for dim in ("app", "proto", "dir"):
+                first = acc[dim + "_first"]
+                acc[dim] = Counter({key: acc[dim][key] for key in sorted(first, key=first.get)})
+
         edge_acc: dict[tuple[str, str], dict[str, Any]] = {}
-        # Merge pairs in first-event order as Counter.update preserves the first
-        # insertion position of a label on equal counts.
+        # Merge pairs in first-event order, matching the former raw scan order.
         for (src_ip, dst_ip), acc in sorted(pairs.items(), key=lambda item: item[1]["first"]):
             src_id = node_id_for(src_ip)
             dst_id = node_id_for(dst_ip)
@@ -1725,7 +1768,7 @@ def topology(
                 "edge_count": len(edges_all),
             },
         }
-        result.update(_window_meta(win))
+        result.update(_window_meta(build_win))
         return result
 
     return _cached(
@@ -1754,7 +1797,8 @@ def geo(
 
     def build(session: Session | None = None) -> dict[str, Any]:
         dbs = session if session is not None else db
-        start_dt, end_dt = win["start"], win["end"]
+        build_win = _snapshot_build_window(win)
+        start_dt, end_dt = build_win["start"], build_win["end"]
         # Aggregate in SQL instead of pulling every Flow/Alert row into Python:
         # the 7d/30d window can contain millions of flows and the page is on
         # the hot path of every screen refresh.
@@ -2061,7 +2105,9 @@ def geo(
             geo_source = "demo_seed"
         else:
             geo_source = "none"
-        degraded = geo_source == "none" or unmatched_public > 0
+        # A handful of unmatched public addresses must not brand the entire
+        # map degraded while hundreds of thousands of addresses geolocate.
+        degraded = _geo_is_degraded(geo_source, public_ips, unmatched_public)
         try:
             geoip_dataset = geoip.dataset_summary()
         except Exception:  # pragma: no cover - defensive
@@ -2083,7 +2129,7 @@ def geo(
             "public_ip_count": public_ips,
             "unmatched_public": unmatched_public,
         }
-        result.update(_window_meta(win))
+        result.update(_window_meta(build_win))
         return result
 
     return _cached(
@@ -2168,13 +2214,13 @@ def attack_chains(
         rows = db.execute(
             stmt.order_by(AttackChain.generated_at.desc(), AttackChain.id.desc()).limit(limit_i)
         ).all()
+        # t27: load nodes/edges for every listed chain in two batched queries
+        # instead of two queries per chain (N+1 on a page capped at 50 chains).
         chain_ids = [chain.id for chain, _inc in rows]
-        nodes_by_chain: dict[int, list[AttackChainNode]] = {cid: [] for cid in chain_ids}
-        edges_by_chain: dict[int, list[AttackChainEdge]] = {cid: [] for cid in chain_ids}
+        nodes_by_chain: dict[int, list[Any]] = {}
+        edges_by_chain: dict[int, list[Any]] = {}
         if chain_ids:
-            # Batch children for every returned chain: two queries total instead
-            # of two per chain (N+1), while preserving each chain's node/edge order.
-            batch_nodes = db.scalars(
+            for node in db.scalars(
                 select(AttackChainNode)
                 .where(AttackChainNode.chain_id.in_(chain_ids))
                 .order_by(
@@ -2182,20 +2228,18 @@ def attack_chains(
                     AttackChainNode.order_index.asc(),
                     AttackChainNode.id.asc(),
                 )
-            ).all()
-            for node in batch_nodes:
-                nodes_by_chain[int(node.chain_id)].append(node)
-            batch_edges = db.scalars(
+            ).all():
+                nodes_by_chain.setdefault(node.chain_id, []).append(node)
+            for edge in db.scalars(
                 select(AttackChainEdge)
                 .where(AttackChainEdge.chain_id.in_(chain_ids))
                 .order_by(AttackChainEdge.chain_id.asc(), AttackChainEdge.id.asc())
-            ).all()
-            for edge in batch_edges:
-                edges_by_chain[int(edge.chain_id)].append(edge)
+            ).all():
+                edges_by_chain.setdefault(edge.chain_id, []).append(edge)
         items: list[dict[str, Any]] = []
         for chain, inc in rows:
-            nodes = nodes_by_chain.get(int(chain.id), [])
-            edges = edges_by_chain.get(int(chain.id), [])
+            nodes = nodes_by_chain.get(chain.id, [])
+            edges = edges_by_chain.get(chain.id, [])
             phase_counts = Counter(
                 n.phase for n in nodes if n.phase and n.phase != "unknown"
             )
@@ -2262,61 +2306,79 @@ def _realtime_traffic_stats(
     db: Session, start_dt: Any, end_dt: Any
 ) -> tuple[int, int, int, Any]:
     """Aggregate flows started inside [start_dt, end_dt) plus latest flow time."""
-    # Single statement: the window aggregate plus a scalar MAX(start_time)
-    # (answered from ix_flows_start_time without scanning the table).
-    latest_flow_at = select(func.max(Flow.start_time)).scalar_subquery()
     row = db.execute(
         select(
             func.count(Flow.id),
             func.coalesce(func.sum(Flow.bytes_total), 0),
             func.coalesce(func.sum(Flow.packets_total), 0),
-            latest_flow_at,
         ).where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
     ).one()
     flows = int(row[0] or 0)
     bytes_total = int(row[1] or 0)
     packets_total = int(row[2] or 0)
-    return flows, bytes_total, packets_total, row[3]
+    latest_flow_at = db.scalar(select(func.max(Flow.start_time)))
+    return flows, bytes_total, packets_total, latest_flow_at
 
 
 def _realtime_threat_stats(
     db: Session, start_dt: Any, end_dt: Any
 ) -> tuple[dict[str, int], Any]:
     """Threat counters: new-in-window alerts/incidents and current active state."""
-    # Two conditional aggregates replace the old six statements: one scan of
-    # alerts for window/current counters + MAX, one scan of incidents.
-    in_window = and_(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+    # t27: two aggregate statements (one per table) instead of six COUNT/MAX
+    # round trips on every realtime poll; conditional counts use CASE so the
+    # same scan serves the window counters and the current open-state counters.
+    window = and_(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
     alert_row = db.execute(
         select(
-            func.coalesce(func.sum(case((in_window, 1), else_=0)), 0),
-            func.coalesce(func.sum(case((and_(in_window, Alert.severity == "critical"), 1), else_=0)), 0),
-            func.coalesce(func.sum(case((and_(in_window, Alert.severity == "high"), 1), else_=0)), 0),
-            func.coalesce(func.sum(case((and_(Alert.status.in_(OPEN_ALERT_STATUSES), Alert.severity == "critical"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((window, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(window, Alert.severity == "critical"), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((and_(window, Alert.severity == "high"), 1), else_=0)), 0),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(
+                                Alert.status.in_(OPEN_ALERT_STATUSES),
+                                Alert.severity == "critical",
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
             func.max(Alert.first_seen),
         ).select_from(Alert)
     ).one()
-    alerts_new = int(alert_row[0] or 0)
-    alerts_critical_new = int(alert_row[1] or 0)
-    alerts_high_new = int(alert_row[2] or 0)
-    alerts_open_critical = int(alert_row[3] or 0)
-    latest_alert_at = alert_row[4]
     incident_row = db.execute(
         select(
-            func.coalesce(func.sum(case((Incident.status.in_(ACTIVE_INCIDENT_STATUSES), 1), else_=0)), 0),
-            func.coalesce(func.sum(case((and_(Incident.first_seen >= start_dt, Incident.first_seen < end_dt), 1), else_=0)), 0),
+            func.coalesce(
+                func.sum(case((Incident.status.in_(ACTIVE_INCIDENT_STATUSES), 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            and_(Incident.first_seen >= start_dt, Incident.first_seen < end_dt),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
         ).select_from(Incident)
     ).one()
-    incidents_active = int(incident_row[0] or 0)
-    incidents_new = int(incident_row[1] or 0)
     counts = {
-        "alerts_new": alerts_new,
-        "alerts_critical_new": alerts_critical_new,
-        "alerts_high_new": alerts_high_new,
-        "alerts_open_critical": alerts_open_critical,
-        "incidents_active": incidents_active,
-        "incidents_new": incidents_new,
+        "alerts_new": int(alert_row[0] or 0),
+        "alerts_critical_new": int(alert_row[1] or 0),
+        "alerts_high_new": int(alert_row[2] or 0),
+        "alerts_open_critical": int(alert_row[3] or 0),
+        "incidents_active": int(incident_row[0] or 0),
+        "incidents_new": int(incident_row[1] or 0),
     }
-    return counts, latest_alert_at
+    return counts, alert_row[4]
 
 
 def _empty_capture_health(reason: str = "health_error") -> dict[str, Any]:
@@ -2480,9 +2542,8 @@ def realtime_status(db: Session, *, now: Any = None) -> dict[str, Any]:
         },
         "threats": {k: int(v) for k, v in threat_counts.items()},
         "latest_alert_at": to_iso(latest_alert_at) if latest_alert_at is not None else None,
-         "latest_flow_at": to_iso(latest_flow_at) if latest_flow_at is not None else None,
-     }
-
+        "latest_flow_at": to_iso(latest_flow_at) if latest_flow_at is not None else None,
+    }
 
 # ---------------------------------------------------------------------------
 # Startup warm-up (t17)
@@ -2504,7 +2565,17 @@ def warm_long_window_snapshots(windows: tuple[str, ...] = ("24h",)) -> bool:
 
             with SessionLocal() as s:
                 max_id = s.scalar(select(func.max(Flow.id)))
-                return int(max_id or 0) >= long_snapshots.snapshot_min_flows()
+            value = int(max_id or 0)
+            if value < long_snapshots.snapshot_min_flows():
+                return False
+            warm_max = long_snapshots.snapshot_warm_max_flows()
+            if warm_max > 0 and value > warm_max:
+                logger.debug(
+                    "dashboard snapshot warmup skipped: max flow id %s exceeds warm max %s",
+                    value, warm_max,
+                )
+                return False
+            return True
         except Exception:
             logger.debug("dashboard snapshot warm probe failed", exc_info=True)
             return False

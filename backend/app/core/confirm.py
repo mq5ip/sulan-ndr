@@ -193,9 +193,9 @@ def require_confirm_token(
     row.used_at = now
     try:
         # Commit the single-use consumption before writing the independent audit
-        # session: on SQLite the caller holds the write lock until commit, so a
-        # separate-session insert would deadlock until busy timeout. Callers
-        # always consume the token before performing business writes.
+        # session: the caller holds its row locks until commit, so a
+        # separate-session insert could block behind the same transaction.
+        # Callers always consume the token before performing business writes.
         db.commit()
     except Exception:  # pragma: no cover
         db.rollback()

@@ -53,17 +53,43 @@ def _seed_flows(db) -> None:
 
 def _record_statements():
     statements: list[str] = []
+    owner_thread = threading.get_ident()
 
     def listener(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        current = threading.current_thread()
+        # The traffic 24h first-build assertion intentionally observes SQL
+        # executed by the freshly requested snapshot worker, not just the
+        # requesting test thread. Allow only that snapshot worker; exclude
+        # global warm/scheduler/event-bus threads.
+        if current.ident != owner_thread and current.name != "ndr-dash-snapshot-traffic":
+            return
         statements.append(statement)
 
     event.listen(engine, "before_cursor_execute", listener)
     return statements, listener
 
 
-def _with_broken_index(statement, index_name: str):
-    sql = statement.text.replace("INDEXED BY " + index_name, "INDEXED BY ix_missing_cover_idx")
-    return text(sql).bindparams(
+def _plain_geo_sql():
+    """The plain aggregation equivalent to _GEO_FLOW_SQL (no index hint)."""
+    return text(
+        "SELECT src_ip, dst_ip, COALESCE(sum(bytes_total), 0), count(id) "
+        "FROM flows WHERE start_time >= :start AND start_time < :end "
+        "GROUP BY src_ip, dst_ip"
+    ).bindparams(
+        bindparam("start", type_=Flow.start_time.type),
+        bindparam("end", type_=Flow.start_time.type),
+    )
+
+
+def _plain_topology_sql():
+    """The plain aggregation equivalent to _TOPOLOGY_FLOW_SQL."""
+    return text(
+        "SELECT src_ip, dst_ip, protocol, app_protocol, direction, "
+        "COALESCE(sum(bytes_total), 0), COALESCE(sum(packets_total), 0), "
+        "count(id), COALESCE(sum(alert_count), 0), min(start_time), min(id) "
+        "FROM flows WHERE start_time >= :start AND start_time < :end "
+        "GROUP BY src_ip, dst_ip, protocol, app_protocol, direction"
+    ).bindparams(
         bindparam("start", type_=Flow.start_time.type),
         bindparam("end", type_=Flow.start_time.type),
     )
@@ -255,7 +281,7 @@ def test_cached_long_placeholder_then_hit_then_stale_refresh(monkeypatch, tmp_pa
         long_snapshots.reset_for_tests()
 
 
-def test_geo_and_topology_force_covering_index_and_fall_back(db_session, monkeypatch) -> None:
+def test_geo_and_topology_grouped_sql_and_plain_statements_agree(db_session, monkeypatch) -> None:
     monkeypatch.setattr(dashboards, "cache_ttl", lambda: 0.0)
     _seed_flows(db_session)
     now = utcnow()
@@ -267,17 +293,19 @@ def test_geo_and_topology_force_covering_index_and_fall_back(db_session, monkeyp
         topo = dashboards.topology(db_session, start=start, end=end)
     finally:
         event.remove(engine, "before_cursor_execute", listener)
-    assert any("INDEXED BY ix_flows_geo_cover" in s for s in statements)
-    assert any("INDEXED BY ix_flows_topology_cover" in s for s in statements)
+    # t31: PostgreSQL has no INDEXED BY hint; the grouped parameterised SQL
+    # (which can use the covering index) is still what the dashboard executes.
+    assert any("GROUP BY src_ip, dst_ip" in s and "FROM flows" in s for s in statements)
+    assert any("GROUP BY src_ip, dst_ip, protocol, app_protocol, direction" in s for s in statements)
     assert {p["ip"] for p in geo["points"]} == {"10.0.0.1", "10.0.0.2"}
     assert topo["meta"]["node_count"] == 2 and topo["meta"]["edge_count"] == 1
     geo_points = geo["points"]
     topo_nodes = topo["nodes"]
     topo_edges = topo["edges"]
-    # An older database without the covering index must fall back to the
-    # plain ORM statement and still return identical data.
-    monkeypatch.setattr(dashboards, "_GEO_FLOW_SQL", _with_broken_index(dashboards._GEO_FLOW_SQL, "ix_flows_geo_cover"))
-    monkeypatch.setattr(dashboards, "_TOPOLOGY_FLOW_SQL", _with_broken_index(dashboards._TOPOLOGY_FLOW_SQL, "ix_flows_topology_cover"))
+    # The plain aggregation statements (the ORM fallback shape) must return
+    # exactly the same data as the covering-index SQL.
+    monkeypatch.setattr(dashboards, "_GEO_FLOW_SQL", _plain_geo_sql())
+    monkeypatch.setattr(dashboards, "_TOPOLOGY_FLOW_SQL", _plain_topology_sql())
     geo_fallback = dashboards.geo(db_session, start=start, end=end)
     topo_fallback = dashboards.topology(db_session, start=start, end=end)
     assert geo_fallback["points"] == geo_points
@@ -304,10 +332,10 @@ def test_traffic_24h_serves_snapshot_after_first_build(db_session, monkeypatch, 
         assert first["kpi"]["flows"] == 3
         assert "computing" not in first and "snapshot_age_ms" in first
         assert long_snapshots.load(key) is not None
-        # t21: snapshot rebuild aggregates on the traffic covering index in SQL
-        # instead of streaming every row into Python.
-        indexed_reads = [s for s in statements if "INDEXED BY ix_flows_traffic_cover" in s]
-        assert len(indexed_reads) == 8
+        # t21: snapshot rebuild aggregates in SQL (eight dimensions plus the
+        # epoch-bucketed timeline) instead of streaming every row into Python.
+        assert [s for s in statements if "EXTRACT(EPOCH" in s]
+        assert [s for s in statements if "GROUP BY 1" in s]
         second = dashboards.traffic(db_session, window="24h")
         assert second["kpi"]["flows"] == 3 and "snapshot_age_ms" in second
         # The synchronous (indexed ORM) builder must return the same data.
@@ -355,6 +383,8 @@ def test_snapshot_disabled_uses_synchronous_path(db_session, monkeypatch, tmp_pa
 def test_request_refresh_serializes_heavy_builds_across_keys(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
     monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
+    # Explicit operator override: one shared slot preserves the old serial path.
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_CONCURRENCY", "1")
     long_snapshots.reset_for_tests()
     release = threading.Event()
     first_started = threading.Event()
@@ -393,6 +423,127 @@ def test_request_refresh_serializes_heavy_builds_across_keys(monkeypatch, tmp_pa
         release.set()
         assert _wait(lambda: not long_snapshots.status()["building"])
         long_snapshots.reset_for_tests()
+
+
+def test_snapshot_build_pool_is_bounded_and_not_globally_serial(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_CONCURRENCY", "2")
+    long_snapshots.reset_for_tests()
+    release = threading.Event()
+    started = {name: threading.Event() for name in ("a", "b", "c")}
+
+    def builder(name):
+        def run(session):  # noqa: ANN001
+            assert session is not None
+            started[name].set()
+            assert release.wait(5)
+            return {"which": name}
+        return run
+
+    events = {}
+    try:
+        for name in ("a", "b", "c"):
+            events[name] = long_snapshots.request_refresh("key-" + name, builder(name))
+            assert events[name] is not None
+        assert started["a"].wait(5) and started["b"].wait(5)
+        # The default pool is 3 but this test explicitly set 2: one slow
+        # builder no longer blocks every key, while the third stays queued.
+        assert not started["c"].wait(0.25)
+        status = long_snapshots.status()
+        assert status["concurrency"] == 2
+        assert set(status["active_builds"]) == {"key-a", "key-b"}
+        assert set(status["building"]) == {"key-a", "key-b", "key-c"}
+        release.set()
+        assert all(event.wait(5) for event in events.values())
+        assert started["c"].is_set()
+        assert long_snapshots.load("key-c")["payload"] == {"which": "c"}
+        assert long_snapshots.status()["active_builds"] == []
+    finally:
+        release.set()
+        assert _wait(lambda: not long_snapshots.status()["building"])
+        long_snapshots.reset_for_tests()
+
+
+def test_snapshot_scheduler_refreshes_proactively_without_requests(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_TTL", "0.5")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_REFRESH_GRACE", "0.05")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_SCHEDULER_INTERVAL", "0.02")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_AUTOREFRESH", "1")
+    long_snapshots.reset_for_tests()
+    calls = []
+
+    def rebuild(session):  # noqa: ANN001
+        calls.append(1)
+        return {"n": len(calls)}
+
+    try:
+        long_snapshots.register_refresh(
+            "auto-key", rebuild, computed_at=time.time(), duration_ms=50
+        )
+        assert _wait(lambda: len(calls) >= 2, timeout=4.0)
+        assert long_snapshots.load("auto-key")["payload"]["n"] >= 2
+    finally:
+        assert _wait(lambda: not long_snapshots.status()["building"])
+        long_snapshots.reset_for_tests()
+
+
+def test_slow_builder_uses_honest_freshness_budget(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(long_snapshots, "snapshot_dir", lambda: tmp_path / "snaps")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_TTL", "300")
+    monkeypatch.setenv("NDR_DASHBOARD_SNAPSHOT_MIN_REFRESH", "0")
+    long_snapshots.reset_for_tests()
+    params = {"window": "24h", "start": "A", "end": "B"}
+    key = dashboards._snapshot_key("traffic", params)
+    assert long_snapshots.refresh_cadence_for("slow", 600.0) >= 600.0
+    try:
+        long_snapshots.store(key, {"kpi": {"flows": 7}, "generated_at": "old"}, 600_000)
+        entry = long_snapshots.load(key)
+        entry["computed_at"] = time.time() - 400
+        result = dashboards._cached_long(
+            "traffic", params, lambda session: {"kpi": {"flows": 999}}, lambda: {}
+        )
+        assert result["kpi"]["flows"] == 7 and result["generated_at"] == "old"
+        assert result["snapshot_age_ms"] >= 400_000
+        assert result["build_duration_ms"] == 600_000
+        assert result["fresh_for_ms"] > 1_300_000
+        assert "snapshot_stale" not in result
+        entry["computed_at"] = time.time() - 6000
+        stale = dashboards._cached_long(
+            "traffic", params, lambda session: {"kpi": {"flows": 999}}, lambda: {}
+        )
+        assert stale["snapshot_stale"] is True and stale["kpi"]["flows"] == 7
+    finally:
+        assert _wait(lambda: not long_snapshots.status()["building"])
+        long_snapshots.reset_for_tests()
+
+
+def test_named_snapshot_window_is_resolved_afresh(monkeypatch) -> None:
+    calls = []
+
+    def fake_resolve(name):  # noqa: ANN001
+        calls.append(name)
+        return {"window": name, "realtime": False, "at": len(calls)}
+
+    monkeypatch.setattr(dashboards, "resolve_window", fake_resolve)
+    old = {"window": "24h", "realtime": False, "at": 0}
+    first = dashboards._snapshot_build_window(old)
+    second = dashboards._snapshot_build_window(old)
+    assert calls == ["24h", "24h"] and first is not second and first["at"] != second["at"]
+    custom = {"window": "custom", "realtime": False, "at": 0}
+    assert dashboards._snapshot_build_window(custom) is custom and calls == ["24h", "24h"]
+    realtime = {"window": "realtime", "realtime": True, "at": 0}
+    assert dashboards._snapshot_build_window(realtime) is realtime
+
+
+def test_geo_degraded_only_when_geolocation_is_actually_unavailable() -> None:
+    # r2 host snapshot: 276,404 public IPs, only 27 unmatched.
+    assert dashboards._geo_is_degraded("db", 276404, 27) is False
+    assert dashboards._geo_is_degraded("db", 10, 10) is True
+    assert dashboards._geo_is_degraded("none", 0, 0) is True
+    assert dashboards._geo_is_degraded("db", 0, 0) is False
 
 
 def test_request_refresh_min_interval_stops_storm_then_allows(monkeypatch, tmp_path) -> None:

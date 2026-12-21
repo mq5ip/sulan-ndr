@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from datetime import timedelta
 
 from sqlalchemy import event, update
 from sqlalchemy.exc import OperationalError
+from psycopg.errors import DeadlockDetected
 from sqlalchemy.orm import Session as SASession
 
 from app.core import utcnow
@@ -16,7 +18,7 @@ from app.models import Alert, CorrelationRule, Flow
 
 
 def _lock_error() -> OperationalError:
-    return OperationalError("UPDATE flows SET metadata ...", {}, Exception("database is locked"))
+    return OperationalError("UPDATE flows SET metadata ...", {}, DeadlockDetected("deadlock detected"))
 
 
 def _flow(db) -> int:
@@ -143,8 +145,11 @@ def test_sweep_rules_commits_each_rule_separately_and_one_failure_does_not_stop_
 
     monkeypatch.setattr(incidents_service, "_correlate_rule", fake_correlate)
     commits = {"n": 0}
+    owner_thread = threading.get_ident()
 
     def _after_commit(session):
+        if threading.get_ident() != owner_thread:
+            return
         commits["n"] += 1
 
     event.listen(SASession, "after_commit", _after_commit)
@@ -179,8 +184,11 @@ def test_alert_event_correlation_uses_one_short_transaction_per_rule(db_session,
     monkeypatch.setattr(incidents_service, "_correlate_rule", fake_correlate)
     monkeypatch.setattr(incidents_service.rules_mod, "evaluate_conditions", lambda cond, alert: True)
     commits = {"n": 0}
+    owner_thread = threading.get_ident()
 
     def _after_commit(session):
+        if threading.get_ident() != owner_thread:
+            return
         commits["n"] += 1
 
     event.listen(SASession, "after_commit", _after_commit)

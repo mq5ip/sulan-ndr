@@ -7,6 +7,31 @@
 name: sulan-ndr
 
 services:
+  ndr-db:
+    image: ${NDR_TIMESCALE_IMAGE:-timescale/timescaledb:latest-pg16}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sulan_ndr
+      POSTGRES_PASSWORD: ${NDR_DB_PASSWORD:?run install.sh or set NDR_DB_PASSWORD in ndr.env}
+      POSTGRES_DB: sulan_ndr
+    ports:
+      - "127.0.0.1:${NDR_DB_PORT:-5432}:5432"
+    volumes:
+      - tsdb_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sulan_ndr -d sulan_ndr"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
   ndr-center:
     image: ${NDR_IMAGE:-sulan-ndr}:${NDR_IMAGE_TAG:-latest}
     build:
@@ -17,6 +42,9 @@ services:
         NDR_OFFLINE: ${NDR_OFFLINE:-0}
     container_name: sulan-ndr-center
     restart: unless-stopped
+    depends_on:
+      ndr-db:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     ports:
@@ -29,6 +57,8 @@ services:
       NDR_DEMO_MODE: "${NDR_DEMO_MODE:-false}"
       NDR_SEED_DEMO: "${NDR_SEED_DEMO:-false}"
       NDR_DATA_DIR: /app/data
+      NDR_DATABASE_URL: "postgresql+psycopg://sulan_ndr:${NDR_DB_PASSWORD}@ndr-db:5432/sulan_ndr"
+      NDR_TSDB_ENABLED: "1"
       NDR_TLS_CERT: /app/certs/server.crt
       NDR_TLS_KEY: /app/certs/server.key
       NDR_HTTPS_PORT: "9443"
@@ -54,3 +84,6 @@ services:
       options:
         max-size: "20m"
         max-file: "5"
+
+volumes:
+  tsdb_data:

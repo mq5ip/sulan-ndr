@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import sqlite3
 import subprocess
 import sys
 import time
@@ -559,42 +558,37 @@ def test_two_factor_feature_switch(
     assert r.status_code == 200 and "access_token" in r.json()
 
 
-LEGACY_USERS_SQL = """
+LEGACY_USERS_PG = """
 CREATE TABLE users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     username VARCHAR(64) NOT NULL UNIQUE,
     email VARCHAR(255),
     display_name VARCHAR(128),
     password_hash VARCHAR(255) NOT NULL,
     role VARCHAR(16) NOT NULL DEFAULT 'viewer',
-    is_active BOOLEAN NOT NULL DEFAULT 1,
-    must_change_password BOOLEAN NOT NULL DEFAULT 0,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
     failed_login_count INTEGER NOT NULL DEFAULT 0,
-    locked_until DATETIME,
-    last_login_at DATETIME,
+    locked_until TIMESTAMPTZ,
+    last_login_at TIMESTAMPTZ,
     last_login_ip VARCHAR(64),
-    created_at DATETIME,
-    updated_at DATETIME
+    created_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ
 )
 """
 
 
-def _make_legacy_db(path: Path) -> None:
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.execute(LEGACY_USERS_SQL)
-        conn.execute(
+def _make_legacy_pg(engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql(LEGACY_USERS_PG)
+        conn.exec_driver_sql(
             "INSERT INTO users (username, password_hash, role, is_active, "
             "must_change_password, failed_login_count, created_at, updated_at) "
-            "VALUES ('legacy-user', 'x', 'analyst', 1, 0, 0, "
-            "'2026-01-01 00:00:00', '2026-01-01 00:00:00')"
+            "VALUES ('legacy-user', 'x', 'analyst', TRUE, FALSE, 0, now(), now())"
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
-def _clean_env(data_dir: Path, db_path: Path) -> dict:
+def _clean_env(data_dir: Path, database_url: str) -> dict:
     env = os.environ.copy()
     for key in list(env):
         if key.startswith("NDR_") or key.startswith("TJ_"):
@@ -602,7 +596,9 @@ def _clean_env(data_dir: Path, db_path: Path) -> dict:
     env.update(
         {
             "NDR_DATA_DIR": str(data_dir),
-            "DATABASE_URL": "sqlite:///" + db_path.as_posix(),
+            "DATABASE_URL": database_url,
+            "NDR_DATABASE_URL": database_url,
+            "NDR_TSDB_ENABLED": "0",
             "NDR_ENV": "production",
             "NDR_DEMO_MODE": "false",
             "NDR_SEED_DEMO": "false",
@@ -614,27 +610,36 @@ def _clean_env(data_dir: Path, db_path: Path) -> dict:
     return env
 
 
-def test_migration_adds_totp_columns_to_legacy_users_table(tmp_path, monkeypatch):
-    # 1) in-process startup compatibility helper adds the missing columns
-    db_path = tmp_path / "legacy.db"
-    _make_legacy_db(db_path)
-    legacy_engine = create_engine(
-        "sqlite:///" + db_path.as_posix(), connect_args={"check_same_thread": False}
+TOTP_COLUMNS = (
+    "token_version",
+    "totp_secret",
+    "totp_enabled",
+    "totp_confirmed_at",
+    "totp_recovery_hashes",
+    "totp_last_used_step",
+)
+
+
+def test_migration_adds_totp_columns_to_legacy_users_table(pg_database_url, tmp_path, monkeypatch):
+    from sqlalchemy.engine import make_url
+
+    from tests.conftest import create_database, drop_database
+
+    base = make_url(pg_database_url)
+    mig_url = create_database(
+        base.set(database=f"{base.database}_mig").render_as_string(hide_password=False)
     )
+    legacy_engine = create_engine(pg_database_url, future=True)
+    mig_engine = create_engine(mig_url, future=True)
     try:
+        # 1) in-process startup compatibility helper adds the missing columns
+        _make_legacy_pg(legacy_engine)
         before = {c["name"] for c in inspect(legacy_engine).get_columns("users")}
         assert "totp_secret" not in before and "token_version" not in before
         monkeypatch.setattr(db_module, "engine", legacy_engine)
         db_module._ensure_schema_compat()
         after = {c["name"] for c in inspect(legacy_engine).get_columns("users")}
-        for col in (
-            "token_version",
-            "totp_secret",
-            "totp_enabled",
-            "totp_confirmed_at",
-            "totp_recovery_hashes",
-            "totp_last_used_step",
-        ):
+        for col in TOTP_COLUMNS:
             assert col in after, col
         with Session(legacy_engine) as s:
             user = s.scalar(select(User).where(User.username == "legacy-user"))
@@ -644,88 +649,70 @@ def test_migration_adds_totp_columns_to_legacy_users_table(tmp_path, monkeypatch
             assert user.token_version == 0
             user.totp_enabled = True
             s.commit()
-        raw = sqlite3.connect(str(db_path))
-        try:
-            value = raw.execute(
+        with legacy_engine.connect() as conn:
+            value = conn.exec_driver_sql(
                 "SELECT totp_enabled FROM users WHERE username = 'legacy-user'"
-            ).fetchone()[0]
-            assert value == 1
-        finally:
-            raw.close()
+            ).scalar()
+        assert value is True
+
+        # 2) deploy/migrate.py --dry-run lists DDL and leaves the database untouched
+        _make_legacy_pg(mig_engine)
+        data_dir = tmp_path / "migrate-data"
+        data_dir.mkdir()
+        env = _clean_env(data_dir, mig_url)
+        script = str(REPO_ROOT / "deploy" / "migrate.py")
+
+        def run_migrate(*extra):
+            proc = subprocess.run(
+                [sys.executable, "-B", script, *extra],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=300,
+            )
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+            payload = json.loads(lines[-1]) if lines else None
+            return proc, payload
+
+        proc, plan = run_migrate("--dry-run")
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert plan is not None and plan["dry_run"] is True and plan["ok"] is True
+        users_ddl = {
+            c["column"]: c["ddl"] for c in plan["added_columns"] if c["table"] == "users"
+        }
+        for col in TOTP_COLUMNS:
+            assert col in users_ddl, col
+        assert "DEFAULT FALSE" in users_ddl["totp_enabled"].upper()
+        cols_before = {c["name"] for c in inspect(mig_engine).get_columns("users")}
+        assert "totp_secret" not in cols_before
+
+        # 3) real migration is additive, keeps data and is idempotent
+        proc, summary = run_migrate()
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert summary is not None and summary["ok"] is True
+        assert summary["tables_total"] == 62
+        assert summary["added_columns"] and any(
+            c["table"] == "users" and c["column"] == "totp_enabled"
+            for c in summary["added_columns"]
+        )
+        cols = {c["name"] for c in inspect(mig_engine).get_columns("users")}
+        for col in TOTP_COLUMNS:
+            assert col in cols, col
+        with mig_engine.connect() as conn:
+            row = conn.exec_driver_sql(
+                "SELECT username, totp_enabled, token_version FROM users "
+                "WHERE username = 'legacy-user'"
+            ).one()
+        assert tuple(row) == ("legacy-user", False, 0)
+
+        proc, second = run_migrate()
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert second is not None and second["ok"] is True
+        assert second["added_columns"] == [] and second["added_tables"] == []
+        assert second["tables_total"] == 62
     finally:
         legacy_engine.dispose()
-
-    # 2) deploy/migrate.py --dry-run lists DDL and leaves the database untouched
-    mig_db = tmp_path / "migrate.db"
-    _make_legacy_db(mig_db)
-    data_dir = tmp_path / "migrate-data"
-    data_dir.mkdir()
-    env = _clean_env(data_dir, mig_db)
-    script = str(REPO_ROOT / "deploy" / "migrate.py")
-
-    def run_migrate(*extra):
-        proc = subprocess.run(
-            [sys.executable, script, *extra],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=180,
-        )
-        lines = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
-        payload = json.loads(lines[-1]) if lines else None
-        return proc, payload
-
-    proc, plan = run_migrate("--dry-run")
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert plan is not None and plan["dry_run"] is True and plan["ok"] is True
-    users_ddl = {
-        c["column"]: c["ddl"] for c in plan["added_columns"] if c["table"] == "users"
-    }
-    for col in (
-        "token_version",
-        "totp_secret",
-        "totp_enabled",
-        "totp_confirmed_at",
-        "totp_recovery_hashes",
-        "totp_last_used_step",
-    ):
-        assert col in users_ddl, col
-    assert "DEFAULT 0" in users_ddl["totp_enabled"].upper()
-    cols_before = {c["name"] for c in inspect(create_engine("sqlite:///" + mig_db.as_posix())).get_columns("users")}
-    assert "totp_secret" not in cols_before
-
-    # 3) real migration is additive, keeps data and is idempotent
-    proc, summary = run_migrate()
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert summary is not None and summary["ok"] is True
-    assert summary["tables_total"] == 62
-    assert summary["added_columns"] and any(
-        c["table"] == "users" and c["column"] == "totp_enabled"
-        for c in summary["added_columns"]
-    )
-    raw = sqlite3.connect(str(mig_db))
-    try:
-        cols = {row[1] for row in raw.execute("PRAGMA table_info(users)").fetchall()}
-        for col in (
-            "token_version",
-            "totp_secret",
-            "totp_enabled",
-            "totp_confirmed_at",
-            "totp_recovery_hashes",
-            "totp_last_used_step",
-        ):
-            assert col in cols, col
-        row = raw.execute(
-            "SELECT username, totp_enabled, token_version FROM users WHERE username = 'legacy-user'"
-        ).fetchone()
-        assert row == ("legacy-user", 0, 0)
-    finally:
-        raw.close()
-
-    proc, second = run_migrate()
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert second is not None and second["ok"] is True
-    assert second["added_columns"] == [] and second["added_tables"] == []
-    assert second["tables_total"] == 62
+        mig_engine.dispose()
+        drop_database(mig_url)

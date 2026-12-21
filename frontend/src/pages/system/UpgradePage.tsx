@@ -101,10 +101,8 @@ function editionText(edition: string | null | undefined): string {
   return edition || '—';
 }
 
-function joinVersion(version: string | null | undefined, build: string | null | undefined): string {
-  const v = version || '—';
-  const b = build && build !== version ? ' · 构建 ' + build : '';
-  return v + b;
+function joinVersion(version: string | null | undefined, _build?: string | null | undefined): string {
+  return version || '—';
 }
 
 function describeSubmitError(err: unknown): string {
@@ -556,7 +554,6 @@ export default function UpgradePage() {
     ? [
         'product=' + (onlineLatest.product || '—'),
         'version=' + (onlineLatest.version || '—'),
-        'build=' + (onlineLatest.build || '—'),
         'edition=' + (onlineLatest.edition || '—'),
         '资产=' + (Array.isArray(onlineLatest.assets) ? onlineLatest.assets.length : onlineSelectedAsset ? 1 : 0) + ' 个',
       ].join(' · ')
@@ -677,9 +674,6 @@ export default function UpgradePage() {
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>
               当前版本：<span className="font-mono text-ink-2">v{current?.version ?? '—'}</span>
-            </span>
-            <span>
-              构建：<span className="font-mono text-ink-2">{current?.build ?? '—'}</span>
             </span>
             <span>
               版本类型：<span className="text-ink-2">{editionText(current?.edition)}</span>

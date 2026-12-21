@@ -26,6 +26,7 @@ from app.core import (
     utcnow,
     write_audit,
 )
+from app.core.db import register_after_batch_commit
 from app.core.time import ensure_utc
 from app.models.alert import Alert
 from app.models.enums import BroadcastPriority, BroadcastStatus, DeliveryStatus, Severity
@@ -515,7 +516,7 @@ def test_channel(db: Session, ch: NotificationChannel, *, request: Any = None, u
                     detail={"name": ch.name, "status": "skipped", "message": result["message"]})
         return result
     d = NotificationDelivery(
-        channel_id=ch.id, route_id=None, event_type="test", ref_type="channel", ref_id=ch.id,
+        channel_id=ch.id, route_id=None, event_type="test", ref_type="channel", ref_id=str(ch.id),
         title=title, payload={"event_type": "test", "title": title, "summary": text, "channel_id": ch.id},
         status="pending", attempts=0, created_at=now, updated_at=now,
     )
@@ -773,7 +774,10 @@ def _event_ctx(event_type: str, *, ref_type: str | None, ref_id: int | None, tit
                severity: str, source: str, engine: str, alert_type: str, src_ip: str, dst_ip: str,
                incident_uid: str | None, link: str | None, payload: dict[str, Any]) -> dict[str, Any]:
     return {
-        "event_type": event_type, "ref_type": ref_type, "ref_id": ref_id,
+        "event_type": event_type, "ref_type": ref_type,
+        # t31: ref_id is stored as VARCHAR; bind a string so PostgreSQL never
+        # compares varchar to integer in dedup/quota queries (SQLite hid this).
+        "ref_id": None if ref_id is None else str(ref_id),
         "title": (title or "")[:300], "summary": (summary or "")[:3000], "severity": severity,
         "source": source or "", "engine": engine or "", "alert_type": alert_type or "",
         "src_ip": src_ip or "", "dst_ip": dst_ip or "", "incident_uid": incident_uid or "",
@@ -1028,7 +1032,7 @@ def _suppressed_recent(db: Session, route_id: int, ctx: dict[str, Any], error: s
         NotificationDelivery.status == "suppressed",
         NotificationDelivery.error == error,
         NotificationDelivery.ref_type == ctx.get("ref_type"),
-        NotificationDelivery.ref_id == ctx.get("ref_id"),
+        NotificationDelivery.ref_id == (None if ctx.get("ref_id") is None else str(ctx.get("ref_id"))),
         NotificationDelivery.created_at >= cutoff,
     ).limit(1)
     return db.scalar(stmt) is not None
@@ -1042,6 +1046,11 @@ def route_event(db: Session, ctx: dict[str, Any], *, now: datetime | None = None
         select(NotificationChannel).where(NotificationChannel.enabled.is_(True)).order_by(NotificationChannel.id.asc())
     ).all()
     ch_by_id = {c.id: c for c in channels_rows}
+    # With no enabled channels neither a route nor a direct delivery can
+    # produce an id.  Avoid loading routes/settings (and, in handle_event,
+    # avoid hydrating the alert/incident only to route it nowhere).
+    if not ch_by_id:
+        return []
     routes = db.scalars(
         select(NotificationRoute).where(NotificationRoute.enabled.is_(True))
         .order_by(NotificationRoute.priority.asc(), NotificationRoute.id.asc())
@@ -1087,7 +1096,7 @@ def route_event(db: Session, ctx: dict[str, Any], *, now: datetime | None = None
                         NotificationDelivery.route_id == route.id,
                         NotificationDelivery.status != "suppressed",
                         NotificationDelivery.ref_type == ctx.get("ref_type"),
-                        NotificationDelivery.ref_id == ctx.get("ref_id"),
+                        NotificationDelivery.ref_id == (None if ctx.get("ref_id") is None else str(ctx.get("ref_id"))),
                         NotificationDelivery.created_at >= cutoff,
                     ).limit(1)
                 )
@@ -1138,16 +1147,30 @@ def handle_event(event: dict[str, Any]) -> None:
                     maybe_auto_broadcast(db, etype, data)
                 except Exception:
                     logger.exception("auto broadcast failed for %s", etype)
-            try:
-                enabled = bool(get_setting(db, "notification.enabled", True))
-            except Exception:
-                enabled = True
-            if enabled:
-                ctx = build_event_context(db, etype, data)
-                if ctx is not None:
-                    send_ids = route_event(db, ctx)
+            # r22: no enabled channel is a stronger, read-only short cut.
+            # Both branches produce zero deliveries; probing first avoids a
+            # pointless settings read on the common no-channel path.
+            has_channel = db.scalar(
+                select(NotificationChannel.id)
+                .where(NotificationChannel.enabled.is_(True))
+                .limit(1)
+            )
+            if has_channel is not None:
+                try:
+                    enabled = bool(get_setting(db, "notification.enabled", True))
+                except Exception:
+                    enabled = True
+                if enabled:
+                    ctx = build_event_context(db, etype, data)
+                    if ctx is not None:
+                        send_ids = route_event(db, ctx)
         for did in send_ids:
-            enqueue_delivery(did)
+            # r15: inside an EventBus batch the delivery rows are not durable
+            # until the cycle's group commit. Wake the sender only after that
+            # commit succeeded (outside a batch: unchanged immediate enqueue).
+            wake = lambda delivery_id=did: enqueue_delivery(delivery_id)  # noqa: E731
+            if not register_after_batch_commit(wake):
+                wake()
     except Exception:  # pragma: no cover - background safety
         logger.exception("notification event handler failed")
 
@@ -1238,7 +1261,7 @@ def retry_delivery_sync(db: Session, d: NotificationDelivery) -> NotificationDel
 # ===========================================================================
 # BROADCASTS
 # ===========================================================================
-def _resolve_ref(db: Session, ref_type: Any, ref_id: Any) -> tuple[str | None, int | None]:
+def _resolve_ref(db: Session, ref_type: Any, ref_id: Any) -> tuple[str | None, str | None]:
     if ref_type in (None, ""):
         return None, None
     if not isinstance(ref_type, str) or ref_type not in ("alert", "incident"):
@@ -1252,7 +1275,7 @@ def _resolve_ref(db: Session, ref_type: Any, ref_id: Any) -> tuple[str | None, i
     model = Alert if ref_type == "alert" else Incident
     if db.get(model, rid) is None:
         raise ValidationAppError("引用的对象不存在", details=[{"field": "ref_id", "message": f"{ref_type} #{rid} 不存在"}])
-    return ref_type, rid
+    return ref_type, str(rid)
 
 
 def _broadcast_quiet_hours(db: Session) -> dict[str, Any]:
@@ -1459,7 +1482,7 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
         title = (alert.title or "未命名告警")[:200]
         text = f"发现{severity}级告警：{title}，源{alert.src_ip or '-'}，目的{alert.dst_ip or '-'}"[:1000]
         priority = "urgent" if severity == "critical" else "high"
-        btype, ref_type, ref_id = "alert", "alert", alert.id
+        btype, ref_type, ref_id = "alert", "alert", str(alert.id)
     elif event_type == "incident.created":
         inc = None
         try:
@@ -1474,7 +1497,7 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
         title = (inc.title or "未命名事件")[:200]
         text = f"发现{severity}级安全事件：{title}，源{inc.src_ip or '-'}，目的{inc.dst_ip or '-'}"[:1000]
         priority = "urgent" if severity == "critical" else "high"
-        btype, ref_type, ref_id = "incident", "incident", inc.id
+        btype, ref_type, ref_id = "incident", "incident", str(inc.id)
     else:
         return None
     source = f"auto:{event_type}"

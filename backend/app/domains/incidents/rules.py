@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import String, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.alerts import SEVERITY_RANK
@@ -17,6 +17,69 @@ ALLOWED_FIELDS = (
     "mitre_tactic", "mitre_technique", "rule_sid", "asset_id", "false_positive",
     "tags", "probe_id",
 )
+
+
+# r15: conservative SQL push-down for the correlation window scan.  The
+# authoritative predicate is still rules.evaluate_conditions() on every row;
+# this only removes rows that can provably never satisfy a leaf condition, so
+# the matched set is identical while 1.8k unlinked alerts are not fetched and
+# re-evaluated for every rule of every alert.  Any leaf shape not understood
+# here is left unfiltered (OR with an unknown branch disables push-down).
+_SQL_SCALAR_STR_FIELDS = frozenset(
+    {
+        "alert_type", "kill_chain_phase", "severity", "source", "engine",
+        "status", "protocol", "app_protocol", "rule_sid", "src_ip", "dst_ip",
+        "mitre_tactic", "mitre_technique", "asset_id", "probe_id",
+    }
+)
+
+
+def _sql_leaf(item: dict[str, Any], model: Any) -> Any | None:
+    field = item.get("field")
+    op = item.get("op")
+    value = item.get("value")
+    if field not in _SQL_SCALAR_STR_FIELDS or not hasattr(model, str(field)):
+        return None
+    col = getattr(model, field)
+    text = func.lower(func.trim(cast(col, String)))
+    if op == "contains" and isinstance(value, str) and value.strip():
+        hay = func.coalesce(text, "none")
+        return hay.contains(value.strip().lower(), autoescape=True)
+    if op == "in" and isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+        norms = [v.strip().lower() for v in value]
+        expr = text.in_(norms)
+        if any(v is None for v in value):
+            expr = or_(expr, col.is_(None))
+        return expr
+    if op == "eq" and isinstance(value, str):
+        return text == value.strip().lower()
+    if op == "ne" and isinstance(value, str):
+        return or_(col.is_(None), text != value.strip().lower())
+    if op == "startswith" and isinstance(value, str) and value.strip():
+        return func.coalesce(text, "none").startswith(value.strip().lower(), autoescape=True)
+    if op == "endswith" and isinstance(value, str) and value.strip():
+        return func.coalesce(text, "none").endswith(value.strip().lower(), autoescape=True)
+    return None
+
+
+def sql_prefilter(conditions: Any, model: Any) -> Any | None:
+    if not isinstance(conditions, dict):
+        return None
+    items = [i for i in (conditions.get("items") or []) if isinstance(i, dict)]
+    if not items:
+        return None
+    operator = str(conditions.get("operator") or "and").lower()
+    parts = []
+    for item in items:
+        expr = _sql_leaf(item, model)
+        if expr is None:
+            if operator == "or":
+                return None
+            continue
+        parts.append(expr)
+    if not parts:
+        return None
+    return or_(*parts) if operator == "or" else and_(*parts)
 ALLOWED_OPS = (
     "eq", "ne", "in", "not_in", "contains", "startswith", "endswith",
     "gte", "lte", "exists",
@@ -222,6 +285,68 @@ def evaluate_conditions(conditions: Any, alert: Any) -> bool:
     if operator == "or":
         return any(results)
     return all(results)
+
+
+# r22: compile the immutable per-rule plan once for a window scan.  This is a
+# pure evaluation detail of evaluate_conditions(); incidents.service keeps
+# calling the public function whenever a caller/test replaces it.
+def compile_conditions(conditions: Any):
+    if not isinstance(conditions, dict):
+        return lambda _alert: False
+    items = conditions.get("items") or []
+    if not items:
+        return lambda _alert: True
+    operator = conditions.get("operator", "and")
+    checks = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        field, op, value = item.get("field"), item.get("op"), item.get("value")
+        if field not in ALLOWED_FIELDS or op not in ALLOWED_OPS:
+            checks.append(lambda _alert: False)
+            continue
+        if op == "contains" and isinstance(value, str):
+            needle = value.lower()
+            def check(alert, field=field, op=op, value=value, needle=needle):
+                actual = getattr(alert, field, None)
+                if actual is None:
+                    return False
+                if isinstance(actual, (list, tuple, set)):
+                    return match_op(field, op, actual, value)
+                return needle in _as_str(actual).lower()
+            checks.append(check)
+            continue
+        checks.append(lambda alert, field=field, op=op, value=value: match_op(field, op, getattr(alert, field, None), value))
+    compiled = tuple(checks)
+    if operator == "or":
+        return lambda alert: any(check(alert) for check in compiled)
+    return lambda alert: all(check(alert) for check in compiled)
+
+
+def compile_group_key(group_by: Any):
+    """Return a row-key function with the exact compute_group_key() format."""
+    fields = tuple(group_by or [])
+    if not fields:
+        return lambda _alert: "all"
+    plan = tuple((field, field in ALLOWED_FIELDS, field in _NUMERIC_FIELDS) for field in fields)
+    def key(alert):
+        values = []
+        for field, allowed, numeric in plan:
+            value = getattr(alert, field, None) if allowed else None
+            if isinstance(value, bool):
+                values.append(bool(value))
+            elif isinstance(value, (list, tuple, set)):
+                values.append(sorted(_as_str(v).strip().lower() for v in value))
+            elif value is None:
+                values.append(None)
+            else:
+                values.append(_num_or_str(value) if numeric else _as_str(value).strip().lower())
+        return json.dumps(values, ensure_ascii=False, sort_keys=True)
+    return key
+
+
+# Identity marker used only to detect a monkeypatched evaluator.
+_DEFAULT_EVALUATE_CONDITIONS = evaluate_conditions
 
 
 def compute_group_key(rule: Any, alert: Any) -> str:

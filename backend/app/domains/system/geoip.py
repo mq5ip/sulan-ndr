@@ -345,8 +345,8 @@ def _db_fingerprint(db: Session) -> str:
             func.count(GeoIpRecord.id),
             func.coalesce(func.max(GeoIpRecord.id), 0),
             # Do not COALESCE a DateTime column with a string: SQLAlchemy
-            # applies the DateTime result processor and SQLite's empty string
-            # raises "Invalid isoformat string: ''" on an empty geo table.
+            # applies the DateTime result processor, and an empty string value
+            # raised "Invalid isoformat string: ''" on an empty geo table.
             func.max(GeoIpRecord.created_at),
         )
     ).one()

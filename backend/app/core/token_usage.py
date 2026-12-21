@@ -2,8 +2,8 @@
 
 Authentication must stay read-only on the request path.  The old implementation
 committed ``ApiToken.last_used_at`` for every successful API-token request; on
-a busy SQLite host that turned every authenticated read (even a ready snapshot)
-into a writer waiting behind the 30 s busy timeout.  Here the request only
+a busy host that turned every authenticated read (even a ready snapshot) into
+a writer waiting behind a lock.  Here the request only
 records a pending (token, timestamp, IP) tuple in memory; one daemon thread
 coalesces pending tokens into independent short sessions.  Failures are logged
 and retried on a later request, never surfaced to the caller.

@@ -42,4 +42,23 @@ describe('resolveGeoState', () => {
     expect(r.partiallyUnmatched).toBe(true);
     expect(r.geoipMissing).toBe(false);
   });
+
+  it('never reports noTraffic/noPublicTraffic for a computing placeholder snapshot', () => {
+    const computing = { ...base, geo_source: 'none', degraded: true, computing: true, geoip: { available: true, source: 'builtin', record_count: 250 }, has_traffic: false, has_public_traffic: false, unmatched_public: 0 } as unknown as GeoResponse;
+    const r = resolveGeoState(computing, 0);
+    expect(r.computing).toBe(true);
+    expect(r.geoipMissing).toBe(false);
+    expect(r.noTraffic).toBe(false);
+    expect(r.noPublicTraffic).toBe(false);
+    // 同一形状去掉 computing 后才允许判定为真正空窗口，说明回归不是靠改数据形状掩盖。
+    expect(resolveGeoState({ ...computing, computing: false } as GeoResponse, 0).noTraffic).toBe(true);
+  });
+
+  it('computing suppresses internal-only empty classification as well', () => {
+    const computing = { ...base, geo_source: 'none', computing: true, geoip: { available: true }, has_traffic: true, has_public_traffic: false } as unknown as GeoResponse;
+    const r = resolveGeoState(computing, 0);
+    expect(r.computing).toBe(true);
+    expect(r.noPublicTraffic).toBe(false);
+    expect(r.noTraffic).toBe(false);
+  });
 });

@@ -8,6 +8,7 @@ and pin the paged total to the scalar-subquery shape.
 """
 from __future__ import annotations
 
+import threading
 from datetime import timedelta
 
 from sqlalchemy import String, cast, event, func, select
@@ -91,8 +92,11 @@ def test_facet_top_rows_single_statement_matches_legacy_groupby(db_session) -> N
     fields = _facet_fields("flows")
 
     statements: list[str] = []
+    owner_thread = threading.get_ident()
 
     def on_before_cursor(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        if threading.get_ident() != owner_thread:
+            return
         statements.append(statement)
 
     event.listen(engine, "before_cursor_execute", on_before_cursor)
@@ -125,8 +129,11 @@ def test_search_facets_flow_scope_is_one_statement_and_shape_kept(db_session) ->
     start = now - timedelta(hours=1)
     end = now + timedelta(hours=1)
     statements: list[str] = []
+    owner_thread = threading.get_ident()
 
     def on_before_cursor(conn, cursor, statement, parameters, context, executemany):  # noqa: ANN001
+        if threading.get_ident() != owner_thread:
+            return
         statements.append(statement)
 
     event.listen(engine, "before_cursor_execute", on_before_cursor)

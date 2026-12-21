@@ -223,3 +223,175 @@ export function chainEdgeMidpoint(a: { x: number; y: number }, b: { x: number; y
   const bendValue = Number.isFinite(bend) ? Math.max(-64, Math.min(64, bend)) : 0;
   return { x: mx - (dy / length) * bendValue * 0.5, y: my + (dx / length) * bendValue * 0.5 };
 }
+
+/** F37-01：卡片尺寸可随舞台收缩，但不得继续缩到文字难以辨认。 */
+export const ATTACK_CHAIN_MIN_NODE_W = 108;
+export const ATTACK_CHAIN_MIN_NODE_H = 40;
+export const ATTACK_CHAIN_LAYOUT_CANDIDATES = [
+  { width: ATTACK_CHAIN_NODE_W, height: ATTACK_CHAIN_NODE_H },
+  { width: 132, height: 46 },
+  { width: 124, height: 44 },
+  { width: 116, height: 42 },
+  { width: ATTACK_CHAIN_MIN_NODE_W, height: ATTACK_CHAIN_MIN_NODE_H },
+] as const;
+
+export interface AttackChainLayoutRect { left: number; top: number; right: number; bottom: number }
+
+export interface AttackChainNodePlacement {
+  key: string;
+  x: number;
+  y: number;
+  /** 自动适配后的视觉行列；projected 模式保留 -1，表示仍由真实透视决定位置。 */
+  row: number;
+  column: number;
+  depth: number;
+  perspective: number;
+}
+
+export interface AttackChainNodeLayout {
+  mode: 'projected' | 'packed';
+  positions: Map<string, AttackChainNodePlacement>;
+  nodeWidth: number;
+  nodeHeight: number;
+  columns: number;
+  rows: number;
+  /** 避让顶部 HUD/控件与底部提示后，卡片必须完整落入的安全区。 */
+  safe: AttackChainLayoutRect;
+  /** 所有卡片外接框；不交、在舞台内时等于 safe 的子集。 */
+  content: AttackChainLayoutRect;
+  /** false 仅用于节点数量超过固定舞台可读容量的极端情况；标准 1–16 节点不触发。 */
+  fits: boolean;
+}
+
+/** 顶部工具条与底部手势提示是舞台的一部分，布局不能只按 0..width/height 贴边。 */
+export function attackChainLayoutInsets(width: number, height: number): { x: number; top: number; bottom: number } {
+  const w = Number.isFinite(width) ? Math.max(320, width) : ATTACK_CHAIN_FALLBACK.width;
+  const h = Number.isFinite(height) ? Math.max(260, height) : ATTACK_CHAIN_FALLBACK.height;
+  return {
+    x: Math.max(6, Math.min(16, Math.round(w * 0.015))),
+    top: Math.max(40, Math.min(48, Math.round(h * 0.1))),
+    bottom: Math.max(24, Math.min(32, Math.round(h * 0.06))),
+  };
+}
+
+function cardRectsOverlap(a: AttackChainLayoutRect, b: AttackChainLayoutRect): boolean {
+  return Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.01 &&
+    Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.01;
+}
+
+/** 画布坐标版本：与组件相同，卡片中心是 (x,y)。 */
+function layoutContentFromCards(
+  positions: Map<string, AttackChainNodePlacement>, nodeWidth: number, nodeHeight: number,
+): AttackChainLayoutRect {
+  if (positions.size === 0) return { left: 0, top: 0, right: 0, bottom: 0 };
+  let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+  for (const p of positions.values()) {
+    left = Math.min(left, p.x - nodeWidth / 2);
+    right = Math.max(right, p.x + nodeWidth / 2);
+    top = Math.min(top, p.y - nodeHeight / 2);
+    bottom = Math.max(bottom, p.y + nodeHeight / 2);
+  }
+  return { left, top, right, bottom };
+}
+
+/**
+ * 攻击链节点的响应式布局。
+ * 1) 真实透视投影完整落在安全区、且卡片无正面积重叠时，原样保留 3D 透视（1024/1920 等）。
+ * 2) 空间不足时，按顺序把卡片放入“蛇形”自适应网格：行高/间距随容器变化，卡片可缩小到可读下限；
+ *    同阶段多节点也参与同一避碰布局。初始视图不再依赖页面滚动或裁切。
+ */
+export function layoutAttackChainNodes(
+  scene: Pick<ChainScene, 'nodes'>,
+  projected: ReadonlyMap<string, Pick<ProjectedPoint, 'x' | 'y' | 'depth' | 'perspective'>>,
+  width: number,
+  height: number,
+  options: { allowProjected?: boolean } = {},
+): AttackChainNodeLayout {
+  const w = Number.isFinite(width) ? Math.max(1, width) : ATTACK_CHAIN_FALLBACK.width;
+  const h = Number.isFinite(height) ? Math.max(1, height) : ATTACK_CHAIN_FALLBACK.height;
+  const insets = attackChainLayoutInsets(w, h);
+  const safe: AttackChainLayoutRect = { left: insets.x, top: insets.top, right: w - insets.x, bottom: h - insets.bottom };
+
+  if (options.allowProjected !== false && scene.nodes.length > 0) {
+    const raw = new Map<string, AttackChainNodePlacement>();
+    let complete = true;
+    for (const node of scene.nodes) {
+      const p = projected.get(node.key);
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) { complete = false; break; }
+      raw.set(node.key, { key: node.key, x: p.x, y: p.y, row: -1, column: -1, depth: Number.isFinite(p.depth) ? p.depth : 0, perspective: Number.isFinite(p.perspective) ? p.perspective : 1 });
+    }
+    if (complete) {
+      const content = layoutContentFromCards(raw, ATTACK_CHAIN_NODE_W, ATTACK_CHAIN_NODE_H);
+      // 原始透视只需真实落在舞台内即可；1920 宽屏首/末卡距舞台边约 9px，比网格的宽松水平留白小，
+      // 但仍完整可点击。垂直方向继续让开顶部 HUD / 底部提示；真正重叠或越界的尺寸才进入 packed。
+      const stageHorizontalPad = 2;
+      const inside = content.left >= stageHorizontalPad - 0.01 && content.top >= safe.top - 0.01 && content.right <= w - stageHorizontalPad + 0.01 && content.bottom <= safe.bottom + 0.01;
+      let separated = inside;
+      if (separated) {
+        const cards = [...raw.values()].map((p) => ({ left: p.x - ATTACK_CHAIN_NODE_W / 2, right: p.x + ATTACK_CHAIN_NODE_W / 2, top: p.y - ATTACK_CHAIN_NODE_H / 2, bottom: p.y + ATTACK_CHAIN_NODE_H / 2 }));
+        outer: for (let i = 0; i < cards.length; i++) {
+          for (let j = i + 1; j < cards.length; j++) {
+            if (cardRectsOverlap(cards[i], cards[j])) { separated = false; break outer; }
+          }
+        }
+      }
+      if (inside && separated) {
+        return { mode: 'projected', positions: raw, nodeWidth: ATTACK_CHAIN_NODE_W, nodeHeight: ATTACK_CHAIN_NODE_H, columns: 0, rows: 0, safe, content, fits: true };
+      }
+    }
+  }
+
+  const count = scene.nodes.length;
+  if (count === 0) {
+    return { mode: 'packed', positions: new Map(), nodeWidth: ATTACK_CHAIN_NODE_W, nodeHeight: ATTACK_CHAIN_NODE_H, columns: 0, rows: 0, safe, content: { left: w / 2, top: h / 2, right: w / 2, bottom: h / 2 }, fits: true };
+  }
+  const availW = Math.max(1, w - insets.x * 2);
+  const availH = Math.max(1, h - insets.top - insets.bottom);
+  const gapMinX = 6;
+  const gapMinY = 5;
+  let picked = ATTACK_CHAIN_LAYOUT_CANDIDATES[ATTACK_CHAIN_LAYOUT_CANDIDATES.length - 1];
+  let pickedCols = 1;
+  let pickedRows = count;
+  let fits = false;
+  for (const candidate of ATTACK_CHAIN_LAYOUT_CANDIDATES) {
+    const maxCols = Math.min(8, Math.max(1, Math.floor((availW + gapMinX) / (candidate.width + gapMinX))));
+    const cols = Math.min(count, maxCols);
+    const rows = Math.ceil(count / cols);
+    const needed = rows * candidate.height + Math.max(0, rows - 1) * gapMinY;
+    picked = candidate; pickedCols = cols; pickedRows = rows;
+    if (needed <= availH + 0.01) { fits = true; break; }
+  }
+
+  const nodeWidth = picked.width;
+  const nodeHeight = picked.height;
+  const cols = pickedCols;
+  const rows = pickedRows;
+  const gapX = cols > 1 ? Math.min(56, (availW - cols * nodeWidth) / (cols - 1)) : 0;
+  const gapY = rows > 1 ? Math.min(76, (availH - rows * nodeHeight) / (rows - 1)) : 0;
+  const contentW = cols * nodeWidth + Math.max(0, cols - 1) * gapX;
+  const contentH = rows * nodeHeight + Math.max(0, rows - 1) * gapY;
+  const startX = insets.x + (availW - contentW) / 2;
+  const startY = insets.top + (availH - contentH) / 2;
+  const positions = new Map<string, AttackChainNodePlacement>();
+  scene.nodes.forEach((node, index) => {
+    const row = Math.floor(index / cols);
+    const inRow = index % cols;
+    const column = row % 2 === 0 ? inRow : cols - 1 - inRow;
+    const raw = projected.get(node.key);
+    positions.set(node.key, {
+      key: node.key,
+      x: startX + column * (nodeWidth + gapX) + nodeWidth / 2,
+      y: startY + row * (nodeHeight + gapY) + nodeHeight / 2,
+      row, column,
+      depth: raw && Number.isFinite(raw.depth) ? raw.depth : 0,
+      perspective: raw && Number.isFinite(raw.perspective) ? raw.perspective : 1,
+    });
+  });
+  const content = layoutContentFromCards(positions, nodeWidth, nodeHeight);
+  if (fits) {
+    const roundedTolerance = 0.01;
+    const inside = content.left >= safe.left - roundedTolerance && content.top >= safe.top - roundedTolerance && content.right <= safe.right + roundedTolerance && content.bottom <= safe.bottom + roundedTolerance;
+    if (!inside) fits = false;
+  }
+  return { mode: 'packed', positions, nodeWidth, nodeHeight, columns: cols, rows, safe, content, fits };
+}

@@ -13,4 +13,7 @@ httpx>=0.27,<1.0
 requests>=2.31,<3.0
 psutil>=5.9,<8.0
 cryptography>=42,<52
+# PostgreSQL/TimescaleDB runtime (t31/t33 coordinate; lock pins 3.3.10 + tzdata 2026.6)
+psycopg[binary]>=3.2,<3.4
+tzdata>=2025.2
 pytest>=8.0,<10.0

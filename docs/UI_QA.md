@@ -1208,3 +1208,142 @@
 - 最终证据 `output/t12-browser/evidence/browser-evidence.json` 及同目录五张截图（`01-local-default.png`、`02-external-masked.png`、`03-external-saved.png`、`04-probe-failed.png`、`05-test-result.png`）；已查看最终测试结果截图，真实暗色主题模态中已配置/保存状态、空密码框、探测原因与测试文案可读。浏览器夹具的外部可用性已配置，因此本地页显示“已选择外部 TTS 服务、本页签只配置本地回退偏好”的提示；没有任何外部配置时的本地默认提示由 jsdom 组件/页面集成测试覆盖，不混称同一夹具。
 - 实测：初始打开为 active 本地页签且不 GET 配置；静音/仅打开设置不合成；切外部才读取配置，密码框为空且状态已配置，输入的非真实测试串只存在密码控件且页面文本、DOM、本地/会话存储、React Query 缓存中均不出现；显式保存只发一次 PATCH，字段仅为公开配置及输入密钥，随后输入清空、显示已保存脱敏状态；真实点击探测显示失败原因与 `outbound_blocked`，不显示成功；真实点击测试仅呈现“已请求浏览器播放音频”、供应商/格式/合成字节数与发声条件，无自动合成或自动确认。
 - 未验证边界：未登录真实后端或访问真实外部 TTS/Azure 服务；真实网络出站、服务端加密存储/审计、配额、延迟与跨域音频来源依赖后端与真实供应商联调；无头夹具的合法 WAV 只验证音频加载/播放 API 请求链，不保证物理扬声器实际发声，也未验证不同操作系统/浏览器的语音列表、自动播放策略、可解码格式或实际音质。未做 Azure 实时服务、完整生产路由 E2E、多浏览器/移动视口或真实用户会话长时间压力；全量与构建是含并发队友改动的快照，需独立验收。无提交、无版本变更、无发布、无凭据读取。
+
+---
+## 36. 2026-12-18 后端快照新鲜度可见标识与多视口响应式修复（F26-01 / F26-02 / t28）
+
+### 36.1 范围与结论口径
+- 本任务仅修改 `src/frontend/src/**` 与本节 `src/docs/UI_QA.md`；只读核对后端 `dashboards` 响应字段，未改后端、依赖、版本，未提交、未发布、未读凭据。以下仅是本成员改动的 jsdom/静态 CSS/构建证据，不是真机或独立验收结论；复用共享工作树的队友改动不认领。
+- 目标来自 t26 真机只读验收：F26-01 陈旧/降级快照被客户端更新时间掩盖；F26-02 390×844 与 1024 宽度 KPI 截断、按钮右裁、Geo 实时流遮球、Topology 3D 场景首屏只见头部。
+
+### 36.2 F26-01：只以后端生成时间为准的新鲜度标识
+- 新增 `pages/screen/backendFreshness.ts`：`deriveBackendFreshness(sources, now)` 读取可选 `generated_at / snapshot_stale / snapshot_age_ms / computing / degraded / window_start / window_end`（窗口回退 `start/end`）。多个响应用最早的有效 `generated_at` 与同一最旧快照的窗口；`snapshot_age_ms` 取最大并与 `now - generatedAt`（非负 elapsed）取较大值，校验非法/未来负年龄。没有任何有效 `generated_at` 返回 `null`，绝不拿 React Query 的 `dataUpdatedAt` 冒充后端生成时间。`formatFreshnessAge` 区分秒、分秒、时/分、天/时；`backendFreshnessState` 优先级 stale > computing > degraded > fresh。`types/screen.ts` 的 `DashboardMeta` 增可选 `snapshot_stale / snapshot_age_ms / computing`。
+- 新增 `pages/screen/components/BackendFreshness.tsx`：有后端生成时间时展示“后端生成 绝对时间 · 距今 N”和状态；`data-testid="backend-freshness"` 携带 `data-state / data-stale / data-degraded / data-error / data-generated-at / data-age-ms`。stale 显示“数据陈旧 · 后台重建中”及醒目但克制的警示样式，computing 显示“数据重建中”，degraded 显示“降级数据”，否则“后端数据”；用 `<details>` 可展开生成时间来源、stale/后台重建、computing 占位、degraded、刷新失败和计算窗口说明，并随当前时间更新年龄。没有 `generated_at` 的旧响应/其它页继续回退原 `ScreenFreshness`，不伪造字段。
+- 四页接入：`TopologyPage.tsx`、`GeoPage.tsx`、`OverviewPage.tsx`、`AttackChainPage.tsx` 的头部分别用本页真实查询 sources 替换客户端新鲜度来源（成功后端时间时不再同时显示旧的 `screen-freshness` 误导）；Overview 用 overview+traffic 两来源，AttackChain 用 index 与当前 chain，Geo 以 `degraded` 字段参与；查询错误、加载状态作为补充标记传入，不把旧成功快照当新数据。
+- `GeoPage.tsx` 页脚仍保留本页数据窗口/生成时间，新增以后端时间戳与 `deriveBackendFreshness` 计算的“后端生成 … · 状态 · 数据年龄 …”，stale 用警示样式且不再称“生成于刚刚”。后端 `degraded=true` 时显示金色降级徽标与明确提示（实际 `unmatched_public` 数量则仍如实列出）；非后端降级但存在未匹配公网 IP 时保留原局部提示，不双重显示。Geo 原生真实 3D 拖拽、点/弧详情和实时流逻辑未被替换。
+
+### 36.3 F26-02：窄屏重排与单滚动面（桌面规则不动）
+- 新增 `useNarrowViewport.ts`：`(max-width: 1279px)` matchMedia 订阅（支持 addEventListener 或旧 addListener），无 matchMedia 环境默认宽屏。新增 `pages/screen/screenF26.css` 由 `layouts/ScreenLayout.tsx` 在既有样式后引入；所有新响应式规则限定在 `@media (max-width: 1279px) / (max-width: 1100px) / (max-width: 640px)` 与 reduced-motion，不改变 1920 桌面基线。
+- `components/ScreenUI.tsx` 只在既有标题、面板头、KPI 结构上添加稳定类名（`tj-screen-header-row/main/title/desc/actions`、`tj-screen-panel-header/heading/actions`、`tj-screen-kpi-label/icon/value-row/value/unit/sub` 等），原 Tailwind 布局、data-testid、aria 保留；`layouts/ScreenLayout.tsx` 仅新增该 CSS 引入，未在本次重写壳层。
+- 头部/面板：≤1279 头部 `height:auto; flex-wrap:wrap`，主标题区可换行，长描述在该断点收起，操作区/面板操作可换行且 `min-width:0; max-width:100%`；≤1100 壳层头部自动高、导航占独立整行并可横向滚动、操作区可换行，避免按钮挤出右缘。表格/图表/拓扑原内容仍由其页面负责。
+- 总览：KPI 行在 JSX 为 2 列（`grid-cols-2 sm:grid-cols-3 xl:grid-cols-6`）；≤640 标签/值/单位/说明均允许换行、取消省略裁切（值允许 `overflow-wrap:anywhere`，23px 数字仍保层级），KPI 行/软提示不被截断。≤1279 总览页面根 `tj-overview-page` 提供单一纵向滚动，内部主栅格/列取消额外内滚和裁切；桌面 `xl:grid-cols-6` 不变。
+- Geo：`useNarrowViewport` 在窄屏默认收起实时攻击流、场景焦点卡、点位详情，地图本身不被浮层遮住且仍可拖/缩放；顶部紧凑开关（`geo-stream-toggle / geo-focus-toggle / geo-point-toggle`，含 `aria-expanded/aria-controls`、明确文案）显式展开，选中点位时自动展开点位卡并在关闭后收起；宽屏无开关、保持原布局。点位详情卡限高可滚动；窄屏地图保留最小高度（≤640 约 430px）；≤1279 页面根高度安排为可纵向滚动。Geo 的聚焦弧开关仅在真实有焦点弧时出现，不伪造数据。
+- Topology：保留既有 3D 相机、节点/关系选中与筛选；`tj-topology-graph-host` 在窄屏有保底高度（约 360px，≤640 约 340px），确保顶部说明后 3D 场景进入首屏。图例/关系筛选不把页面撑出横向裁切（辅助长提示在窄屏收起、横向筛选条自身可滚），3D 读数和控件保留。AttackChain/GIS 既有 3D 布局、四主题样式和 reduced-motion 约定未被本任务改变。
+
+### 36.4 新增/更新测试与实跑结果
+- 新增 `pages/screen/backendFreshness.test.tsx`（7 例）：无/非法 generated_at → null；多来源取最早时间与对应窗口、最大 age、stale/computing/degraded 合并；状态优先级；window_start/end 回退；年龄格式；组件 stale 绝对后端时间与年龄/说明、computing+degraded+error 标记、fresh 切换、无 generated_at 回退旧 `ScreenFreshness`。组件用 fake timers 固定 `now`。
+- 新增 `pages/screen/screenF26.test.ts`（7 例）：读取真实 `screenF26.css` 与 `ScreenLayout.tsx`，核对引入顺序/断点存在、1279 头部与操作区换行、总览单滚动面、640 KPI 不截断与 23px、1100 壳层导航整行横向滚、Geo 点卡限高滚动/地图最小高度、拓扑描述收起与提示隐藏、reduced-motion 规则仍在。只证明静态样式契约，像素溢出由真实浏览器验收。
+- 更新 `GeoPage.runtime.test.tsx`（本文件 17 例）：在 Jest/jsdom mock 窄屏 matchMedia 后断言 Geo 默认折叠与显式展开、点 marker 自动展开点卡且相机不动、宽屏无开关；stale 后端 generated_at 的 header/footer data-state、绝对时间、age、警示和 refetch 转 fresh；degraded+unmatched_public 提示与徽标。
+- 更新 `TopologyPage.test.tsx`（本文件 22 例）：末尾追加 2 例核对后端 stale header、无旧 `screen-freshness`、3D 场景仍挂载、窄屏 host 保底高度/说明/图例/横向筛选规则。更新 `OverviewPage.robustness.test.tsx`（5 例）确认双来源最旧时间/状态、KPI 2/3/6 列与总览页面结构；更新 `AttackChainPage.integration.test.tsx`（3 例）确认后端 stale header 且无旧来源。
+- 最终修改后在本机 Windows、workdir `src/frontend` 实跑：
+
+| 命令（workdir `src/frontend`） | 退出码与实跑结果 |
+| --- | --- |
+| `npm run typecheck` | exit 0，`tsc --noEmit` 无错误 |
+| `npx vitest run src/pages/screen/backendFreshness.test.tsx src/pages/screen/screenF26.test.ts src/pages/screen/GeoPage.runtime.test.tsx src/pages/screen/TopologyPage.test.tsx src/pages/screen/OverviewPage.robustness.test.tsx src/pages/screen/AttackChainPage.integration.test.tsx --reporter=dot` | exit 0，6 文件 / 61 例通过，7.98s（含共享工作树既有 React Router Future Flag 提示） |
+| `npm test -- --reporter=dot` | exit 0，119 个文件 / 954 例通过，27.71s；stderr 为共享工作树既有 Router Future Flag 等提示，无失败/跳过记录 |
+| `npm run build` | exit 0，Vite 10.09s 构建成功；仅作当前共享树构建证据。产物含 OverviewPage / GeoPage / TopologyPage / AttackChainPage 分包，不代表版本发布或真机性能 |
+| `git diff --check` | exit 0，无空白错误；本任务未改版本/提交/发布；零 pyc 核对见交付消息 |
+
+### 36.5 本任务文件清单
+- 新增：`src/frontend/src/pages/screen/backendFreshness.ts`、`backendFreshness.test.tsx`、`components/BackendFreshness.tsx`、`useNarrowViewport.ts`、`screenF26.css`、`screenF26.test.ts`。
+- 修改：`src/frontend/src/types/screen.ts`（可选快照新鲜度字段）、`src/frontend/src/layouts/ScreenLayout.tsx`（仅样式引入）、`src/frontend/src/pages/screen/components/ScreenUI.tsx`（响应式类名）、`OverviewPage.tsx`、`TopologyPage.tsx`、`GeoPage.tsx`、`AttackChainPage.tsx`；以及 `GeoPage.runtime.test.tsx`、`TopologyPage.test.tsx`、`OverviewPage.robustness.test.tsx`、`AttackChainPage.integration.test.tsx`、`src/docs/UI_QA.md`。该清单只声明本成员 t28 的改动，不把同文件内队友先前修改算入。
+
+### 36.6 未验证边界
+- 未运行真实 Chromium/Edge、未在 390×844、1024×768、1920×1080 实际截图或测量 scrollWidth/boundingClientRect；jsdom 不执行媒体查询布局，静态 CSS 用例不是视觉通过证明。真实触摸/软键盘、字体差异、hover/focus、滚动惯性、四主题逐屏与长内容截断需 qa-real 在真实后端和浏览器复验。
+- F26-01 的展示使用后端响应字段/测试夹具模拟的 stale、computing、degraded、generated_at、snapshot_age_ms；本任务未连接运行中的后端或真实数据库验证各页实际字段与快照年龄，也未声称后端重建/调度问题已由前端解决。缺字段的真实响应会回退原逻辑而非报错。
+- 全量/构建是共享工作树快照，可能含同时进行的队友改动；未做性能/内存/AE11Y 全矩阵，没有改后端/版本，也没有提交或发布。独立验收须以真机与更大视口验证为准。
+
+---
+## 37. 2026-12-18 地理态势双视角：3D 动态地球 + 平面世界地图（t30）
+
+### 37.1 范围与交互
+- 仅改地理态势页、样式与测试/文档；3D 地球和平面世界地图由**同一份 GeoIP 响应**驱动：共用落点、攻击弧线、中文国家名（城市保留 GeoIP 原文）、GeoAttackDetail、实时流、国家排行、时间窗、刷新/失效收敛、后端快照新鲜度与降级提示，不新增依赖或外网底图请求。
+- 地图面板上方提供 `geoview-toggle` 切换组（`aria-label="地图视角切换"`），`geoview-globe` / `geoview-flat` 是带 `aria-pressed` 的按钮；默认 3D 地球。`view=globe|flat` 写入 URL 查询参数，缺省/非法值回退 `globe`；切换只替换 `view`，保留 `window`、`scope` 等其他参数。视角不在 geo 查询 key 中，切换不重复发请求；直接打开 `view=flat` 也进入平面地图。
+- 平面世界地图为纯 SVG：采用既有 `worldMap.ts` 的 `WORLD_LAND_PATH` / `WORLD_GRATICULE`，`viewBox="0 0 1000 420"` 等距圆柱投影，绘制陆地、经纬网、落点、带方向箭头与流量粒子的攻击弧线；威胁分级、排序/过滤和 `geoArcs.ts` 共用。3D 球面投影、大圆弧线及拖拽守卫保持原实现。
+- 平面图可用鼠标/触控拖拽平移；滚轮或 Ctrl+滚轮缩放，`+`/`-`/`0` 与按钮缩放/复位，`Escape` 复位；方向键平移，`Shift` 加持方向键加大平移步长；点击国家排行聚焦该落点。相机与 3D 地球相机分开保存：切换视角不丢各自相机与已选点/弧详情；实时刷新保持当前视角的相机和选择；时间窗切换会复位平面相机并清选择，3D 相机沿用既有窗口重置行为。
+- 实体落点、攻击弧及控件上的拖拽不会误触发平移；平面与地球均遵循减少动效（不渲染飞线粒子）、暂停/恢复自动轮播（聚焦后暂停、恢复轮播）与共享的查询暂停语义。主题颜色来自现有 `--tj-*` 变量；窄屏保留地图最小高度 450px 与可折叠覆盖层。既有 `geo-map`、`geo-viewport`、`geo-marker-*`、`geo-arc-*`、`geo-point-detail`、`geo-attack-detail`、`geo-attack-stream`、`geo-campaign-ranking`、`geo-viewport-*` 等契约保留。
+
+### 37.2 本任务文件
+- 修改：`src/frontend/src/pages/screen/GeoPage.tsx`（视角切换、URL 同步、平面底图/相机/交互、共享详情与说明）、`src/frontend/src/pages/screen/screen.css`（视角切换条、平面地图、活动/焦点、响应式与 reduced-motion 规则）、`src/frontend/src/pages/screen/GeoPage.runtime.test.tsx`、`src/docs/UI_QA.md`。
+- 新增：`src/frontend/src/pages/screen/geoFlat.ts`（等距圆柱投影/相机/弧线纯函数）、`src/frontend/src/pages/screen/geoFlat.test.ts`。未改后端、API 类型、既有投影库、版本或依赖。
+
+### 37.3 自动化验证（本机 Windows，workdir `src/frontend`）
+- `geoFlat.test.ts`：覆盖平面投影/可见性、相机平移缩放与聚焦复位、变换矩阵、世界底图与经纬网、弧线控制点与方向以及边界输入；`GeoPage.runtime.test.tsx` 本任务追加 6 例，覆盖默认/切换/URL 回退/参数保留与不重复请求、平面底图与详情同源/中文国名+原文城市、平面拖拽/缩放/键盘/复位、国家聚焦与刷新保持/切视角保留选择、时间窗清选择并复位、CSS 契约；该文件合计 23 例通过。
+- `npm test -- src/pages/screen --reporter=dot`：exit 0，32 个文件 / 249 例通过（14.81s）。
+- 全量 `npm test -- --reporter=dot`：exit 0，120 个文件 / 966 例通过（38.69s），stderr 为共享工作树既有 Router Future Flag 等提示。
+- `npm run build`：exit 0，Vite 18.28s 构建成功；GeoPage 分包 `dist/assets/GeoPage-7j4k5--w.js` 约 129.32 kB（gzip 47.34 kB）。仅为当前共享工作树构建结果，不代表发布或性能/真机验收。
+- `npm run typecheck`：exit 0；`git diff --check`：exit 0（无空白错误）。本任务未提交、未改版本、未发布，零 pyc。
+- 交付前在项目根按任务口径复跑 `npm --prefix src/frontend run typecheck`、`npm --prefix src/frontend test -- src/pages/screen --reporter=dot`、`npm --prefix src/frontend test -- --reporter=dot`、`npm --prefix src/frontend run build`：退出码依次为 0/0/0/0；定向 32 文件 249 例（14.99s）、全量 120 文件 966 例（39.76s）、构建 18.66s。
+
+### 37.4 未验证边界
+- 自动化是 jsdom + mock API 与合成 pointer/wheel/keyboard 事件，没有真实 Chromium/Edge 渲染或截图；未实测 390×844、1024×768、1920×1080 下平面底图、切换条和浮层是否遮挡/截断，也未逐主题做对比度/视觉验收或全键盘/读屏审计。
+- 未连接真实后端做视角切换期间持续 WebSocket/轮询/暂停/1H 时间窗联调，也未测大量落点/弧线的帧率、内存或移动端触控惯性。平面世界地图只是离线概览（既有简化陆地多边形），不用于测绘边界或证明 GeoIP 完整；真实浏览器与四主题验收留待独立复验。
+- 验证结果来自共享工作树快照，可能含队友同时改动；本任务只声明上述页面/样式/测试/文档范围。
+
+---
+## 38. 2026-12-18 F35 小屏回归修复：攻击链高度 / 滚轮滚动 / Geo 排行与地图 / computing 占位（t36）
+
+### 38.1 范围与结构约束
+- 按真机反馈逐项处理 F35-01..05。只改前端源码、相关测试与本 QA；不改后端、API、版本、依赖，不提交、不发布。保留 1920×1080 原布局、四主题变量、既有 data-testid / aria、实时查询 key、暂停/时间窗、双视角切换与 t28 的后端快照新鲜度。
+- ≤1279px 采用**页面根容器单一纵向滚动面**：Grid 只做正常文档流排布，不再以 `minmax(260px,auto)` 固定行电压低列内子项；三列各自跨满单列并恢复明确面板高度。宽屏 xl 多列规则不动。
+
+### 38.2 五项修复
+- **F35-01 攻击链图坍缩/重叠**：≤1279 的 `.tj-attack-chain-page` 自身 `overflow-y:auto`；攻击链 Grid `flex:none;height:auto;overflow-y:visible;grid-auto-rows:auto`，三个直属列 `grid-column:1/-1`，事件、图、证据、时间线在正常文档流逐个出现。`attack-chain-incident-panel` 高度 `clamp(340px,40vh,460px)`，`attack-chain-graph-panel` `clamp(480px,62vh,600px)`，证据 `clamp(360px,44vh,500px)`，时间线 `clamp(280px,34vh,420px)`，全部 `flex:none;min-height:0`；图内部 `tj-ac-3d` 不被父级压缩。
+- **F35-02 总览滚轮被大屏缩放截胡**：`ScreenLayout.tsx` 新增导出纯函数 `canScrollWheelTarget(target,deltaY,boundary)`，从事件目标沿父层到缩放边界（含）查找真正的可纵向滚动元素（计算 `overflow-y` 为 auto/scroll、`scrollHeight > clientHeight + 1`，且朝本次滚轮方向仍有滚动空间）。全局 wheel 监听在忽略守卫与有效 delta 之后、`preventDefault` 之前检查：存在可滚目标则直接 return，让浏览器原生滚动；无可滚余量才执行大屏缩放。保持 `data-zoom-pan-ignore`、Ctrl/缩放按钮与桌面整屏扫轮缩放。
+- **F35-03 1280/1024/768/390 Geo 排行与未知位重叠**：≤1279 的 Geo 根与 Grid 同样改为单一根滚动面，地图面板 body/map `flex:none`；右侧栏 `.tj-geo-side` 的子面板 `flex:none`，国家排行给固定可用高度 `clamp(280px,44vh,420px)` 并取消旧 max-height 压缩，实时流/排行/未知位顺序纵向排列，不再由 flex 压进彼此区域。
+- **F35-04 窄屏 Geo 地图只剩约 99–242px**：不靠增大像素硬撑，而是取消 Grid 260px 行限制和地图 body 的 flex 收缩；地图按自身 CSS 最小高度完整渲染并推动根页面滚动。窄屏 3D 地球保底 430px（≤640）、平面图 450px；≤1279 为 500px。另修复基线 1280×720 地图底缘超出 panel 183px 的裁切：`@media (min-width:1280px) and (max-height:850px)` 下 Geo 根可滚、Grid/map-body/map 自然高度，右侧栏独立可滚、排行高度限制 `clamp(240px,30vh,300px)`，不改变 1920×1080 宽屏布局。
+- **F35-05 computing 占位被误报无流量**：`geoState.ts` 的 `GeoStateFlags` 增加 `computing`；`data.computing=true` 时强制 `noTraffic=false`、`noPublicTraffic=false`，不让占位空数组推导“当前时间窗暂无流量”。`GeoPage.tsx` 在 computing 时优先显示唯一 `geo-computing-note`（后端正在重建、可能仅占位、不能据此判断无流量、完成后自动更新），抑制无流量/降级/未匹配误导说明；空地图标题为“数据重建中”、说明不声称无流量。BackendFreshness 的 `data-state=computing` 与后端生成时间/年龄保持。`computing=false` 的真正空窗仍显示既有 `geo-no-traffic-note`；仅内网流量仍显示 `geo-no-public-note`。
+
+### 38.3 真实 Chromium 复测（合成数据，不是后端联调）
+- 环境：Windows 本机真实 Chrome `159.0.8154.107`，用 `output/qa-geo-dual/qa_lib.py` 对当前构建的 dist 起本地服务并 mock 合成响应；不读凭据、不连接真实生产。主检查主题 `xuanqing`。5 个视口：`1920×1080、1280×720、1024×768、768×1024、390×844`。
+- 专用复核脚本 `output/capture/t36-checks.py` → `t36-checks.json`（日志同名 `.log`）：**done=true，26 项检查全部 PASS，5 视口均无 pageerror/console error/脚本异常**。截图为 `output/capture/t36-{width}-{attack-graph|geo-globe|geo-flat|computing}.png`。
+- 攻击链（各视口均无 panel 重叠，按事件→摘要→阶段→图→证据→时间线纵向）：图 panel 高度/内部舞台高度依次为 1920：549.63/486.38px；1280：264.02/400px（保留宽屏三列）；1024：480/416.75px；768：600/536.75px；390：523.27/430.02px。此前 1024 图仅 18px、768 与 390 仅 2px 的坍缩已消失。
+- Geo 地图实际高度（3D / 平面）：1920：590.75/590.75px；1280：520/520px；1024：500/500px；768：500/500px；390：430/450px。所有视口两视角 map 均完整位于 map panel（contained=true、mapClippedByPanel=false），地图 panel、国家排行、未知位置、实时流（窄屏默认折叠，展开在流内）之间无重叠。1280×720 修复后根容器 scrollHeight 808 / clientHeight 614，在地图区域真实滚轮可从 scrollTop 0→194，底缘不再被隐藏裁切。
+- 滚轮：总览 1024/768/390 在 `.tj-overview-page` 根真实 `mouse.wheel deltaY=420`，scrollTop 均 0→420（修复前为 0）；1920 内容无需滚动，滚轮由大屏缩放接收，`screen-zoom-indicator` aria-label 从“大屏缩放 100%”到“大屏缩放 110%”。1280×720 总览内容刚好 fit，无根滚动余量；滚轮落到内部告警列表时仅滚其自身 9px（scrollHeight 184 / clientHeight 175），没有触发全局缩放。sweep 同时确认 Geo/攻击链/拓扑窄屏可纵向滚。
+- computing 夹具（空 points/arcs/countries、has_traffic=false、degraded=true、computing=true）在 5 视口全部 PASS：只渲染 `geo-computing-note`，无 `geo-no-traffic-note` / `geo-no-public-note` / `geo-backend-degraded-note`，空地图标题“数据重建中”，正文不含“当前时间窗暂无流量”，BackendFreshness 为 computing；没有把重建占位误报为空窗。
+- 全路由响应式 sweep：脚本 `output/capture/t36-responsive.py`，结果 `t36-responsive-summary.json` / `.log`，5 视口×4 路由均 done，页面错误/console error 均 0。通用 heuristic 仍标出的 **1280×720 壳层/导航横向 overflow、footer 跑马灯裁剪/部分标签裁剪** 与该 sweep 基线相同，未由本任务修改，不能写成本任务已修；其余缺陷项数值以专用检查为准。
+- 脚本修过测量错误后重跑（overlaps helper 未 return、overview 只查后代漏根自身、1920 应走缩放而非滚动）；是验证工具问题，不是产品通过依据。上述边界来自 DOM bounding rect、scrollTop 与可访问名称回读；未由人眼逐张审图。
+
+### 38.4 新增/更新测试与最终验证
+- 新增 `layouts/ScreenLayout.wheel.test.ts` 6 例：可滚容器向下/向上余量、边界、hidden/visible、嵌套内层到底转外层、只寻找到 boundary、delta 非法/非 Element。新增 `GeoPage.runtime.test.tsx` 2 例（computing 占位不误报无流量；computing=false 真正空窗/仅内网仍按旧提示），本文件合计 25 例。`geoState.test.ts` 追加 2 例；`screenF26.test.ts` 追加 4 例并核对实际 CSS 的 F35 小屏与 1280 矮屏规则、onWheel 检查顺序，该文件合计 11 例。旧断言未删、未 skip。
+- 最终在本机 Windows、workdir `src/frontend` 顺序实跑：`npm run typecheck` exit 0；4 个定向文件 `ScreenLayout.wheel.test.ts` / `geoState.test.ts` / `screenF26.test.ts` / `GeoPage.runtime.test.tsx` 共 **4 文件 / 49 例**通过（9.06s）；全量 `npm test -- --reporter=dot` exit 0，**121 文件 / 980 例**通过（37.90s；stderr 仅共享工作树既有 React Router Future Flag 提示）；最后源码/CSS 修改后 `npm run build` exit 0，Vite 17.97s 成功（共享工作树构建证据，非发布）；`git diff --check` exit 0；本任务未提交、未改版本、未发布，交付时核对零 pyc/pyo。
+- 改动：修改 `src/frontend/src/layouts/ScreenLayout.tsx`、`src/frontend/src/pages/screen/geoState.ts`、`GeoPage.tsx`、`screenF26.css`、`geoState.test.ts`、`GeoPage.runtime.test.tsx`、`screenF26.test.ts`、`src/docs/UI_QA.md`；新增 `src/frontend/src/layouts/ScreenLayout.wheel.test.ts`。截图/测量脚本/JSON 位于 `output/capture/t36-*`，不属产品源码。
+
+### 38.5 未验证边界
+- 真实浏览器测量使用合成夹具与 xuanqing 主题，未连接真实后端、数据库、WebSocket 或真实大规模点/弧；未逐像素对比四主题、深浅色对比度、hover/focus/触摸/软键盘/读屏。样式未改主题变量，全量原有主题/功能测试通过，但不等于四主题真机视觉验收通过。
+- 未跑性能、帧率、内存或长时自动刷新；未验证超高/超窄或字体缩放下长期布局。1280×720 通用 sweep 的壳层横向溢出与基线同值，属既有、非 F35 修复范围；1280 宽屏三列攻击链图 panel 仍为较小历史高度（图内部舞台可见），F35 的五项验收以 1024/768/390 及 1920 保持为准。
+- 未做独立验收，留 qa-real 在同一构建/独立环境复验所有视口与 F35 要点；交付/构建是共享工作树快照，可能含队友并行修改，本任务只声明以上文件归属。
+
+---
+## 39. 2026-12-18 F37-01 攻击链紧凑舞台修复与阶段标注（t40）
+
+### 39.1 目标与改动范围
+- 独立复验 F37-01：1280×720/1280×800/768×1024/390×844 的攻击链 3D 卡片被裁切或重叠，1920×1080 原透视构图也必须保留。本任务只修攻击链的舞台尺寸、自适应布局和紧凑模式下的阶段标注，不改攻击链页面高度/CSS、不改其他大屏页面、API、依赖、版本，不提交、不发布。
+- 修改 `src/frontend/src/pages/screen/attackChain3d.ts`：`layoutAttackChainNodes` 的 projected 可行性保留顶部/底部安全区与两两不相交检查，水平只留 2px 舞台边缘守卫（不再用旧的宽横向安全区把本来能容纳的宽图逼成 packed）。因此 1920×1080 与 1024×768 保留透视投影构图；1280 矮舞台及 768/390 宽度仍按真实几何回落 packed。
+- 修改 `src/frontend/src/pages/screen/AttackChainGraph3D.tsx`：舞台测量改为真实 `Math.round(rect.width/height)` 作为 SVG viewBox，仅在已测得正值过小时安全夹到至少 240×160；无测量（如 jsdom）仍回退既有宽高。此前把 1280×720 的真实 606×201 舞台高度抬到 260，SVG 又被等比缩小，138×48 的卡片实际只剩约 107×37；修复后真实舞台高度 201/271 等直接决定布局，不再二次缩放压缩卡片。
+- 同一组件只改 packed 的阶段可视化：环境门环与轴线保留并随相机旋转（spine/phase 背景降低不透明度）；不在固定卡片位置渲染原始投影的浮动阶段圆标，改为每张真实卡片上方渲染阶段序号/名称/数量标签，带 `data-packed-phase`、`data-packed-node` 与既有 phase-label 类。projected 模式继续使用原门环、标签与透视节点；不预选关系、不改变既有 data-testid/aria、选中/详情、拖拽/键盘/滚轮、暂停/实时和 scope 契约。
+
+### 39.2 回归测试（新增，不删旧断言）
+- `attackChain3d.test.ts` 追加 2 例（本文件共 8 例）：用真实舞台尺寸验证 913.61×486.38、981.06×416.75 为 projected；606.41×200.77、735.28×536.75 为 packed 4×1；368×430.02 为 packed 2×2 且 snake 顺序正确。逐项断言卡片尺寸/内容位于舞台、两两不相交；节点数 1..16 时 singleton 不打包、其余全部拟合且最小可读尺寸 ≥108×40，无越界/重叠。
+- `AttackChainGraph3D.test.tsx` 追加 1 例（本文件共 11 例）：spy `getBoundingClientRect` 返回 606×201，断言 `viewBox="0 0 606 201"`、3 个阶段门都存在、4 张实际卡片仍为 138×48；每个 packed 标签跟随对应 `data-node-key`、文本为两位数阶段序号 · 名称 · 1、无卡片/标签越界或相交；旋转后 yaw 与阶段门环 `d` 改变。该用例还保留不显示旧非 packed 投影标签的差异断言。
+
+### 39.3 本机验证与真实 Chromium 复测
+- workdir `src/frontend`，最终源码改动后的实跑：`npm run typecheck` exit 0；`npx vitest run src/pages/screen/AttackChainGraph3D.test.tsx src/pages/screen/attackChain3d.test.ts` exit 0，2 文件 / 19 例；`npx vitest run`（全量）exit 0，**121 文件 / 983 例**通过（38.84s，stderr 为共享树既有 Router Future Flag 等提示）；`npm run build` exit 0（9.99s）。全量旧 980 例保持通过，新增 3 例，没有 skip/删除旧断言。
+- 使用当前重建的 dist 和合成 API 夹具，真实 Chromium `159.0.8154.107`，6 视口 × 4 主题，脚本 `output/capture/t40-browser-qa.py`，结果 `t40-browser-qa-summary.json` / `t40-browser-qa.log`：**24/24 PASS**，四主题几何一致，每例 errors/consoleErrors=0、卡片重叠 0、卡片不可见 0、文字不可见 0，`dist_unchanged=true`；同时已重新生成 24 张 `output/capture/t40-<theme>-<WxH>.png`。
+
+| 视口 | 实际布局（四主题一致） | viewBox 舞台宽×高 | 图面板高 | 最小卡片命中比例 | 最小文字命中比例 |
+| --- | --- | --- | --- | --- | --- |
+| 1280×720 | packed 4×1，138×48 | 606.41×200.77 | 264.02 | 0.99909 | 1 |
+| 1280×800 | packed 4×1，138×48 | 606.41×270.75 | 334 | 0.99894 | 1 |
+| 1024×768 | projected，138×48 | 981.06×416.75 | 480 | 0.99623 | 1 |
+| 768×1024 | packed 4×1，138×48 | 735.28×536.75 | 600 | 0.99879 | 1 |
+| 390×844 | packed 2×2，138×48 | 368×430.02 | 523.27 | 0.99894 | 1 |
+| 1920×1080 | projected，138×48 | 913.61×486.38 | 549.63 | 0.99849 | 1 |
+
+- 逐像素 `elementFromPoint` 按每个节点卡片 1px 采样验证：所有真实卡片完整、内部区域无覆盖、四个文本都在各自卡片内且命中比例 1；这些是 DOM 几何测量，不以截图里“看起来可见”代替。1920×1080/1024×768/768×1024/390×844/1280×720 的舞台和面板数值以同一构建量得；整屏三列在 1920 仍为原布局，1280 宽屏矮面板保留既有页面高度设计，现在图内卡片已铺满可用舞台。
+- 紧凑阶段标注/旋转二次真浏览器检查：脚本 `output/capture/t40-packed-labels-qa.py`，结果 `t40-packed-labels-summary.json` / `.log`，**24/24 PASS**。16 个 packed 用例均有 4 个唯一阶段标签（如 `01 · 侦察 · 1`、`02 · 初始访问 · 1`、`06 · 横向移动 · 1`、`08 · 数据渗出 · 1`），文本和实际卡片一一对应，完整位于舞台/视口内，标签两两及与卡片均无重叠，opacity=1。1024 与 1920 的 projected 用例标签数为 0（继续使用原投影圆标）。16 个 packed 用例真实按 ArrowRight 后 yaw 从 -18.0 到 -6.0，四个阶段门环 path 的 d 全部变化，证明 packed 未冻结 3D 旋转。
+
+### 39.4 未验证边界
+- 是真 Chromium，但为本地静态 dist + 合成响应夹具，不声称真实后端数据/所有节点分布/WebSocket 长时间刷新均已验证；没有跑帧率、内存、低端设备性能或真实手机触控。文字/卡片验证仍是几何与命中测量，不是人工逐张截图审美审阅，也没有重新做四主题对比度/全键盘/读屏审计。
+- 复核截图由脚本输出，未使用图像理解模型判定；QA 的 24/24 为本成员自测，不代替 qa-real 独立复验。全量/构建为共享工作树当时快照，可能含队友并行改动；本任务未提交、未改版本、未发布、未读凭据，零 pyc。本任务变更文件仅上述 2 个源码 + 2 个测试 + 本 QA；`output/capture/t40-*` 是测试证据脚本/日志/截图，不是产品源码。

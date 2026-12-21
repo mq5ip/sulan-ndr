@@ -42,15 +42,19 @@ describe('RuntimeVersionLabel', () => {
     versionMock.mockReset();
   });
 
-  it('shows runtime version and build from GET /version', async () => {
+  it('shows only the short runtime version from GET /version while keeping build as data', async () => {
     const info: VersionInfo = { name: 'Sulan NDR', version: '1.4.0', api_version: 'v1', build: 'b-20261215', git_commit: 'deadbeef', python_version: '3.14.3' };
     versionMock.mockResolvedValue(info);
-    render(<RuntimeVersionLabel testId="rv" />, { wrapper: wrap(makeClient()) });
+    render(<RuntimeVersionLabel showBuild testId="rv" />, { wrapper: wrap(makeClient()) });
     const el = await screen.findByTestId('rv');
     await waitFor(() => expect(el.getAttribute('data-version-source')).toBe('runtime'));
     expect(el.getAttribute('data-build')).toBe('b-20261215');
-    expect(el.textContent).toContain('v1.4.0');
-    expect(el.textContent).toContain('build b-20261215');
+    expect(el.textContent).toBe('v1.4.0');
+    expect(el.textContent).not.toContain('build');
+    expect(el.textContent).not.toContain('b-20261215');
+    expect(el.getAttribute('title')).toContain('v1.4.0');
+    expect(el.getAttribute('title')).not.toContain('build');
+    expect(el.getAttribute('title')).not.toContain('b-20261215');
   });
 
   it('falls back to the frontend build version when /version fails and hides build', async () => {
@@ -64,18 +68,20 @@ describe('RuntimeVersionLabel', () => {
     expect(el.getAttribute('title')).toContain('/version');
   });
 
-  it('renders stacked layout with name, version and build placeholder', async () => {
+  it('renders stacked layout with name and short version only even when build is present', async () => {
     versionMock.mockResolvedValue({ name: 'Sulan NDR', version: '2.0.0', api_version: 'v1', build: '42' });
     render(<RuntimeVersionLabel layout="stacked" testId="rv" />, { wrapper: wrap(makeClient()) });
     const el = await screen.findByTestId('rv');
     await waitFor(() => expect(el.getAttribute('data-version-source')).toBe('runtime'));
+    expect(el.getAttribute('data-build')).toBe('42');
     expect(el.textContent).toContain('Sulan NDR');
     expect(el.textContent).toContain('v2.0.0');
-    expect(el.textContent).toContain('build');
-    expect(el.textContent).toContain('42');
+    expect(el.textContent).not.toContain('build');
+    expect(el.textContent).not.toContain('42');
+    expect(el.getAttribute('title')).toBe('运行时版本 v2.0.0（来自 GET /version）');
   });
 
-  it('useRuntimeVersion exposes resolved fields', async () => {
+  it('useRuntimeVersion still exposes build for upgrade checks and diagnostics', async () => {
     versionMock.mockResolvedValue({ name: 'Sulan NDR', version: '3.1.4', api_version: 'v1', build: 'x1' });
     const captured: { current: ReturnType<typeof useRuntimeVersion> | null } = { current: null };
     function Probe() {

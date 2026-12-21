@@ -37,6 +37,7 @@ from app.core import (
     to_iso,
     utcnow,
 )
+from app.core.db import merge_jsonb_columns
 from app.core.security import generate_probe_token, hash_token
 from app.models.alert import Alert
 from app.models.distributed import (
@@ -872,23 +873,13 @@ def _merge_flow(db: Session, existing: Flow, values: dict[str, Any]) -> None:
     if values.get("http"):
         existing.http = values["http"]
     incoming_meta = values.get("meta") or {}
-    if incoming_meta and db.get_bind().dialect.name == "sqlite":
-        # Mirror _merge_flow's dict.update semantics with JSON_SET keyed by
-        # each incoming metadata field.  Only those keys are written, so an
-        # asynchronous app_identification (or another metadata writer) that
-        # commits concurrently is not overwritten by this stale ORM snapshot.
-        args: list[Any] = [func.coalesce(Flow.meta, func.json("{}"))]
-        for key, value in incoming_meta.items():
-            path = "$." + json.dumps(str(key), ensure_ascii=False)
-            args.append(path)
-            args.append(func.json(json.dumps(value, ensure_ascii=False, separators=(",", ":"))))
-        stmt = (
-            update(Flow)
-            .where(Flow.id == existing.id)
-            .values(meta=func.json_set(*args))
-            .execution_options(synchronize_session=False)
-        )
-        db.execute(stmt)
+    if incoming_meta and existing.id is not None:
+        # Mirror _merge_flow's dict.update semantics with a JSONB concatenation
+        # keyed by the incoming metadata fields.  Only those keys are written,
+        # so an asynchronous app_identification (or another metadata writer)
+        # that commits concurrently is not overwritten by this stale ORM
+        # snapshot.
+        merge_jsonb_columns(db, Flow, existing.id, incoming_meta)
         merged = dict(existing.meta or {})
         merged.update(incoming_meta)
         set_committed_value(existing, "meta", merged)
@@ -1655,25 +1646,9 @@ def distributed_stats(db: Session) -> dict[str, Any]:
         func.coalesce(func.sum(IngestBatch.byte_size), 0),
         func.max(IngestBatch.received_at),
     ).where(IngestBatch.received_at >= since).group_by(IngestBatch.status)
-    # SQLite otherwise favors ix_ingest_batches_status to satisfy GROUP BY
-    # without a sort, scanning the whole history instead of the 24h slice.
-    # Force the time index (falling back to the portable grouped query if an
-    # older DB has not received the additive index migration yet).
-    if db.get_bind().dialect.name == "sqlite":
-        try:
-            batch_rows = db.execute(
-                text(
-                    "SELECT status, COUNT(*), COALESCE(SUM(byte_size), 0), MAX(received_at) "
-                    "FROM ingest_batches INDEXED BY ix_ingest_batches_received_at "
-                    "WHERE received_at >= :since GROUP BY status"
-                ),
-                {"since": since},
-            ).all()
-        except OperationalError:
-            db.rollback()
-            batch_rows = db.execute(batch_query).all()
-    else:
-        batch_rows = db.execute(batch_query).all()
+    # The receive-time index (ix_ingest_batches_received_at) bounds this
+    # aggregation to the 24h slice; no planner hint is needed on PostgreSQL.
+    batch_rows = db.execute(batch_query).all()
     batches = {"total": 0, "applied": 0, "duplicate": 0, "failed": 0, "partial": 0}
     bytes_24h = 0
     last_batch_at: datetime | None = None

@@ -32,13 +32,13 @@ usage() {
   uninstall   停止并移除服务与程序；默认保留数据、证书与备份；--purge 需确认后彻底删除数据/证书/备份/用户
   status      显示安装清单、服务与容器状态、/version 与一致性
   restart     重启服务并做健康检查
-  backup      创建备份（SQLite 在线热备 + data/ + certs/，默认排除 data/pcap）到 <安装目录>/backups/
+  backup      创建备份（PostgreSQL 自定义 dump + data/ + certs/，默认排除 data/pcap；旧 SQLite 实例保留历史热备）到 <安装目录>/backups/
   restore     从备份恢复：restore <备份文件.tar.gz> 或 restore --latest（恢复前自动做安全备份，失败自动回退；排除 PCAP 的备份保留当前 data/pcap）
   doctor      部署体检：系统/架构/虚拟环境/清单/版本一致性/证书/密钥/权限/健康/磁盘/wheelhouse
 
 常用选项：
   --mode native|docker   部署模式（默认 native）；--docker 等价 --mode docker；--native 等价 --mode native
-  --offline              离线安装/升级：只使用 Linux manylinux wheelhouse（<架构对应目录>），不访问网络
+  --offline              离线安装/升级：只使用 Linux manylinux wheelhouse 与本地数据库包，不访问网络（数据库包另见 --pg-offline-dir）
   --bundle PATH          从离线包（目录、.zip 或 .tar.gz）安装/升级；隐含 --offline。升级已安装实例的推荐方式
   --source DIR           指定发布源目录（默认：脚本所在仓库/发布目录）
   --data-dir DIR         数据目录（默认 <安装目录>/data；仅 install 首次设置）
@@ -48,7 +48,9 @@ usage() {
   --yes, -y              对确认提示自动回答“是”（用于 --purge / restore / 非交互安装）
   --purge                仅 uninstall：彻底删除数据、证书、备份、安装目录与 ndr 用户（不删系统软件包）
   --force                允许在非 openEuler 24.03 系统上继续（其他系统未验证）
-  --skip-deps            跳过 dnf/yum 系统依赖安装（假设 python3/pip/openssl/tar/curl 已安装）
+  --skip-deps            跳过系统依赖安装（dnf/yum/apt；假设 python3/pip/openssl/tar/curl 已安装；不影响 PostgreSQL 自动安装）
+  --skip-postgres-install 跳过本机 PostgreSQL16/TimescaleDB 自动安装与预加载；使用外部/已预装数据库时必须已可用
+  --pg-offline-dir DIR   离线数据库包目录（完整依赖的 RPM 或 DEB）；本轮离线缺数据库时仅从此本地安装，不联网
   --build-frontend       缺少 frontend/dist 时尝试用本机 Node/npm 构建前端
   --latest               仅 restore：使用 backups/ 中最新的备份
   --include-pcap         仅 backup：把 data/pcap 一并打包（默认备份不含 PCAP；升级前备份始终排除）
@@ -64,10 +66,16 @@ usage() {
     安装器 --bundle 直接支持 .zip，未安装 unzip 时自动使用 python3 zipfile 安全解压，也兼容 .tar.gz。
 
 示例：
-  # 原生模式在线安装（openEuler 24.03）
+  # 原生模式在线安装（openEuler 24.03）：自动安装 PostgreSQL 16 + TimescaleDB（官方 EL9 源）并初始化
   sudo bash install.sh install --yes
-  # 原生模式离线安装（使用合并离线包；按本机架构自动选择 wheelhouse）
-  sudo bash install.sh install --offline --bundle sulan-ndr-1.0.0-offline-all.zip --yes
+  # 使用外部或手工预装的 PostgreSQL；不再自动安装本机软件（--skip-postgres-install）
+  sudo bash install.sh install --skip-postgres-install --yes
+  # 完全离线：使用内嵌 wheelhouse 与本地 PostgreSQL16/TimescaleDB RPM/DEB 完整依赖目录
+  sudo bash install.sh install --offline --bundle sulan-ndr-1.0.0-offline-all.zip --pg-offline-dir /opt/pg16-packages --yes
+  # openEuler 官方 EL9 包依赖不满足时：可换 --mode docker（内置 timescaledb 镜像）或离线包；不会静默跳过
+  sudo bash install.sh install --mode docker --yes
+  # 原生模式离线安装（已预装完整 PostgreSQL16+TimescaleDB，或加 --pg-offline-dir 提供完整本地包；按本机架构选择 wheelhouse）
+  sudo bash install.sh install --offline --bundle sulan-ndr-1.0.0-offline-all.zip --pg-offline-dir /opt/pg16-packages --yes
   # 离线升级
   sudo bash install.sh upgrade --bundle sulan-ndr-1.0.1-offline-all.zip --yes
   # Docker 模式
@@ -108,6 +116,8 @@ ASSUME_YES=0
 PURGE=0
 FORCE=0
 SKIP_DEPS=0
+PG_INSTALL_SKIP=0
+PG_OFFLINE_DIR=""
 BUILD_FRONTEND=0
 ADMIN_PASSWORD_ARG=""
 SYSROOT_ARG=""
@@ -190,6 +200,9 @@ while [ "$#" -gt 0 ]; do
     --purge) PURGE=1 ;;
     --force) FORCE=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
+    --skip-postgres-install) PG_INSTALL_SKIP=1 ;;
+    --pg-offline-dir) _need_val "$@"; PG_OFFLINE_DIR="$2"; shift ;;
+    --pg-offline-dir=*) PG_OFFLINE_DIR="${1#*=}" ;;
     --build-frontend) BUILD_FRONTEND=1 ;;
     --latest) RESTORE_LATEST=1 ;;
     --include-pcap) INCLUDE_PCAP=1 ;;
@@ -283,6 +296,13 @@ check_os() {
   fi
   local detected
   detected="$(ndr_os_field PRETTY_NAME || true)"
+  local detected_id
+  detected_id="$(ndr_os_field ID | tr '[:upper:]' '[:lower:]' || true)"
+  case "$detected_id" in
+    debian|ubuntu|rhel|centos|rocky|almalinux|ol)
+      log_warn "检测到 $detected_id：已启用 PostgreSQL16/TimescaleDB 自动安装与部署脚本路径；整套系统仅对 openEuler 24.03 做基线验证，其他发行版须实机验收"
+      return 0 ;;
+  esac
   if [ "$FORCE" = 1 ] || [ -n "$SYSROOT" ]; then
     log_warn "当前系统为 ${detected:-未知}，不是受支持的 openEuler 24.03 LTS；继续执行（--force/测试模式），其他系统未验证"
   else
@@ -358,6 +378,15 @@ install_dependencies() {
       log_info "安装系统依赖（yum）: ${pkgs[*]}"
       if ! run_step "yum install" yum install -y "${pkgs[@]}"; then
         die "yum 安装系统依赖失败：请检查软件源/网络，或预装依赖后使用 --skip-deps" 1
+      fi
+    elif command -v apt-get >/dev/null 2>&1 && grep -Eq '^ID="?(debian|ubuntu)"?$' /etc/os-release; then
+      local apt_pkgs=(python3 python3-pip python3-venv python3-dev gcc libssl-dev openssl tar curl ca-certificates)
+      log_info "安装系统依赖（apt-get，Debian/Ubuntu）: ${apt_pkgs[*]}"
+      if ! run_step "apt-get update" env DEBIAN_FRONTEND=noninteractive apt-get update; then
+        die "apt-get update 失败：请检查软件源/网络；离线环境可先准备 DEB 后使用 --skip-deps" 1
+      fi
+      if ! run_step "apt-get install" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${apt_pkgs[@]}"; then
+        die "apt-get 安装系统依赖失败：请检查软件源/网络；离线环境可先准备 DEB 后使用 --skip-deps" 1
       fi
     else
       log_warn "未找到 dnf/yum，假定系统依赖（python3/python3-pip/gcc/openssl/tar/curl）已预装"
@@ -636,7 +665,7 @@ copy_release_payload() {
     log_error "发布源缺少 LICENSE（MPL-2.0）：$src/LICENSE"
     return 1
   fi
-  for f in Dockerfile Dockerfile.dockerignore docker-compose.yml docker-compose.host.yml docker-entrypoint.sh healthcheck.py migrate.py backup.py; do
+  for f in Dockerfile Dockerfile.dockerignore docker-compose.yml docker-compose.host.yml docker-entrypoint.sh healthcheck.py migrate.py backup.py restore_postgres.py postgres_setup.py postgres_install.py migrate_sqlite_to_pg.py; do
     if [ -f "$src/deploy/$f" ]; then cp "$src/deploy/$f" "$rel/deploy/$f"; fi
   done
   cp -R "$src/deploy/lib" "$rel/deploy/lib"
@@ -667,7 +696,7 @@ copy_release_payload() {
     "git_commit=$REL_GIT_COMMIT" "arch=$ARCH" "release=$REL_NAME" "created_at=$(ndr_now_utc)" "license=MPL-2.0" "edition=$REL_EDITION"
   ndr_inject_frontend_version "$rel/frontend/dist" "$REL_VERSION" "$REL_BUILD"
   chmod 755 "$rel/install.sh" 2>/dev/null || true
-  if [ -d "$rel/deploy" ]; then chmod 755 "$rel/deploy/docker-entrypoint.sh" "$rel/deploy/healthcheck.py" "$rel/deploy/migrate.py" "$rel/deploy/backup.py" 2>/dev/null || true; fi
+  if [ -d "$rel/deploy" ]; then chmod 755 "$rel/deploy/docker-entrypoint.sh" "$rel/deploy/healthcheck.py" "$rel/deploy/migrate.py" "$rel/deploy/backup.py" "$rel/deploy/restore_postgres.py" "$rel/deploy/postgres_setup.py" "$rel/deploy/postgres_install.py" "$rel/deploy/migrate_sqlite_to_pg.py" 2>/dev/null || true; fi
   return 0
 }
 
@@ -854,6 +883,18 @@ init_env_file() {
   ndr_env_set "$ENV_FILE" NDR_IMAGE "sulan-ndr"
   ndr_env_set "$ENV_FILE" NDR_IMAGE_TAG "${REL_VERSION}-${ARCH}"
   ndr_env_set "$ENV_FILE" NDR_BUILD_CONTEXT "$REL_DIR"
+  ndr_env_set "$ENV_FILE" NDR_TSDB_ENABLED "1"
+  if [ "$MODE" = "docker" ]; then
+    local pg_pw pg_port pg_existing_url
+    pg_existing_url="$(ndr_env_get "$ENV_FILE" NDR_DATABASE_URL 2>/dev/null || true)"
+    pg_pw="$(ndr_env_get "$ENV_FILE" NDR_DB_PASSWORD 2>/dev/null || true)"
+    pg_port="${NDR_DB_PORT:-5432}"
+    case "$pg_port" in ""|*[!0-9]*) die "NDR_DB_PORT 必须为数字: $pg_port" 2 ;; esac
+    if [ -z "$pg_pw" ]; then pg_pw="$(ndr_random_password)"; ndr_env_set "$ENV_FILE" NDR_DB_PASSWORD "$pg_pw"; fi
+    if [ -z "$pg_existing_url" ]; then
+      ndr_env_set "$ENV_FILE" NDR_DATABASE_URL "postgresql+psycopg://sulan_ndr:${pg_pw}@127.0.0.1:${pg_port}/sulan_ndr"
+    fi
+  fi
   if [ "$write_pw" = 1 ]; then
     ndr_env_set "$ENV_FILE" NDR_INITIAL_ADMIN_PASSWORD "$ADMIN_PASSWORD_PLAIN"
   fi
@@ -863,14 +904,70 @@ init_env_file() {
   chmod 600 "$ENV_FILE" 2>/dev/null || true
 }
 
-run_db_migrate() {
+prepare_postgres_packages() {
+  # 原生 fresh/upgrade 共用：仅缺软件/预加载/服务时自动准备，外部数据库或新装 Docker 内置库不在此处理。
+  local rel="$1" helper
+  helper="$rel/deploy/postgres_install.py"
+  [ "$MODE" = "native" ] || return 0
+  if [ "$PG_INSTALL_SKIP" = 1 ]; then
+    log_warn "已跳过本机 PostgreSQL16/TimescaleDB 自动安装（--skip-postgres-install）；后续仍由 postgres_setup.py 校验数据库连接"
+    return 0
+  fi
+  if [ ! -f "$helper" ]; then
+    log_error "发布载荷缺少 deploy/postgres_install.py，无法自动准备 PostgreSQL/TimescaleDB（疑似旧发布包）"
+    return 1
+  fi
+  local -a pgargs=(--env-file "$ENV_FILE")
+  if [ "$OFFLINE" = 1 ] || [ -n "$PG_OFFLINE_DIR" ]; then
+    pgargs+=(--offline)
+  fi
+  if [ -n "$PG_OFFLINE_DIR" ]; then
+    pgargs+=(--pg-offline-dir "$PG_OFFLINE_DIR")
+  fi
+  run_step "PostgreSQL16/TimescaleDB 自动检测、包安装、预加载与服务准备" "$PYTHON_BIN" -B "$helper" "${pgargs[@]}" || {
+    log_error "PostgreSQL/TimescaleDB 自动安装或预加载失败：查看上方包管理器/systemctl/pg_isready 输出；可改用 --pg-offline-dir、--mode docker，或修复已有数据库后 --skip-postgres-install；详见 docs/POSTGRESQL_DEPLOYMENT.md"
+    return 1
+  }
+}
+
+provision_database_native() {
+  # 已有 PostgreSQL URL 时 helper 只保留，不重置口令；旧 sqlite:// 仅在本次升级显式传参后由新 PostgreSQL URL 取代。
+  local rel="$1" url
+  [ "$MODE" = "native" ] || return 0
+  url="$(ndr_env_get "$ENV_FILE" NDR_DATABASE_URL 2>/dev/null || true)"
+  if [ -z "$url" ] || ! printf '%s' "$url" | grep -q '^postgresql+psycopg://'; then
+    local -a setup_args=(--env-file "$ENV_FILE")
+    case "$url" in sqlite://*) setup_args+=(--migrate-legacy-url) ;; esac
+    run_step "原生 PostgreSQL/TimescaleDB 建库与超级用户启用扩展（本机 peer 管理通道）" python3 "$rel/deploy/postgres_setup.py" "${setup_args[@]}" || return 1
+  fi
+  ndr_env_set "$ENV_FILE" NDR_TSDB_ENABLED "1"
+  chmod 600 "$ENV_FILE" 2>/dev/null || true
+  return 0
+}
+
+migrate_legacy_sqlite() {
+  # 仅升级时：旧 SQLite 仍有文件则搬入已启用的 PostgreSQL；成功后保留旧库为 .pre_pg 只读回滚材料。
   local rel="$1" venv_py
+  [ -f "$DATA_DIR/ndr.db" ] || return 0
+  venv_py="$rel/.venv/bin/python"; [ -x "$venv_py" ] || venv_py="$PYTHON_BIN"
+  run_step "SQLite → PostgreSQL 数据迁移（事务提交前校验，不创建 hypertable/PK/FK）" \
+    "$venv_py" -B "$rel/deploy/migrate_sqlite_to_pg.py" --sqlite "$DATA_DIR/ndr.db" --env-file "$ENV_FILE" --require-timescale --quiet --json || return 1
+  if [ -f "$DATA_DIR/ndr.db" ]; then mv "$DATA_DIR/ndr.db" "$DATA_DIR/ndr.db.pre_pg_$(date -u +%Y%m%d%H%M%S)"; fi
+  for ext in -wal -shm -journal; do [ ! -f "$DATA_DIR/ndr.db$ext" ] || mv "$DATA_DIR/ndr.db$ext" "$DATA_DIR/ndr.db.pre_pg$ext"; done
+}
+
+run_db_migrate() {
+  local rel="$1" venv_py db_url tsdb
   venv_py="$rel/.venv/bin/python"
   if [ ! -x "$venv_py" ]; then venv_py="$PYTHON_BIN"; fi
-  run_step "数据库初始化/兼容迁移（$rel/deploy/migrate.py）" env \
-    NDR_DATA_DIR="$DATA_DIR" NDR_ENV="production" NDR_DEMO_MODE="false" NDR_SEED_DEMO="false" NDR_EDITION="release" \
-    NDR_INITIAL_ADMIN_PASSWORD="${ADMIN_PASSWORD_PLAIN:-}" \
-    "$venv_py" "$rel/deploy/migrate.py"
+  db_url="$(ndr_env_get "$ENV_FILE" NDR_DATABASE_URL 2>/dev/null || true)"
+  tsdb="$(ndr_env_get "$ENV_FILE" NDR_TSDB_ENABLED 2>/dev/null || true)"
+  if [ -z "$db_url" ] || ! printf '%s' "$db_url" | grep -q '^postgresql+psycopg://'; then
+    log_error "数据库初始化要求 NDR_DATABASE_URL 指向 PostgreSQL；拒绝回退 SQLite"
+    return 1
+  fi
+  # URL/口令只经子进程环境传递，不展开为命令参数或写日志。
+  run_step "数据库初始化/兼容迁移（$rel/deploy/migrate.py）" bash -c 'set -a; . "$1"; set +a; shift; export NDR_DATA_DIR NDR_ENV=production NDR_DEMO_MODE=false NDR_SEED_DEMO=false NDR_EDITION=release; exec "$@"' _ "$ENV_FILE" "$venv_py" "$rel/deploy/migrate.py"
 }
 
 render_unit_to_system() {
@@ -1192,7 +1289,21 @@ backup_create() {
       pcap_note="$pcap_note，快速压缩 level 1"
     fi
   fi
-  run_step "创建备份（SQLite 在线热备 + data/ + certs/；$pcap_note）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label" "${extra[@]}"
+  local -a dbargs=()
+  if [ -f "$ENV_FILE" ] && grep -Eq '^[[:space:]]*(export[[:space:]]+)?NDR_DATABASE_URL=postgres' "$ENV_FILE"; then
+    dbargs=(--env-file "$ENV_FILE")
+    run_step "创建备份（PostgreSQL pg_dump 自定义归档 + data/ + certs/；$pcap_note）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label" "${dbargs[@]}" "${extra[@]}"
+  else
+    run_step "创建备份（PostgreSQL pg_dump 或历史 SQLite 备份 + data/ + certs/；$pcap_note）: $out" python3 "$tool" create --data-dir "$DATA_DIR" --certs-dir "$CERTS_DIR" --output "$out" --version "$ver" --build "$build" --label "$label" "${extra[@]}"
+  fi
+}
+
+restore_pg_from_backup() {
+  # 只把固定成员 backup/postgresql.dump 交给 pg_restore；数据库地址/口令经 env-file 进入子进程。
+  local backup="$1" tool
+  tool="$(backup_tool)"
+  if [ ! -f "$ENV_FILE" ]; then log_warn "缺少运行环境文件，无法定位 PostgreSQL: $ENV_FILE"; return 1; fi
+  python3 "$(dirname "$tool")/restore_postgres.py" --archive "$backup" --env-file "$ENV_FILE"
 }
 
 restore_db_from_backup() {
@@ -1203,6 +1314,11 @@ restore_db_from_backup() {
   fi
   tmp="$(mktemp -d)"
   backup_src="$(posix_path "$backup")"
+  if tar -tzf "$backup_src" 2>/dev/null | grep -qx 'backup/postgresql.dump'; then
+    rm -rf "$tmp"
+    restore_pg_from_backup "$backup"
+    return $?
+  fi
   if ! tar -xzf "$backup_src" -C "$tmp" data/ndr.db 2>/dev/null; then
     rm -rf "$tmp"
     log_warn "备份中不含 data/ndr.db（可能备份时数据库尚未创建），跳过数据库恢复"
@@ -1306,6 +1422,18 @@ cmd_install() {
   OLD_VERSION=""; OLD_BUILD=""; OLD_RELEASE_DIR=""
   init_env_file fresh
   if [ "$MODE" = "native" ]; then
+    if ! prepare_postgres_packages "$REL_DIR"; then
+      rm -rf "$REL_DIR"
+      die "PostgreSQL/TimescaleDB 自动安装失败，安装未完成；请按上方线索修复或准备离线数据库包后重试" 1
+    fi
+    if ! provision_database_native "$REL_DIR"; then
+      rm -rf "$REL_DIR"
+      die "PostgreSQL/TimescaleDB 准备失败：请先安装并启动 PostgreSQL，安装 timescaledb 扩展包、设置 shared_preload_libraries=timescaledb 后重启；详见 docs/DEPLOYMENT.md" 1
+    fi
+    if ! migrate_legacy_sqlite "$REL_DIR"; then
+      rm -rf "$REL_DIR"
+      die "遗留 SQLite 数据迁移失败（原库未改动）；修复后重试" 1
+    fi
     if ! run_db_migrate "$REL_DIR"; then
       rm -rf "$REL_DIR"
       die "数据库初始化/兼容迁移失败，安装未完成（详见 $NDR_LOG_FILE）" 1
@@ -1371,6 +1499,8 @@ upgrade_rollback() {
       log_error "数据库从备份恢复失败（备份：$backup_file）"
       old_ok=0
     fi
+  elif tar -tzf "$backup_file" 2>/dev/null | grep -qx 'backup/postgresql.dump'; then
+    if ! restore_pg_from_backup "$backup_file"; then log_error "PostgreSQL（Docker）回滚失败: $backup_file"; old_ok=0; fi
   fi
   if ! switch_current "$old_rel"; then
     log_error "切换 current 到旧版本失败: $old_rel"
@@ -1518,6 +1648,15 @@ do_upgrade() {
   #    随后执行数据库兼容迁移（native；docker 由容器启动时初始化）
   init_env_file upgrade
   if [ "$MODE" = "native" ]; then
+    if ! prepare_postgres_packages "$REL_DIR"; then
+      upgrade_rollback "$backup_file" "$old_env_copy" "$old_state_copy" "$OLD_RELEASE_DIR" "$old_port" "PostgreSQL/TimescaleDB 自动安装或预加载失败"
+    fi
+    if ! provision_database_native "$REL_DIR"; then
+      upgrade_rollback "$backup_file" "$old_env_copy" "$old_state_copy" "$OLD_RELEASE_DIR" "$old_port" "PostgreSQL/TimescaleDB 准备失败"
+    fi
+    if ! migrate_legacy_sqlite "$REL_DIR"; then
+      upgrade_rollback "$backup_file" "$old_env_copy" "$old_state_copy" "$OLD_RELEASE_DIR" "$old_port" "SQLite→PostgreSQL 数据迁移失败"
+    fi
     if ! run_db_migrate "$REL_DIR"; then
       log_error "数据库兼容迁移失败，回滚到旧版本 $OLD_VERSION"
       upgrade_rollback "$backup_file" "$old_env_copy" "$old_state_copy" "$OLD_RELEASE_DIR" "$old_port" "数据库兼容迁移失败"
@@ -1813,6 +1952,18 @@ cmd_restore() {
     cp -R "$tmp/certs/." "$CERTS_DIR/"
   fi
   chown -R "$NDR_USER:$NDR_USER" "$DATA_DIR" "$CERTS_DIR" 2>/dev/null || true
+  # PostgreSQL 备份：在服务停止时恢复数据库；不含 SQLite 快照，data/ 的 PCAP 等仍照常恢复。
+  if [ -f "$tmp/backup/postgresql.dump" ] && tar -tzf "$archive_src" 2>/dev/null | grep -qx 'backup/postgresql.dump'; then
+    if ! restore_pg_from_backup "$archive"; then
+      log_error "PostgreSQL 数据恢复失败；尝试回退到恢复前安全备份: $safety"
+      restore_pg_from_backup "$safety" || log_error "PostgreSQL 回滚失败，需人工使用 $safety 恢复；服务不会启动"
+      rm -rf "$DATA_DIR"; if [ -d "$old_data" ]; then mv "$old_data" "$DATA_DIR"; fi
+      if [ -d "$old_certs" ]; then rm -rf "$CERTS_DIR"; mv "$old_certs" "$CERTS_DIR"; fi
+      rm -rf "$tmp"
+      if [ "$MODE" = "native" ]; then start_service_native || true; else docker_up "$CURRENT_LINK" || true; fi
+      exit 1
+    fi
+  fi
   local started=0
   if [ "$MODE" = "native" ]; then
     if start_service_native; then started=1; fi
@@ -1827,6 +1978,9 @@ cmd_restore() {
   fi
   log_error "恢复后健康检查失败，回退到恢复前的数据与证书"
   if [ "$MODE" = "native" ]; then stop_service_native || true; else docker_down "$CURRENT_LINK" || true; fi
+  if [ -f "$tmp/backup/postgresql.dump" ]; then
+    restore_pg_from_backup "$safety" || log_error "PostgreSQL 回滚失败，需人工使用 $safety 恢复"
+  fi
   if [ "$partial" = 1 ] && [ -d "$old_data" ] && [ -d "$DATA_DIR" ]; then
     # 合并恢复时从 old_data 移出的未入包项（如 pcap）先移回 old_data，回滚才不会丢数据。
     local ent base

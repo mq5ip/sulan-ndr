@@ -92,3 +92,26 @@ describe('AttackChainPage 3D path drilldown integration', () => {
     expect(screen.getByTestId('attack-chain-evidence').textContent).toContain('核心数据库');
   });
 });
+
+describe('F26 AttackChainPage 后端快照新鲜度', () => {
+  it('链索引快照陈旧时头部显式标注，不把客户端更新时刻当生成时间', async () => {
+    const oldIso = new Date(Date.now() - 300_000).toISOString();
+    mocks.attackChains.mockResolvedValue({
+      chains: [{ incident_id: 101 }],
+      generated_at: oldIso,
+      snapshot_stale: true,
+      snapshot_age_ms: 300_000,
+    });
+    renderPage();
+    await screen.findByTestId('attack-chain-graph');
+    const badge = screen.getByTestId('backend-freshness');
+    expect(badge.getAttribute('data-state')).toBe('stale');
+    expect(badge.getAttribute('data-stale')).toBe('true');
+    expect(badge.getAttribute('data-generated-at')).toBe(oldIso);
+    expect(Number(badge.getAttribute('data-age-ms'))).toBeGreaterThanOrEqual(300_000);
+    expect(badge.querySelector('summary')!.textContent).toContain('数据陈旧 · 后台重建中');
+    expect(badge.textContent).toContain('不是客户端请求完成时间');
+    expect(screen.queryByTestId('screen-freshness')).toBeNull();
+    expect(screen.getByTestId('attack-chain-page').className).toContain('tj-attack-chain-page');
+  });
+});
