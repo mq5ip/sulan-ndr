@@ -333,7 +333,7 @@ export function ScreenEmpty({
   className?: string;
 }) {
   return (
-    <div className={cn('flex h-full min-h-[120px] flex-col items-center justify-center gap-2 px-4 py-4 text-center', className)}>
+    <div className={cn('flex h-full min-h-[72px] flex-col items-center justify-center gap-2 px-4 py-4 text-center', className)}>
       <span className="flex h-10 w-10 items-center justify-center rounded-full border border-line-1 bg-bg-2 text-ink-4" aria-hidden>
         {icon ?? <Inbox size={18} />}
       </span>

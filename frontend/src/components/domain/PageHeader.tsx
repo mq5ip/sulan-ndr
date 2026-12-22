@@ -47,7 +47,7 @@ export function PageHeader({ title, description, actions, meta, breadcrumb, icon
           {description ? <p className="mt-1 max-w-[80ch] text-body text-ink-3">{description}</p> : null}
           {meta ? <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-small text-ink-3">{meta}</div> : null}
         </div>
-        {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+        {actions ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
       </div>
     </header>
   );

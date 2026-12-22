@@ -16,7 +16,7 @@ export function EmptyState({ icon, title = '暂无数据', description, action, 
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-center text-center',
+        'tj-empty-state flex flex-col items-center justify-center text-center',
         compact ? 'gap-1.5 px-4 py-6' : 'gap-2.5 px-6 py-12',
         className,
       )}

@@ -760,7 +760,7 @@ export default function EventDetailPage() {
                   </SectionCard>
 
                   <div className="grid gap-4 xl:grid-cols-3">
-                    <div className="space-y-4 xl:col-span-2">
+                    <div className="min-w-0 space-y-4 xl:col-span-2">
                       {nodesByPhase.map(({ phase, nodes: list }) => (
                         <SectionCard key={phase} title={killChainLabel(phase)} description={`${list.length} 个节点`} padding="sm">
                           <ol className="space-y-2">
@@ -771,8 +771,8 @@ export default function EventDetailPage() {
                                 <li key={n.node_key || n.id || n.label} className="flex items-start gap-3 rounded-md border border-line-1 bg-bg-1 p-2.5">
                                   <span className="mt-0.5 inline-flex h-5 min-w-[26px] items-center justify-center rounded-sm bg-bg-3 px-1 font-mono text-[11px] text-ink-2">{(n.order_index ?? 0) + 1}</span>
                                   <div className="min-w-0 flex-1">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      <span className="font-medium text-ink-1">{n.label || n.node_key}</span>
+                                    <div className="flex min-w-0 flex-wrap items-center gap-2">
+                                      <span className="min-w-0 break-all font-medium text-ink-1">{n.label || n.node_key}</span>
                                       {n.kind ? <Tag tone="outline">{n.kind}</Tag> : null}
                                       {n.is_inferred ? <Tag tone="purple">推断</Tag> : null}
                                       {n.confidence != null ? <span className="font-mono text-[11px] text-ink-3">置信度 {Math.round(n.confidence * 100)}%</span> : null}
@@ -780,11 +780,11 @@ export default function EventDetailPage() {
                                     <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-ink-3">
                                       {n.timestamp ? <span className="font-mono">{formatDateTime(n.timestamp)}</span> : null}
                                       {ref.to ? (
-                                        <Link to={ref.to} className="font-mono text-cyan-400 hover:underline">
+                                        <Link to={ref.to} className="min-w-0 break-all font-mono text-cyan-400 hover:underline">
                                           {ref.label}
                                         </Link>
                                       ) : ref.label ? (
-                                        <span className="font-mono">{ref.label}</span>
+                                        <span className="min-w-0 break-all font-mono">{ref.label}</span>
                                       ) : null}
                                       {flowRef != null ? (
                                         <button type="button" className="font-mono text-cyan-400 hover:underline" onClick={() => setFlowId(flowRef)}>
@@ -798,7 +798,7 @@ export default function EventDetailPage() {
                                       ) : null}
                                     </div>
                                     {n.evidence != null ? (
-                                      <div className="mt-1 text-caption text-ink-2">
+                                      <div className="mt-1 min-w-0 whitespace-pre-wrap break-all text-caption text-ink-2">
                                         {typeof n.evidence === 'string' ? n.evidence : JSON.stringify(n.evidence)}
                                       </div>
                                     ) : null}
@@ -810,7 +810,7 @@ export default function EventDetailPage() {
                         </SectionCard>
                       ))}
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <SectionCard title="节点关系（边）" padding="sm" description="攻击链中节点间的依赖 / 流转关系">
                         {edges.length === 0 ? (
                           <div className="text-caption text-ink-3">暂无关系边</div>
@@ -818,16 +818,16 @@ export default function EventDetailPage() {
                           <ul className="space-y-2">
                             {edges.map((e, idx) => (
                               <li key={e.id ?? `${e.src_node_key}-${e.dst_node_key}-${idx}`} className="rounded-md border border-line-1 bg-bg-1 p-2 text-caption">
-                                <div className="flex flex-wrap items-center gap-1.5 font-mono text-ink-2">
-                                  <span className="text-ink-1">{e.src_node_key}</span>
-                                  <ArrowRight size={11} className="text-cyan-400" />
-                                  <span className="text-ink-1">{e.dst_node_key}</span>
+                                <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-ink-2">
+                                  <span className="min-w-0 break-all text-ink-1">{e.src_node_key}</span>
+                                  <ArrowRight size={11} className="shrink-0 text-cyan-400" />
+                                  <span className="min-w-0 break-all text-ink-1">{e.dst_node_key}</span>
                                 </div>
                                 <div className="mt-1 flex flex-wrap items-center gap-2 text-ink-3">
                                   {e.relation || e.label ? <Tag tone="cyan">{e.relation || e.label}</Tag> : null}
                                   {e.confidence != null ? <span>置信度 {Math.round(e.confidence * 100)}%</span> : null}
                                 </div>
-                                {e.evidence != null ? <div className="mt-1 text-ink-3">{typeof e.evidence === 'string' ? e.evidence : JSON.stringify(e.evidence)}</div> : null}
+                                {e.evidence != null ? <div className="mt-1 min-w-0 whitespace-pre-wrap break-all text-ink-3">{typeof e.evidence === 'string' ? e.evidence : JSON.stringify(e.evidence)}</div> : null}
                               </li>
                             ))}
                           </ul>

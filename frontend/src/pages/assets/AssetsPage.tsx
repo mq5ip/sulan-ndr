@@ -612,7 +612,7 @@ function DiscoveryTab() {
         return (
           <div className="flex flex-wrap gap-1">
             {entries.map(([k, v]) => (
-              <span key={k} className="rounded-sm bg-bg-3 px-1.5 py-0.5 font-mono text-[11px] text-ink-2">
+              <span key={k} className="max-w-full break-all rounded-sm bg-bg-3 px-1.5 py-0.5 font-mono text-[11px] text-ink-2">
                 {k}={typeof v === 'object' ? JSON.stringify(v) : String(v)}
               </span>
             ))}

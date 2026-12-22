@@ -228,7 +228,7 @@ export function InterfacesTab() {
             const up = iface.is_up ?? iface.state === 'up';
             const dns: string[] = Array.isArray(iface.dns_servers) ? iface.dns_servers.map(String) : [];
             return (
-              <div key={name} className="flex flex-col gap-2.5 rounded-lg border border-line-1 bg-bg-2 p-4" data-testid={`network-iface-card-${name}`}>
+              <div key={name} className="flex min-w-0 flex-col gap-2.5 rounded-lg border border-line-1 bg-bg-2 p-4" data-testid={`network-iface-card-${name}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -238,7 +238,7 @@ export function InterfacesTab() {
                     </div>
                     <div className="mt-0.5 truncate text-small text-ink-3">{String(iface.alias || iface.display_name || '未设置别名')}</div>
                   </div>
-                  <div className="flex shrink-0 flex-wrap justify-end gap-1">
+                  <div className="flex min-w-0 max-w-full flex-wrap justify-end gap-1">
                     <Tag tone={ROLE_TONE[String(iface.role)] ?? 'neutral'}>{ROLE_LABEL[String(iface.role)] ?? String(iface.role ?? '—')}</Tag>
                     {iface.is_management ? <Tag tone="gold">管理口</Tag> : null}
                     {iface.exists === false ? <Tag tone="gold">仅配置</Tag> : null}

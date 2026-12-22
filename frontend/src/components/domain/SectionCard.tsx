@@ -59,7 +59,7 @@ export function SectionCard({
       {hasHeader ? (
         <div
           className={cn(
-            'flex shrink-0 flex-wrap items-start justify-between gap-2 px-4 py-3',
+            'flex min-w-0 shrink-0 flex-wrap items-start justify-between gap-2 px-4 py-3',
             padding === 'none' ? 'pb-0' : '',
           )}
         >
@@ -69,7 +69,7 @@ export function SectionCard({
             ) : null}
             {description ? <p className="mt-0.5 text-small text-ink-3">{description}</p> : null}
           </div>
-          {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
+          {actions ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
         </div>
       ) : null}
       <div className={cn('min-w-0 flex-1', hasHeader && padding !== 'none' ? 'px-4 pb-4' : padCls, bodyClassName)}>

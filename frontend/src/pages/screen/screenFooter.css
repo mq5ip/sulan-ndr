@@ -1,0 +1,132 @@
+/* 态势大屏底栏响应式：1366/1024/768/手机宽度下不把实时状态/元信息挤出视口。
+ * 1920×1080 保持原单行布局与 40px 高度；窄屏保持单行、逐步收起与实时状态重复的
+ * 同步/WS 文本、滚动告警条、元信息及次要实时字段；实时状态详情仍可点击查看完整字段。 */
+
+@media (max-width: 1500px) {
+  /* 实时状态条已包含 WS 与采集/流量/告警摘要，底栏不再重复展示同步与 WS 文本。 */
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-sync,
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-ws {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-realtime-wrap {
+    flex: 0 1 780px;
+    min-width: 0;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-ticker {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 1280px) {
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-ticker {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-meta {
+    margin-left: auto;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-toggle {
+    max-width: 100%;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-status {
+    min-width: 0;
+  }
+}
+
+@media (max-width: 1180px) {
+  .tj-screen-root .tj-screen-footer .tj-screen-footer-meta {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-realtime-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 1000px) {
+  .tj-screen-root .tj-screen-footer .tj-rt-field-latest,
+  .tj-screen-root .tj-screen-footer .tj-rt-field-updated {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-toggle {
+    max-width: 100%;
+  }
+  .tj-screen-root .tj-screen-footer [data-testid='screen-realtime-detail'] {
+    left: 0;
+    right: auto;
+  }
+}
+
+@media (max-width: 760px) {
+  .tj-screen-root .tj-screen-footer .tj-rt-toggle [data-testid='screen-realtime-brief'] {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-toggle {
+    gap: 6px;
+  }
+}
+
+@media (max-width: 640px) {
+  .tj-screen-root .tj-screen-footer {
+    padding-left: 10px;
+    padding-right: 10px;
+    gap: 6px;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-realtime-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
+/* 1366 等中宽屏下，面板标题与右侧操作允许换行，避免「应用协议分布」等标题被截断。 */
+@media (max-width: 1400px) {
+  .tj-screen-root .tj-screen-panel-header {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .tj-screen-root .tj-screen-panel-heading {
+    flex: 1 1 auto;
+  }
+  .tj-screen-root .tj-screen-panel-actions {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}
+
+/* ≤1279 总览改为自然高度排布时，中栏底部双面板不再被 flex-1 压缩裁切。 */
+@media (max-width: 1279px) {
+  .tj-screen-root .tj-overview-page .tj-overview-col > .grid {
+    flex: none;
+  }
+  .tj-screen-root .tj-overview-page .tj-overview-col > .grid > .tj-screen-panel {
+    min-height: 200px;
+  }
+  /* 窄屏纵向排布时取消占比 flex-basis:0，避免折线图面板被压成仅剩标题高度。 */
+  .tj-screen-root .tj-overview-page .tj-overview-col > .tj-screen-panel {
+    flex: none;
+    min-height: 260px;
+  }
+}
+
+/* 1280–1600 宽度下总览面板高度紧凑：空态与环形图随面板收缩，避免被 overflow-hidden 裁切。 */
+@media (min-width: 1280px) and (max-width: 1600px) {
+  .tj-screen-root .tj-overview-page .tj-empty-state {
+    gap: 4px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  .tj-screen-root .tj-overview-page .tj-empty-state > div:first-child {
+    width: 32px;
+    height: 32px;
+  }
+  .tj-screen-root .tj-overview-page .tj-overview-severity-donut {
+    height: 100%;
+    min-height: 0 !important;
+  }
+  .tj-screen-root .tj-overview-page .tj-overview-severity-donut > div {
+    height: 100%;
+  }
+  .tj-screen-root .tj-overview-page .tj-overview-severity-donut > div > div {
+    height: 100% !important;
+  }
+}

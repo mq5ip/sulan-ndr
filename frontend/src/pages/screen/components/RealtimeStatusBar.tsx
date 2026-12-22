@@ -105,7 +105,7 @@ export function RealtimeStatusBarView({
   const stale = view.stale;
 
   return (
-    <div ref={rootRef} className="relative shrink-0" data-testid="screen-realtime-status">
+    <div ref={rootRef} className="tj-rt-status relative min-w-0 shrink-0" data-testid="screen-realtime-status">
       <button
         type="button"
         data-testid="screen-realtime-toggle"
@@ -116,7 +116,7 @@ export function RealtimeStatusBarView({
         title={view.label + ' · ' + view.detail}
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          'flex h-7 max-w-[780px] items-center gap-2 rounded-sm border px-2 font-mono text-[11px] leading-none tracking-[0.02em] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400',
+          'tj-rt-toggle flex h-7 min-w-0 max-w-[780px] items-center gap-2 overflow-hidden rounded-sm border px-2 font-mono text-[11px] leading-none tracking-[0.02em] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-400',
           PHASE_BORDER[view.phase],
         )}
       >
@@ -151,15 +151,17 @@ export function RealtimeStatusBarView({
                 <span className="shrink-0" data-testid="rt-brief-alerts">
                   {'告警+' + brief.alertsNew + '/严重' + brief.alertsCritical + '/事件' + brief.incidentsActive}
                 </span>
-                <Sep />
-                <span className="shrink-0" data-testid="rt-brief-latest">最新告警 {brief.latestAlert}</span>
+                <span className="tj-rt-field-latest inline-flex shrink-0 items-center gap-1.5">
+                  <Sep />
+                  <span className="shrink-0" data-testid="rt-brief-latest">最新告警 {brief.latestAlert}</span>
+                </span>
                 {view.updatedAt !== null ? (
-                  <>
+                  <span className="tj-rt-field-updated inline-flex shrink-0 items-center gap-1.5">
                     <Sep />
                     <span className={cn('shrink-0', stale ? 'text-gold-500' : 'text-ink-4')} data-testid="rt-brief-updated">
                       更新 {formatScreenClock(view.updatedAt)} · {view.freshness.ageSeconds ?? 0} 秒前
                     </span>
-                  </>
+                  </span>
                 ) : null}
               </>
             )}
@@ -181,7 +183,7 @@ export function RealtimeStatusBarView({
           role="dialog"
           aria-label="实时状态详情"
           data-testid="screen-realtime-detail"
-          className="absolute bottom-[calc(100%+10px)] right-0 z-40 w-[560px] rounded-md border border-line-2 bg-bg-1/95 p-4 text-screen-small shadow-[0_18px_50px_color-mix(in_srgb,var(--tj-bg-0)_70%,transparent)] backdrop-blur-md"
+          className="absolute bottom-[calc(100%+10px)] right-0 z-40 w-[min(560px,calc(100vw-24px))] max-w-[calc(100vw-24px)] rounded-md border border-line-2 bg-bg-1/95 p-4 text-screen-small shadow-[0_18px_50px_color-mix(in_srgb,var(--tj-bg-0)_70%,transparent)] backdrop-blur-md"
         >
           <div className="flex items-center justify-between gap-3 border-b border-line-1 pb-2.5">
             <div className="flex items-center gap-2">
@@ -301,7 +303,7 @@ export function ScreenRealtimeStatusBar() {
   const { data, updatedAt, now, isError, isLoading, isFetching, refetch } = useRealtimeStatusQuery();
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="tj-screen-realtime-wrap flex min-w-0 items-center gap-1.5">
       <RealtimeStatusBarView
         data={data}
         updatedAt={updatedAt}

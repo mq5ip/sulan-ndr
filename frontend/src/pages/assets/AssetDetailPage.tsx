@@ -498,7 +498,7 @@ export default function AssetDetailPage() {
                         <Tag tone="outline">{String(it.log_type ?? it.source ?? 'log')}</Tag>
                         <span>{it.event_time ? formatDateTime(String(it.event_time)) : ''}</span>
                       </div>
-                      <div className="tj-clamp-2 mt-1 text-small text-ink-2">{String(it.message ?? it.title ?? it.raw ?? JSON.stringify(it))}</div>
+                      <div className="tj-clamp-2 mt-1 break-all text-small text-ink-2">{String(it.message ?? it.title ?? it.raw ?? JSON.stringify(it))}</div>
                     </li>
                   );
                 })}

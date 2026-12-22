@@ -20,6 +20,7 @@ import { ScreenRealtimeStatusBar } from '@/pages/screen/components/RealtimeStatu
 import { UpdateNoticeChip } from '@/components/UpdateNotice';
 import '@/pages/screen/screen.css';
 import '@/pages/screen/screenF26.css';
+import '@/pages/screen/screenFooter.css';
 
 /** 软刷新间隔（15s）：失效 ['screen' | 'stats' | 'alerts' | 'incidents' | 'dashboard'] 前缀的查询 */
 export const SCREEN_REFRESH_MS = 15_000;

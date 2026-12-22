@@ -675,6 +675,7 @@ export default function OverviewPage() {
               <SeverityDonut
                 key={chartRenderMode(loadingOverview, severityEmpty)}
                 data={severityData}
+                className="tj-overview-severity-donut"
                 height="clamp(180px, 22vh, 238px)"
                 loading={loadingOverview}
                 empty={severityEmpty}
