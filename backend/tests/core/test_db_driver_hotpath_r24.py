@@ -217,3 +217,21 @@ def test_fixed_prefetch_sql_shape_ordering_and_array_edge_cases(clean_db):
                 assert db.scalars(stmt, {bind: None}).all() == []
     finally:
         sa_event.remove(Engine, "before_cursor_execute", capture)
+
+def test_app_persist_sql_bounds_start_time_for_timescaledb_chunk_pruning():
+    """Regression: compressed flows chunks must be excluded from app UPDATEs.
+
+    Without a partition-time predicate TimescaleDB decompresses every
+    compressed chunk for a single-row UPDATE and fails with
+    "tuple decompression limit exceeded" once a chunk exceeds 100k rows.
+    """
+    guarded = str(service._APP_PERSIST_GUARDED_SQL)
+    plain = str(service._APP_PERSIST_PLAIN_SQL)
+    for sql in (guarded, plain):
+        assert "flows.start_time >= now() - INTERVAL '24 hours'" in sql
+
+    # Detection batch prefetch uses the same partition-time bound so SELECT
+    # lookups prune compressed chunks instead of scanning them.
+    prefetch = str(orchestrator._PREFETCH_FLOWS_SQL)
+    assert "flows.start_time >= now()" in prefetch
+    assert "INTERVAL '2 days'" in prefetch

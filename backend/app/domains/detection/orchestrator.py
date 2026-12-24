@@ -16,7 +16,7 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from sqlalchemy import Integer, any_, bindparam, select
+from sqlalchemy import Integer, any_, bindparam, func, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -43,8 +43,17 @@ _FLOW_FIELDS = (
 
 # t50: fixed array binds give the three batch prefetch reads stable SQL text
 # and one primary-key / flow-id plan regardless of how many ids a batch has.
+# Bound the prefetch by partition time so TimescaleDB can exclude older,
+# compressed chunks.  Without it a plain ``id = ANY(...)`` lookup scans every
+# compressed chunk's metadata and becomes a multi-second full-column scan once
+# old chunks are compressed (live host: prefetch ~1.3s per batch, starving the
+# event bus queue).  Detection events are emitted right after capture commit,
+# so a 2-day window keeps all relevant live rows while pruning compressed
+# chunks at plan time.
 _PREFETCH_FLOWS_SQL = select(Flow).where(
-    Flow.id == any_(bindparam("prefetch_flow_ids", type_=ARRAY(Integer)))
+    Flow.id == any_(bindparam("prefetch_flow_ids", type_=ARRAY(Integer))),
+    Flow.start_time >= func.now() - text("INTERVAL '2 days'"),
+    Flow.start_time <= func.now() + text("INTERVAL '1 day'"),
 )
 _PREFETCH_DNS_SQL = select(DnsRecord).where(
     DnsRecord.flow_id == any_(bindparam("prefetch_dns_flow_ids", type_=ARRAY(Integer)))

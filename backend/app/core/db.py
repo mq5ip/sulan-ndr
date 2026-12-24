@@ -403,7 +403,14 @@ def is_locked_error(exc: BaseException) -> bool:
 
 
 def merge_jsonb_columns(
-    db: Session, model: Any, pk: int, patch: dict[str, Any], column: str = "meta"
+    db: Session,
+    model: Any,
+    pk: int,
+    patch: dict[str, Any],
+    column: str = "meta",
+    *,
+    time_column: Any = None,
+    time_value: Any = None,
 ) -> int:
     """Atomically merge top-level JSON keys into one row (JSONB concat).
 
@@ -421,9 +428,16 @@ def merge_jsonb_columns(
     target = getattr(model, column)
     payload = json.dumps(patch, ensure_ascii=False, separators=(",", ":"))
     merged = cast(cast(target, JSONB).op("||")(cast(literal(payload), JSONB)), JSON)
+    conditions = [model.id == pk]
+    # TimescaleDB hypertables: constrain the partition time column so the
+    # planner can exclude compressed/older chunks.  Without this a single-row
+    # UPDATE still has to decompress a compressed chunk and can fail with
+    # "tuple decompression limit exceeded".
+    if time_column is not None and time_value is not None:
+        conditions.append(time_column == time_value)
     stmt = (
         update(model)
-        .where(model.id == pk)
+        .where(*conditions)
         .values({column: merged})
         .execution_options(synchronize_session=False)
     )

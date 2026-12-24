@@ -879,7 +879,10 @@ def _merge_flow(db: Session, existing: Flow, values: dict[str, Any]) -> None:
         # so an asynchronous app_identification (or another metadata writer)
         # that commits concurrently is not overwritten by this stale ORM
         # snapshot.
-        merge_jsonb_columns(db, Flow, existing.id, incoming_meta)
+        merge_jsonb_columns(
+            db, Flow, existing.id, incoming_meta,
+            time_column=Flow.start_time, time_value=existing.start_time,
+        )
         merged = dict(existing.meta or {})
         merged.update(incoming_meta)
         set_committed_value(existing, "meta", merged)

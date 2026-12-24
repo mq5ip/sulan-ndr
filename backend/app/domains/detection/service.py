@@ -45,6 +45,21 @@ logger = logging.getLogger("ndr.detection")
 # t50: fixed text for set-based app annotations.  Keeping the statement shape
 # independent of batch size lets psycopg reuse its prepared statement and the
 # server reuse one plan; all row data is still a single typed bind input.
+#
+# The time-window predicates on flows.start_time are required for correctness
+# and liveness on TimescaleDB hypertables: without a start_time bound the
+# planner targets *every* chunk (including compressed chunks) and any UPDATE
+# touching a compressed chunk decompresses that whole chunk.  The default
+# timescaledb.max_tuples_decompressed_per_dml_transaction=100000 then fails the
+# statement for chunks with >100k rows (live DB: 195,349 rows in the 12-16
+# chunk), which previously spammed "async app annotation persistence failed"
+# logs and eventually filled the disk.  The bound also excludes chunks older
+# than the window from the plan entirely, so updates only touch recent,
+# uncompressed chunks.  Callers that only pass (id, result) keep working: the
+# default window is generous (APP_PERSIST_WINDOW_HOURS) and rows outside it are
+# stale flows that retention will drop anyway.
+APP_PERSIST_WINDOW_HOURS = 24
+
 _APP_PERSIST_GUARDED_SQL = text(
     """
     UPDATE flows
@@ -52,6 +67,7 @@ _APP_PERSIST_GUARDED_SQL = text(
       FROM jsonb_to_recordset(CAST(:payload AS JSONB))
            AS app_updates(id INTEGER, patch JSONB, guard BOOLEAN)
      WHERE flows.id = app_updates.id
+       AND flows.start_time >= now() - INTERVAL '24 hours'
        AND (
            app_updates.guard IS FALSE
            OR ((CAST(flows.metadata AS JSONB) -> 'app_identification') - 'identified_at')
@@ -68,6 +84,7 @@ _APP_PERSIST_PLAIN_SQL = text(
       FROM jsonb_to_recordset(CAST(:payload AS JSONB))
            AS app_updates(id INTEGER, patch JSONB)
      WHERE flows.id = app_updates.id
+       AND flows.start_time >= now() - INTERVAL '24 hours'
     """
 )
 
@@ -643,7 +660,10 @@ def identify_apps(
             # holding the row lock, so keys added to metadata by a concurrent
             # writer survive even if this ORM object was loaded before it.
             db.flush()  # keep any unrelated pending ORM values, without writing meta
-            updated = merge_jsonb_columns(db, Flow, flow.id, {"app_identification": result})
+            updated = merge_jsonb_columns(
+                db, Flow, flow.id, {"app_identification": result},
+                time_column=Flow.start_time, time_value=getattr(flow, "start_time", None),
+            )
             if updated:
                 # Clear the ORM's stale snapshot; the next read sees DB keys.
                 set_committed_value(flow, "meta", new_meta)
