@@ -547,3 +547,24 @@ html[data-reduce-motion='true'] .tj-geo-view-btn { transition: none; }
     max-height: none;
   }
 }
+
+
+/* ---------- 地理态势 3D 重设计：自动旋转、动态攻击流与轨道环（减少动效时全部静态） ---------- */
+.tj-geo-globe-aura { filter: blur(1px); opacity: 0.9; }
+.tj-geo-arc-stream { animation: tj-geo-arc-stream-dash 1.6s linear infinite; }
+@keyframes tj-geo-arc-stream-dash {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: -60; }
+}
+.tj-geo-attack-ring { animation: tj-geo-attack-ring 1.4s ease-out infinite; }
+@keyframes tj-geo-attack-ring {
+  0% { opacity: 0.6; }
+  100% { opacity: 0; }
+}
+.tj-geo-flow-spark { filter: drop-shadow(0 0 3px currentColor); pointer-events: none; }
+.tj-geo-map[data-rotating='on'] { cursor: grab; }
+@media (prefers-reduced-motion: reduce) {
+  .tj-geo-arc-stream, .tj-geo-attack-ring { animation: none; display: none; }
+}
+html[data-reduce-motion='true'] .tj-geo-arc-stream,
+html[data-reduce-motion='true'] .tj-geo-attack-ring { animation: none; display: none; }

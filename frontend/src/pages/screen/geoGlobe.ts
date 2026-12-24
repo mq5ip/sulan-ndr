@@ -194,3 +194,24 @@ export function cameraFacingArc(c: GlobeCamera, srcLat: number, srcLon: number, 
   const mlon = normalizeLongitude(srcLon + dl / 2);
   return normalizeGlobeCamera({ ...c, lon: mlon, lat: mlat });
 }
+
+/** 自动旋转：按秒推进经度（默认约 6°/s），不平移、不改缩放；供 requestAnimationFrame 循环调用。 */
+export function advanceGlobeRotation(c: GlobeCamera, deltaSeconds: number, degPerSecond = 6): GlobeCamera {
+  const dt = Number.isFinite(deltaSeconds) ? Math.max(0, Math.min(0.5, deltaSeconds)) : 0;
+  if (dt <= 0) return c;
+  return normalizeGlobeCamera({ ...c, lon: c.lon + dt * degPerSecond });
+}
+
+/** 弧线流光粒子进度 0..1（按秒循环）；用于在 SVG 弧线上实时显示沿路径飞行的攻击流。 */
+export function arcFlowPhase(seconds: number, durationSeconds: number): number {
+  if (!Number.isFinite(seconds) || !Number.isFinite(durationSeconds) || durationSeconds <= 0) return 0;
+  const m = seconds % durationSeconds;
+  return m < 0 ? m + durationSeconds : m;
+}
+
+/** 攻击脉冲环半径：随年龄 0..1 从 r0 扩散到 r1，超过 1 秒后消失。 */
+export function attackPulseRadius(ageSeconds: number, r0 = 4, r1 = 26): number | null {
+  if (!Number.isFinite(ageSeconds) || ageSeconds < 0 || ageSeconds > 1) return null;
+  const t = 1 - (1 - ageSeconds) ** 2;
+  return r0 + (r1 - r0) * t;
+}

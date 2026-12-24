@@ -128,6 +128,8 @@ sudo NDR_DOCKER_NETWORK=host bash install.sh install --mode docker --yes
 
 `install` 的主要步骤：环境校验（系统/架构/root/Python）→ 解包或定位发布源 → 复制 backend/frontend/dist/deploy 到版本化发布目录 `releases/<版本>-<时间戳>/` → 创建 `.venv` 并安装依赖（在线 pip；离线 `--no-index --find-links deploy/wheelhouse/<arch>`）→ 生成/复用 TLS 证书 → 写 `ndr.env`（600）→ 执行 `deploy/migrate.py` → 写 systemd 单元（或拉取 compose 容器）→ 启动并做健康/版本校验 → 切换 `current` 指针 → 写 `install.json` 与 `ndrctl`。
 
+> **根分区容量要求**：默认安装的 `/opt/sulan-ndr`（release、`data/` 下的 PCAP/还原文件、`backups/`、`upgrade/`）以及本机 PostgreSQL 数据目录均位于根分区 `/` 上。根分区过小会直接导致采集/升级/数据库写满失败；建议根分区 ≥ 300GB（或把 `/opt` 与 `/var/lib/pgsql` 独立挂载到大容量数据盘），并启用系统设置中的自动保留与磁盘水位清理（默认紧急水位 90% / 目标水位 80%，见 `manuals/安装部署手册.md` §8.3）。升级前备份 `pre_upgrade_*.tar.gz` 同样写入 `/opt/sulan-ndr/backups`。
+
 安装后的目录布局（默认 `/opt/sulan-ndr`）：
 
 ```

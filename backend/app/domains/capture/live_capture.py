@@ -6,6 +6,7 @@ root / CAP_NET_RAW; when unavailable the caller degrades to replay/demo mode.
 from __future__ import annotations
 
 import logging
+import os
 import socket
 import struct
 import threading
@@ -24,7 +25,9 @@ PACKET_ADD_MEMBERSHIP = 1
 PACKET_DROP_MEMBERSHIP = 2
 PACKET_MR_PROMISC = 1
 PACKET_OUTGOING = 4
+PACKET_IGNORE_OUTGOING = 23
 LINKTYPE_ETHERNET = 1
+DEFAULT_SO_RCVBUF_MB = 16
 
 
 class LiveCaptureError(RuntimeError):
@@ -36,13 +39,30 @@ def probe_streaming_support() -> bool:
     return raw_capture_available()
 
 
+def _so_rcvbuf_bytes() -> int:
+    """Kernel receive buffer size for AF_PACKET (libpcap-style drop reduction)."""
+    raw = os.environ.get("NDR_CAPTURE_SO_RCVBUF_MB", "")
+    try:
+        mb = int(raw) if str(raw).strip() else DEFAULT_SO_RCVBUF_MB
+    except (TypeError, ValueError):
+        mb = DEFAULT_SO_RCVBUF_MB
+    return max(1, min(mb, 256)) * 1024 * 1024
+
+
 def open_af_packet_socket(
     interface: str,
     *,
     promiscuous: bool = True,
     timeout: float = 0.5,
+    ignore_outgoing: bool = False,
 ) -> socket.socket:
-    """Open a bound AF_PACKET/SOCK_RAW socket in promiscuous mode."""
+    """Open a bound AF_PACKET/SOCK_RAW socket in promiscuous mode.
+
+    Like libpcap, enlarge SO_RCVBUF so bursts are absorbed by the kernel
+    instead of being dropped; optionally ask the kernel to discard locally
+    generated outgoing frames (Linux 4.20+, PACKET_IGNORE_OUTGOING) so the
+    reader can use recv_into without parsing the sockaddr packet type.
+    """
     if not hasattr(socket, "AF_PACKET"):
         raise LiveCaptureError("AF_PACKET 仅支持 Linux 平台")
     if not interface:
@@ -53,6 +73,15 @@ def open_af_packet_socket(
         raise LiveCaptureError("缺少 CAP_NET_RAW/root 权限，无法打开 AF_PACKET 原始套接字") from exc
     except OSError as exc:
         raise LiveCaptureError(f"无法创建 AF_PACKET 套接字: {exc}") from exc
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _so_rcvbuf_bytes())
+    except OSError:
+        pass
+    if ignore_outgoing:
+        try:
+            sock.setsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING, 1)
+        except OSError:
+            pass  # older kernel: caller keeps the recvfrom + addr filter path
     try:
         sock.bind((interface, 0))
     except OSError as exc:
@@ -92,7 +121,16 @@ def iter_live_packets(
     from .packet import parse_frame
 
     snap = int(snaplen or 0) or 65535
-    sock = open_af_packet_socket(interface, promiscuous=promiscuous)
+    sock = open_af_packet_socket(interface, promiscuous=promiscuous, ignore_outgoing=not capture_outgoing)
+    # Detect whether the kernel accepted PACKET_IGNORE_OUTGOING: when it did,
+    # recv_into avoids allocating a bytes + sockaddr tuple per frame.
+    try:
+        recv_into_ok = bool(
+            not capture_outgoing and sock.getsockopt(SOL_PACKET, PACKET_IGNORE_OUTGOING)
+        )
+    except OSError:
+        recv_into_ok = False
+    buf = bytearray(max(65536, snap + 256)) if recv_into_ok else None
     count = 0
     try:
         while True:
@@ -103,19 +141,32 @@ def iter_live_packets(
                 continue
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
                 break
-            try:
-                frame, addr = sock.recvfrom(snap)
-            except socket.timeout:
-                continue
-            except OSError as exc:
-                if stop_event is not None and stop_event.is_set():
-                    break
-                raise LiveCaptureError(f"AF_PACKET 读取失败: {exc}") from exc
-            if not frame:
-                continue
-            if not capture_outgoing and len(addr) >= 3 and addr[2] == PACKET_OUTGOING:
-                # Outgoing frames from the local stack duplicate mirrored traffic.
-                continue
+            if recv_into_ok and buf is not None:
+                try:
+                    n = sock.recv_into(buf, snap)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    raise LiveCaptureError(f"AF_PACKET 读取失败: {exc}") from exc
+                if not n:
+                    continue
+                frame = bytes(memoryview(buf)[:n])
+            else:
+                try:
+                    frame, addr = sock.recvfrom(snap)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    raise LiveCaptureError(f"AF_PACKET 读取失败: {exc}") from exc
+                if not frame:
+                    continue
+                if not capture_outgoing and len(addr) >= 3 and addr[2] == PACKET_OUTGOING:
+                    # Outgoing frames from the local stack duplicate mirrored traffic.
+                    continue
             ts = datetime.now(timezone.utc)
             if bpf is not None:
                 try:

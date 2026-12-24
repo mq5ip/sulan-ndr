@@ -1191,10 +1191,23 @@ POST /api/v1/ai/providers
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/system/settings` | viewer+ | 列出已注册设置项（`category` 可选过滤）；`is_secret=true` 的 `value` 为 null 并给 `is_set`；返回 `{items, total, categories, env_gates}`（当前 54 项、17 个分类；`env_gates` 见上）。 |
+| GET | `/system/settings` | viewer+ | 列出已注册设置项（`category` 可选过滤）；`is_secret=true` 的 `value` 为 null 并给 `is_set`；返回 `{items, total, categories, env_gates}`（当前 61 项、17 个分类；`env_gates` 见上）。 |
 | PUT | `/system/settings` | admin | 批量更新设置：`{items:[{key, value}]}`（1–300 项）→ 200 `{updated:[{key, value}]}`；校验与事务语义见下，写审计 `system.settings.update`。 |
 
 `PUT /system/settings`（admin）：`{items:[{key, value}]}` → 200 `{updated:[{key, value}]}`。校验：键必须已注册（未知 → 422 `details.keys`）；类型/范围/选项校验（422）；`response.live_enabled=true` 在环境变量 `NDR_RESPONSE_LIVE_ENABLED` 未开启时 → 409 `LIVE_MODE_DISABLED`；`host.ops_enabled=true` 在 `NDR_HOST_OPS_ENABLED` 未开启时 → 409 `HOST_OPS_DISABLED`（双重门控保持严格：环境未开启时无论设置原值如何都拒绝保存开启；关闭开关 `false` 或其他设置键正常保存）。409 保留原错误码与中文原消息，`details` 加性包含 `{reason:"env_disabled", env, env_name, env_enabled:false, setting_key, effective:false, required_for, how_to_enable}`（`how_to_enable` 为不含凭据的可读步骤：设置环境变量 → 重启服务 → 在系统设置中打开开关）。环境已开启而设置关闭时，可直接 PUT `true`（`env_gates.<gate>.effective` 随之为 true）；环境变量状态逐请求动态读取，不冻结在导入期。全部校验通过后事务性提交（任一失败全部不改）；保存即刷新内存缓存，后续请求立即生效（不需重启）；写审计（记录 key 与新值，敏感键打码）。键清单见 §21.2。
+
+### 17.3.1 存储与磁盘水位清理（新增）
+
+域：storage_guard（路由前缀 `/system/storage`）｜读 viewer+；写 admin（`disk-guard` force=true 与 `purge` 需 `X-Confirm-Token`，action=`storage.purge`，target=`"system"`）。
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/system/storage/overview` | viewer+ | 返回 `{generated_at, disk:{total,used,free,percent,path}|null, db_size_bytes, pcap_storage_bytes, pcap_recorded_bytes, counts:{flows,dns,tls,logs,alerts,audit,pcap,files}, retention:{flow_days,pcap_days,pcap_max_mb,pcap_disk_max_percent,log_days,alert_days,file_days,audit_days,dns_days,tls_days,disk_emergency_percent,disk_target_percent,disk_guard_enabled}, job:{name,interval_seconds,last_run_at,last_status,last_error,run_count}|null}`。 |
+| POST | `/system/storage/disk-guard` | admin（`force=true` 时需确认令牌） | 请求体 `{force?:bool, confirm_token?}`。`force=false` 仅在磁盘使用率达到 `retention.disk_emergency_percent` 时清理；`force=true` 需有效确认令牌并忽略开关/阈值立即清理至 `retention.disk_target_percent`。返回 `{triggered, forced, dry_run, reason?, usage_before, usage_after, removed:{flows,dns,tls,logs,alerts,audit,files,pcaps,orphan_pcaps}, actions:[...], thresholds}`。写审计 `system.storage.disk_guard`。 |
+| POST | `/system/storage/purge/preview` | admin | 请求体 `{targets:[flows|dns|tls|logs|alerts|audit|pcap|files], older_than_days (1–3650)}`；只统计不删除，返回 `{targets, older_than_days, cutoff, counts, estimated_bytes}`（PCAP/还原文件只统计未被引用的）。 |
+| POST | `/system/storage/purge` | admin + `X-Confirm-Token`（action=`storage.purge`, target=`"system"`） | 请求体 `{targets, older_than_days, confirm_token?}`；执行删除并返回 `{targets, older_than_days, removed, total_removed, usage_after}`。缺少/无效令牌 → 428 `CONFIRMATION_REQUIRED`。写审计 `system.storage.purge`。 |
+
+后台调度：`storage.disk_guard` 每 30 秒（初始延迟 15s）、`storage.retention` 每 6 小时（初始延迟 120s），启动时由 storage_guard 域 `on_startup` 注册。
 
 ### 17.4 GeoIP 数据
 
@@ -1241,7 +1254,7 @@ POST /api/v1/ai/providers
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| POST | `/system/confirmations` | admin | `{action, target, purpose? (默认 "host_action", ≤200)}` → 201 `{token (随机 32+ 字符 URL-safe，仅此一次返回), token_type:"X-Confirm-Token", action, target, purpose, expires_at, expires_in_seconds:120 (取自设置 security.confirm_token_ttl_seconds)}`。`action` ∈ `service.restart|host.reboot|network.apply|host.isolate|host.restore|dns.apply|system.offline_upgrade|system.online_upgrade`（未知 422）；`target` 非空（≤200；service.restart=服务名；host.reboot="host"；network.apply=接口名或 "routes"；host.isolate/restore=目标 host 标识；dns.apply="system"；system.offline_upgrade="system"；system.online_upgrade="system"）。库中只存 `token_hash=sha256(token)`，`issued_to`=user_id。写审计（签发）。 |
+| POST | `/system/confirmations` | admin | `{action, target, purpose? (默认 "host_action", ≤200)}` → 201 `{token (随机 32+ 字符 URL-safe，仅此一次返回), token_type:"X-Confirm-Token", action, target, purpose, expires_at, expires_in_seconds:120 (取自设置 security.confirm_token_ttl_seconds)}`。`action` ∈ `service.restart|host.reboot|network.apply|host.isolate|host.restore|dns.apply|system.offline_upgrade|system.online_upgrade|storage.purge`（未知 422）；`target` 非空（≤200；service.restart=服务名；host.reboot="host"；network.apply=接口名或 "routes"；host.isolate/restore=目标 host 标识；dns.apply="system"；system.offline_upgrade="system"；system.online_upgrade="system"）。库中只存 `token_hash=sha256(token)`，`issued_to`=user_id。写审计（签发）。 |
 | GET | `/system/confirmations` | admin | 最近签发的确认令牌记录（不含明文 token：`{id, action, target, purpose, issued_to, expires_at, used_at, created_at, is_active}`），分页。 |
 | （校验语义） | — | — | 受保护端点读取 `X-Confirm-Token`（或 body.confirm_token）：缺失/格式无效 → 428 `details.reason="missing"|"invalid"`；无匹配 hash → 428 "invalid"；`used_at` 非空 → 428 "used"；过期 → 428 "expired"；action/target 不匹配 → 422 `details.reason="mismatch"`；有效则执行并在成功后（或开始真实执行时）置 `used_at=now`（单次），用条件更新（`WHERE used_at IS NULL`）防重放。TTL 由 `security.confirm_token_ttl_seconds`（默认 120）控制。写审计（使用/拒绝）。 |
 
@@ -1597,6 +1610,11 @@ POST /api/v1/ai/providers
 | retention.pcap_days | int | 7 | 1–365 | PCAP 保留 |
 | retention.pcap_max_mb | int | 20480 | 0–1048576（0=不限） | PCAP 总容量上限（MB）；超限时按创建时间最旧优先删除未被告警/攻击链引用的 PCAP（`capture.pcap_quota` 每 30s 检查，`capture.retention` 每 6h 也会执行） |
 | retention.pcap_disk_max_percent | int | 85 | 50–95 | 数据盘使用率达到该百分比时，清理最旧 PCAP 至低于阈值 5 个百分点（滞回）；引用中的证据 PCAP 始终保留 |
+| retention.dns_days | int | 30 | 1–365 | DNS 记录保留天数 |
+| retention.tls_days | int | 30 | 1–365 | TLS 会话保留天数 |
+| retention.disk_emergency_percent | int | 90 | 50–98 | 磁盘紧急水位（%）：达到后自动按最旧优先清理数据直到降至目标水位 |
+| retention.disk_target_percent | int | 80 | 30–97 | 磁盘清理目标水位（%）：自动清理后磁盘使用率目标（需低于紧急水位） |
+| retention.disk_guard_enabled | bool | true | | 磁盘水位自动清理总开关（关闭后仍可手动立即清理） |
 | retention.log_days | int | 30 | 1–365 | 日志保留 |
 | retention.alert_days | int | 180 | 7–3650 | 告警保留 |
 | retention.file_days | int | 30 | 1–365 | 还原文件保留 |

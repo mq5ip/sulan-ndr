@@ -489,7 +489,7 @@ export function DataTable<T>({
       </div>
 
       {/* 表格区 */}
-      <div className="tj-scroll relative min-h-0 flex-1 overflow-auto">
+      <div className="tj-scroll relative min-h-0 max-w-full flex-1 overflow-auto" data-testid="datatable-scroll">
         <table className="w-full border-separate border-spacing-0 text-body">
           <thead>
             {table.getHeaderGroups().map((hg) => (

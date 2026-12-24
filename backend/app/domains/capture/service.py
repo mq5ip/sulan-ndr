@@ -48,7 +48,10 @@ logger = logging.getLogger("ndr.capture")
 ACTIVE_STATUSES = ("running", "paused")
 BUSY_DELETE_STATUSES = ("pending", "running", "paused")
 STARTABLE_STATUSES = ("pending", "stopped")
-_LIVE_CHUNK_PACKETS = 200
+# r19: 1000 packets per chunk (was 200) reduces live PCAP file count, PcapFile
+# rows and fsync/atomic-write calls by 5x while keeping flush latency low
+# (the 3s time flush still bounds low-rate traffic).
+_LIVE_CHUNK_PACKETS = 1000
 _LIVE_FLUSH_SECONDS = 3.0
 # t18: the live reader never waits for the database.  Chunks are handed to a
 # dedicated writer thread through a bounded queue; the writer retries transient
@@ -68,7 +71,9 @@ _LIVE_WRITE_BACKOFF_MAX = 2.0
 # commit overhead while staying below the 512-chunk queue capacity.
 _LIVE_GROUP_CHUNKS = 64
 _PCAP_DISK_HYSTERESIS_PERCENT = 5
+_PCAP_QUOTA_WARN_INTERVAL = 600.0
 _pcap_quota_lock = threading.Lock()
+_pcap_quota_warn_state: dict[str, float] = {"warn": 0.0}
 _live_analysis_scope = threading.local()
 
 
@@ -821,6 +826,7 @@ def _process_task(
     counters: bool = True,
     pcap_prepared: bool = False,
     pcap_artifact: dict[str, Any] | None = None,
+    pcap_file_id: int | None = None,
 ) -> dict[str, Any]:
     """Analyze (unless precomputed) one batch and persist it atomically.
 
@@ -851,8 +857,10 @@ def _process_task(
             on_analyzed({"packets": int(analysis.packets_total or 0), "bytes": int(analysis.bytes_total or 0)})
 
     # --- PCAP artifact handling ---
-    pcap_file_id: int | None = None
-    if task.mode == "replay":
+    if pcap_file_id is not None:
+        # r19: grouped live capture shares one aggregated PCAP row across chunks.
+        pass
+    elif task.mode == "replay":
         pcap_file_id = _ensure_replay_pcap(db, task)
     elif packets and pcap_source:
         if pcap_prepared:
@@ -1320,6 +1328,47 @@ def _live_group_chunks() -> int:
     return max(1, min(value, 512))
 
 
+def _live_pcap_aggregate_enabled() -> bool:
+    """r19: merge all live packets of one writer group into shared PCAP files.
+
+    Writing one small PCAP per 200-1000 packet chunk created tens of thousands
+    of files per day on a busy mirror (filesystem/inode pressure + per-file
+    fsync).  Group aggregation produces a handful of multi-second PCAP files
+    that stay easy to download, with the same per-flow pcap_file_id links.
+    Set NDR_CAPTURE_PCAP_AGGREGATE=0 to restore one PCAP per chunk.
+    """
+    raw = os.environ.get("NDR_CAPTURE_PCAP_AGGREGATE", "")
+    if not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _live_pcap_max_packets() -> int:
+    raw = os.environ.get("NDR_CAPTURE_PCAP_MAX_PACKETS", "")
+    try:
+        value = int(raw) if str(raw).strip() else 100000
+    except (TypeError, ValueError):
+        value = 100000
+    return max(500, min(value, 1000000))
+
+
+class _PreparedPcap:
+    """Owner entry for an aggregated multi-chunk PCAP artifact (r19)."""
+    __slots__ = ("key", "artifact")
+
+    def __init__(self, key: str, artifact: dict[str, Any]) -> None:
+        self.key = key
+        self.artifact = artifact
+
+
+class _SharedPcapRef:
+    """Reference from another chunk in the same writer group to an aggregated PCAP."""
+    __slots__ = ("key",)
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+
 def _live_chunk_packets() -> int:
     raw = os.environ.get("NDR_CAPTURE_CHUNK_PACKETS", "")
     try:
@@ -1682,7 +1731,10 @@ class _LiveChunkWriter:
         # Prepare all real RawPacket artifacts first: each store_pcap_run still
         # does write+fsync+atomic replace, but independent fsync waits overlap
         # (bounded 8 workers).  Only the DB references happen in the transaction.
-        prepared_pcaps: list[dict[str, Any] | None] = [None] * len(items)
+        # r19: aggregate all packets of a writer group into one (or a few,
+        # when > NDR_CAPTURE_PCAP_MAX_PACKETS) shared PCAP artifacts so a busy
+        # mirror does not create tens of thousands of tiny files per day.
+        prepared_pcaps: list[Any] = [None] * len(items)
         prepared_flags = [False] * len(items)
         pcap_meta = _live_pcap_task_metadata(self.task_id)
         if pcap_meta is not None:
@@ -1693,17 +1745,58 @@ class _LiveChunkWriter:
             for i in real_pcap_indices:
                 prepared_flags[i] = True
 
-            def build_pcap_artifact(item_index: int) -> dict[str, Any] | None:
-                try:
-                    return _build_generated_pcap_artifact(
-                        pcap_meta["id"], pcap_meta["name"], pcap_meta["interface"], pcap_meta["created_by"],
-                        items[item_index][0], kind="live", source="live",
-                    )
-                except Exception:  # noqa: BLE001 - mirrors old per-chunk pcap failure semantics
-                    logger.exception("failed to prepare pcap for task %s", self.task_id)
-                    return None
+            if real_pcap_indices and _live_pcap_aggregate_enabled():
+                max_packets = _live_pcap_max_packets()
+                segments: list[list[int]] = []
+                current: list[int] = []
+                current_packets = 0
+                for i in real_pcap_indices:
+                    chunk_len = len(items[i][0])
+                    if current and current_packets + chunk_len > max_packets:
+                        segments.append(current)
+                        current = []
+                        current_packets = 0
+                    current.append(i)
+                    current_packets += chunk_len
+                if current:
+                    segments.append(current)
 
-            if real_pcap_indices:
+                def build_segment(segment: list[int]) -> dict[str, Any] | None:
+                    packets: list[RawPacket] = []
+                    for idx in segment:
+                        packets.extend(items[idx][0])
+                    try:
+                        return _build_generated_pcap_artifact(
+                            pcap_meta["id"], pcap_meta["name"], pcap_meta["interface"], pcap_meta["created_by"],
+                            packets, kind="live", source="live",
+                        )
+                    except Exception:  # noqa: BLE001 - mirrors old per-chunk pcap failure semantics
+                        logger.exception("failed to prepare aggregated pcap for task %s", self.task_id)
+                        return None
+
+                if len(segments) == 1:
+                    built_segments = [build_segment(segments[0])]
+                else:
+                    workers = min(4, len(segments))
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ndr-pcap-prep") as pool:
+                        built_segments = list(pool.map(build_segment, segments))
+                for seg_no, (segment, artifact) in enumerate(zip(segments, built_segments)):
+                    key = f"agg-{seg_no}"
+                    if artifact is not None:
+                        prepared_pcaps[segment[0]] = _PreparedPcap(key, artifact)
+                    for idx in segment[1:]:
+                        prepared_pcaps[idx] = _SharedPcapRef(key)
+            elif real_pcap_indices:
+                def build_pcap_artifact(item_index: int) -> dict[str, Any] | None:
+                    try:
+                        return _build_generated_pcap_artifact(
+                            pcap_meta["id"], pcap_meta["name"], pcap_meta["interface"], pcap_meta["created_by"],
+                            items[item_index][0], kind="live", source="live",
+                        )
+                    except Exception:  # noqa: BLE001 - mirrors old per-chunk pcap failure semantics
+                        logger.exception("failed to prepare pcap for task %s", self.task_id)
+                        return None
+
                 workers = min(8, len(real_pcap_indices))
                 if workers == 1:
                     prepared_pcaps[real_pcap_indices[0]] = build_pcap_artifact(real_pcap_indices[0])
@@ -1782,9 +1875,23 @@ class _LiveChunkWriter:
                     else:
                         flow_cursor = 1
                     process_started = time.monotonic()
+                    resolved_pcaps: dict[str, int | None] = {}
                     for item_index, (chunk, analysis, chunk_packets, chunk_bytes) in enumerate(items):
                         chunk_first_flow_id = flow_cursor
                         flow_cursor += len(getattr(analysis, "flows", ()) or ())
+                        pcap_entry = prepared_pcaps[item_index]
+                        if isinstance(pcap_entry, _SharedPcapRef):
+                            pcap_prepared_arg = True
+                            pcap_artifact_arg = None
+                            pcap_file_id_arg = resolved_pcaps.get(pcap_entry.key)
+                        elif isinstance(pcap_entry, _PreparedPcap):
+                            pcap_prepared_arg = True
+                            pcap_artifact_arg = pcap_entry.artifact
+                            pcap_file_id_arg = None
+                        else:
+                            pcap_prepared_arg = prepared_flags[item_index]
+                            pcap_artifact_arg = pcap_entry
+                            pcap_file_id_arg = None
                         # t27: events are deferred on the session until its commit.
                         # A savepoint rollback fires after_rollback, which drops the
                         # whole pending list - including events queued by earlier
@@ -1798,15 +1905,31 @@ class _LiveChunkWriter:
                             # row), so a chunk still rolls back atomically.  The
                             # second SAVEPOINT/RELEASE pair cost about 1.2 ms per
                             # chunk in compiled-statement overhead.
-                            chunk_result = _process_task(
-                                db, task, packets=chunk, finalize=False, rebase=False,
-                                pcap_source="live", pcap_kind="live",
-                                analysis=analysis, commit=False,
-                                first_flow_id=chunk_first_flow_id,
-                                counters=False,
-                                pcap_prepared=prepared_flags[item_index],
-                                pcap_artifact=prepared_pcaps[item_index],
-                            )
+                            if pcap_file_id_arg is not None:
+                                # Reuse the aggregated PCAP row recorded by the segment owner.
+                                chunk_result = _process_task(
+                                    db, task, packets=chunk, finalize=False, rebase=False,
+                                    pcap_source="live", pcap_kind="live",
+                                    analysis=analysis, commit=False,
+                                    first_flow_id=chunk_first_flow_id,
+                                    counters=False,
+                                    pcap_prepared=True,
+                                    pcap_artifact=None,
+                                    pcap_file_id=pcap_file_id_arg,
+                                )
+                            else:
+                                chunk_result = _process_task(
+                                    db, task, packets=chunk, finalize=False, rebase=False,
+                                    pcap_source="live", pcap_kind="live",
+                                    analysis=analysis, commit=False,
+                                    first_flow_id=chunk_first_flow_id,
+                                    counters=False,
+                                    pcap_prepared=pcap_prepared_arg,
+                                    pcap_artifact=pcap_artifact_arg,
+                                )
+                            if isinstance(pcap_entry, _PreparedPcap) and isinstance(chunk_result, dict):
+                                pcap_id = chunk_result.get("pcap_file_id")
+                                resolved_pcaps[pcap_entry.key] = int(pcap_id) if pcap_id is not None else None
                             committed += 1
                             committed_packets += chunk_packets
                             committed_bytes += chunk_bytes
@@ -3003,11 +3126,15 @@ def _apply_pcap_quota(
     if deleted:
         logger.info("pcap quota removed %d file(s), freed ~%d bytes (need %d)", deleted, freed, need)
     if freed < need:
-        logger.warning(
-            "pcap quota could not free enough space: need=%d freed=%d (referenced or insufficient pcap files)",
-            need,
-            freed,
-        )
+        now = time.monotonic()
+        if now - _pcap_quota_warn_state.get("warn", 0.0) >= _PCAP_QUOTA_WARN_INTERVAL:
+            _pcap_quota_warn_state["warn"] = now
+            logger.warning(
+                "pcap quota could not free enough space: need=%d freed=%d (referenced or insufficient pcap files; "
+                "older data is reclaimed by storage.disk_guard at retention.disk_emergency_percent)",
+                need,
+                freed,
+            )
 
 
 def _delete_stale_paths(stale_paths: Iterable[str]) -> None:

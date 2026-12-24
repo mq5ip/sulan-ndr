@@ -24,12 +24,16 @@ def test_get_settings_lists_registry(client, admin_headers, viewer_headers):
     assert by_key["retention.pcap_max_mb"]["min"] == 0 and by_key["retention.pcap_max_mb"]["max"] == 1048576
     assert by_key["retention.pcap_disk_max_percent"]["value"] == 85
     assert by_key["retention.pcap_disk_max_percent"]["min"] == 50 and by_key["retention.pcap_disk_max_percent"]["max"] == 95
+    assert by_key["retention.disk_emergency_percent"]["value"] == 90
+    assert by_key["retention.disk_target_percent"]["value"] == 80
+    assert by_key["retention.disk_guard_enabled"]["value"] is True
+    assert by_key["retention.dns_days"]["value"] == 30 and by_key["retention.tls_days"]["value"] == 30
     assert "response.protected_targets" in by_key
 
     # category filter
     r = client.get("/api/v1/system/settings?category=retention", headers=admin_headers)
     assert r.status_code == 200
-    assert r.json()["total"] == 8
+    assert r.json()["total"] == 13
     assert all(i["category"] == "retention" for i in r.json()["items"])
 
     r = client.get("/api/v1/system/settings?category=nope", headers=admin_headers)

@@ -59,7 +59,7 @@ export function SectionCard({
       {hasHeader ? (
         <div
           className={cn(
-            'flex min-w-0 shrink-0 flex-wrap items-start justify-between gap-2 px-4 py-3',
+            'flex min-w-0 shrink-0 flex-wrap items-start justify-between gap-2 px-3 py-2.5 sm:px-4 sm:py-3',
             padding === 'none' ? 'pb-0' : '',
           )}
         >
@@ -72,7 +72,7 @@ export function SectionCard({
           {actions ? <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
         </div>
       ) : null}
-      <div className={cn('min-w-0 flex-1', hasHeader && padding !== 'none' ? 'px-4 pb-4' : padCls, bodyClassName)}>
+      <div className={cn('min-w-0 flex-1', hasHeader && padding !== 'none' ? 'px-3 pb-3 sm:px-4 sm:pb-4' : padCls, bodyClassName)}>
         {loading ? <SkeletonText lines={loadingRows} /> : children}
       </div>
       {footer ? <div className="shrink-0 border-t border-line-1 px-4 py-2.5">{footer}</div> : null}

@@ -162,6 +162,8 @@ def test_live_runner_keeps_recording_while_writer_is_stuck_on_database(db_sessio
     monkeypatch.setattr(capture_service, "_process_task", fake_process)
     handle = capture_service._Runner(task_id)
     total = 460
+    # Pin the chunk size so this decoupling test does not depend on the tuned default.
+    monkeypatch.setattr(capture_service, "_live_chunk_packets", lambda: 200)
 
     def fake_iter(interface, **kwargs):
         for i in range(total):

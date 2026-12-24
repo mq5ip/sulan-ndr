@@ -78,3 +78,37 @@ describe('地理态势 3D 球面投影纯函数', () => {
     expect(buildGlobeArc(40.7128, -74.006, 34.0522, -118.2437, facing).visible).toBe(true);
   });
 });
+
+import { advanceGlobeRotation, arcFlowPhase, attackPulseRadius } from './geoGlobe';
+
+describe('地理态势自动旋转与攻击特效纯函数', () => {
+  it('advanceGlobeRotation 按秒推进经度并做边界夹取，不修改原相机', () => {
+    const base = { ...INITIAL_GLOBE_CAMERA };
+    const moved = advanceGlobeRotation(base, 0.25, 8);
+    expect(moved.lon).toBeCloseTo(107, 5);
+    expect(moved.lat).toBe(base.lat);
+    expect(base.lon).toBe(105);
+    expect(advanceGlobeRotation(base, 0, 8)).toBe(base);
+    expect(advanceGlobeRotation(base, Number.NaN, 8)).toBe(base);
+    // 超过 0.5s 的 delta 被夹取，避免切后台后一次跳太远
+    expect(advanceGlobeRotation(base, 10, 8).lon).toBeCloseTo(109, 5);
+    // 经度归一化
+    expect(advanceGlobeRotation({ ...INITIAL_GLOBE_CAMERA, lon: 179 }, 0.5, 8).lon).toBeCloseTo(-177, 5);
+  });
+  it('arcFlowPhase 循环返回 0..duration，非法输入安全返回 0', () => {
+    expect(arcFlowPhase(0, 3)).toBe(0);
+    expect(arcFlowPhase(2.5, 3)).toBeCloseTo(2.5);
+    expect(arcFlowPhase(3.5, 3)).toBeCloseTo(0.5);
+    expect(arcFlowPhase(-0.5, 3)).toBeCloseTo(2.5);
+    expect(arcFlowPhase(1, 0)).toBe(0);
+    expect(arcFlowPhase(Number.NaN, 3)).toBe(0);
+  });
+  it('attackPulseRadius 在 1 秒内扩散、超时返回 null', () => {
+    expect(attackPulseRadius(-0.1)).toBeNull();
+    expect(attackPulseRadius(0)).toBe(4);
+    expect(attackPulseRadius(0.5)).toBeGreaterThan(10);
+    expect(attackPulseRadius(1)).toBe(26);
+    expect(attackPulseRadius(1.01)).toBeNull();
+    expect(attackPulseRadius(Number.NaN)).toBeNull();
+  });
+});

@@ -302,3 +302,24 @@ html[data-reduce-motion='true'] *::after {
 html[data-density='compact'] .tj-grid-bg {
   background-size: 40px 40px;
 }
+
+
+/* ---------- 全站非大屏页面响应式安全网（2026-12）：窄屏下表格/标签/弹窗/代码块/长文本不撑破视口 ---------- */
+.tj-page, .tj-page-shell { min-width: 0; max-width: 100%; }
+@media (max-width: 1023px) {
+  /* 页面主内容与卡片内表格：横向滚动而非整页溢出 */
+  main table { max-width: 100%; }
+  main .tj-scroll { max-width: 100%; }
+  /* 弹窗与抽屉：窄屏贴近视口边缘，宽度不超出 */
+  [role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper] > * { max-width: calc(100vw - 16px) !important; }
+  /* 代码块/长 token 强制换行，不产生横向溢出 */
+  main pre, main code { max-width: 100%; overflow-wrap: anywhere; }
+  .tj-scroll pre { white-space: pre-wrap; }
+}
+@media (max-width: 639px) {
+  main { padding-left: 0.75rem; padding-right: 0.75rem; }
+  h1 { overflow-wrap: anywhere; }
+  h2 { overflow-wrap: anywhere; }
+  /* 表格容器滚动条可触摸滑动 */
+  [data-testid="datatable-scroll"], main .tj-scroll { -webkit-overflow-scrolling: touch; }
+}

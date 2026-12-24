@@ -406,7 +406,8 @@ export type ConfirmAction =
   | 'host.restore'
   | 'dns.apply'
   | 'system.offline_upgrade'
-  | 'system.online_upgrade';
+  | 'system.online_upgrade'
+  | 'storage.purge';
 
 export interface ConfirmationTokenResponse {
   token: string;

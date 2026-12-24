@@ -1,6 +1,6 @@
 // 系统设置：设置注册表、平台服务、主机监控与 GeoIP 管理
 import { useNavigate } from 'react-router-dom';
-import { Activity, ArrowUpCircle, Settings2 } from 'lucide-react';
+import { Activity, ArrowUpCircle, HardDrive, Settings2 } from 'lucide-react';
 import { PageHeader } from '@/components/domain';
 import { Button, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui';
 import { useTabParam } from '@/hooks/useUrlParam';
@@ -8,8 +8,9 @@ import SystemSettingsTab from './SystemSettingsTab';
 import ServicesTab from './ServicesTab';
 import HostTab from './HostTab';
 import GeoipTab from './GeoipTab';
+import StorageTab from './StorageTab';
 
-const TABS = ['settings', 'services', 'host', 'geoip'] as const;
+const TABS = ['settings', 'storage', 'services', 'host', 'geoip'] as const;
 
 export default function SystemPage() {
   const [tab, setTab] = useTabParam('settings');
@@ -48,11 +49,13 @@ export default function SystemPage() {
       <Tabs value={active} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="settings">系统设置</TabsTrigger>
+          <TabsTrigger value="storage">存储清理</TabsTrigger>
           <TabsTrigger value="services">服务管理</TabsTrigger>
           <TabsTrigger value="host">主机监控</TabsTrigger>
           <TabsTrigger value="geoip">GeoIP 管理</TabsTrigger>
         </TabsList>
         <TabsContent value="settings"><SystemSettingsTab /></TabsContent>
+        <TabsContent value="storage"><StorageTab /></TabsContent>
         <TabsContent value="services"><ServicesTab /></TabsContent>
         <TabsContent value="host"><HostTab /></TabsContent>
         <TabsContent value="geoip"><GeoipTab /></TabsContent>

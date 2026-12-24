@@ -21,6 +21,7 @@ import {
   computeTopologyLayout,
   edgeKeyOf,
   estimateLabelWidth,
+  isAssetNode,
   laneOfNode,
   nodeDisplayName,
   nodeKindLabel,
@@ -148,6 +149,12 @@ export function TopologyGraph({
   const [hover, setHover] = useState<TopologySelection>(null);
   const [dragging, setDragging] = useState<'rotate' | 'pan' | null>(null);
   const [measured, setMeasured] = useState({ width: 0, height: 0 });
+  // 3D 自动环绕：空闲 3 秒后缓慢环绕，交互/选中/暂停/减少动效时停止。
+  const [autoOrbit, setAutoOrbit] = useState(true);
+  const idleUntilRef = useRef<number>(Date.now() + 3000);
+  const touchIdle = useCallback((ms = 5000) => {
+    idleUntilRef.current = Date.now() + ms;
+  }, []);
   const gestureRef = useRef<GestureState | null>(null);
   const wheelModeRef = useRef(wheelMode);
   wheelModeRef.current = wheelMode;
@@ -194,8 +201,20 @@ export function TopologyGraph({
     setHover(null);
     setDragging(null);
     gestureRef.current = null;
+    idleUntilRef.current = Date.now() + 3000;
     setExpandState({ scope: scopeKey, lanes: [] });
   }, [scopeKey]);
+
+  useEffect(() => {
+    if (!activeMotion || !autoOrbit) return undefined;
+    const timer = window.setInterval(() => {
+      if (dragging || gestureRef.current) return;
+      if (selected?.type === 'edge') return;
+      if (Date.now() < idleUntilRef.current) return;
+      setCamera((prev) => orbitCamera(prev, 0.22, 0));
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [activeMotion, autoOrbit, dragging, selected]);
 
   useEffect(() => {
     if (!selected) return;
@@ -256,6 +275,7 @@ export function TopologyGraph({
   }, []);
 
   const resetView = useCallback(() => {
+    touchIdle(3000);
     setCamera(resetCamera());
     setDragging(null);
     gestureRef.current = null;
@@ -271,6 +291,7 @@ export function TopologyGraph({
       return;
     }
     if (event.ctrlKey || event.metaKey || event.altKey) return;
+    touchIdle(5000);
     const shift = event.shiftKey;
     let handled = true;
     switch (event.key) {
@@ -302,7 +323,7 @@ export function TopologyGraph({
         handled = false;
     }
     if (handled) event.preventDefault();
-  }, [resetView]);
+  }, [resetView, touchIdle]);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.button !== 2) return;
@@ -322,8 +343,9 @@ export function TopologyGraph({
       lastY: event.clientY,
       moved: false,
     };
+    touchIdle();
     setDragging(mode);
-  }, []);
+  }, [touchIdle]);
 
   const onPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     const gesture = gestureRef.current;
@@ -341,9 +363,10 @@ export function TopologyGraph({
     gesture.lastX = event.clientX;
     gesture.lastY = event.clientY;
     if (dx === 0 && dy === 0) return;
+    touchIdle();
     if (gesture.mode === 'rotate') setCamera((prev) => orbitCamera(prev, dx * 0.4, dy * 0.3));
     else setCamera((prev) => panCamera(prev, dx, dy));
-  }, []);
+  }, [touchIdle]);
 
   const endGesture = useCallback((event?: ReactPointerEvent<HTMLDivElement>) => {
     const gesture = gestureRef.current;
@@ -462,6 +485,7 @@ export function TopologyGraph({
       data-pan-x={String(camera.panX)}
       data-pan-y={String(camera.panY)}
       data-motion={activeMotion ? 'on' : 'off'}
+      data-auto-orbit={autoOrbit ? 'on' : 'off'}
       data-wheel-mode={wheelMode}
       data-projection="perspective"
       data-zoom-pan-ignore
@@ -496,6 +520,21 @@ export function TopologyGraph({
           canReset={isCameraDirty(camera)}
           testIdPrefix="topology-viewport"
           extra={
+            <>
+            <button
+              type="button"
+              data-testid="topology-autorotate-toggle"
+              aria-pressed={autoOrbit}
+              aria-label={autoOrbit ? '暂停自动环绕' : '恢复自动环绕'}
+              title={autoOrbit ? '暂停 3D 自动环绕（空闲 3 秒后自动开始）' : '恢复 3D 自动环绕'}
+              onClick={() => {
+                touchIdle(0);
+                setAutoOrbit((v) => !v);
+              }}
+              className="tj-topology-3d-wheel-mode"
+            >
+              {autoOrbit ? '环绕中' : '自动环绕'}
+            </button>
             <button
               type="button"
               data-testid="topology-wheel-mode"
@@ -511,6 +550,7 @@ export function TopologyGraph({
             >
               {wheelMode === 'zoom' ? '滚轮缩放' : '滚轮翻页'}
             </button>
+            </>
           }
         />
       </div>
@@ -630,6 +670,12 @@ export function TopologyGraph({
                           fill="none"
                           strokeWidth={Math.max(1.2, le.strokeWidth * 0.72)}
                         />
+                        <circle r={Math.max(2.4, le.strokeWidth + 1.2)} className="tj-topology-edge-comet" aria-hidden>
+                          <animateMotion dur={`${1.4 + (le.edge.flows % 5) * 0.16}s`} repeatCount="indefinite" path={curve.d} rotate="auto" />
+                        </circle>
+                        <circle r={Math.max(1.2, le.strokeWidth * 0.5)} className="tj-topology-edge-comet-core" aria-hidden>
+                          <animateMotion dur={`${2.2 + (le.edge.flows % 7) * 0.14}s`} begin={`${(le.edge.flows % 3) * 0.3}s`} repeatCount="indefinite" path={curve.d} rotate="auto" />
+                        </circle>
                       </>
                     ) : null}
                     {activeMotion && !le.risky ? (
@@ -779,12 +825,20 @@ export function TopologyGraph({
                 onPointerEnter={() => setHover({ type: 'node', id: node.id })}
                 onPointerLeave={() => setHover((prev) => (prev?.type === 'node' && prev.id === node.id ? null : prev))}
               >
+                {activeMotion && severity && (severity === 'high' || severity === 'critical') ? (
+                  <span className="tj-topology-3d-node__pulse" aria-hidden />
+                ) : null}
                 <span className="tj-topology-3d-node__pin" aria-hidden>
                   <span />
                 </span>
                 <span className="tj-topology-3d-node__body">
                   <span className="tj-topology-3d-node__name">{nodeDisplayName(node)}</span>
                   <span className="tj-topology-3d-node__sub">{nodeSecondaryText(node)}</span>
+                  {isAssetNode(node) && (node.device_type || node.importance || node.status) ? (
+                    <span className="tj-topology-3d-node__meta">
+                      {[node.device_type, node.importance ? `重要度 ${node.importance}` : null, node.status].filter(Boolean).join(' · ')}
+                    </span>
+                  ) : null}
                 </span>
                 {node.alert_count > 0 ? (
                   <span className="tj-topology-3d-node__badge" title={`告警 ${node.alert_count}`}>

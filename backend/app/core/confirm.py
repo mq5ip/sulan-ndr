@@ -32,6 +32,7 @@ CONFIRM_ACTIONS: tuple[str, ...] = (
     "dns.apply",
     "system.offline_upgrade",
     "system.online_upgrade",
+    "storage.purge",
 )
 
 CONFIRM_HEADER = "X-Confirm-Token"

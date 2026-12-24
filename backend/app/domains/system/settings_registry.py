@@ -61,6 +61,11 @@ SETTINGS_REGISTRY: tuple[SettingDef, ...] = (
     SettingDef("retention.alert_days", 180, "int", "retention", "告警保留天数", min=7, max=3650),
     SettingDef("retention.file_days", 30, "int", "retention", "还原文件保留天数", min=1, max=365),
     SettingDef("retention.audit_days", 180, "int", "retention", "审计日志保留天数", min=7, max=3650),
+    SettingDef("retention.dns_days", 30, "int", "retention", "DNS 记录保留天数", min=1, max=365),
+    SettingDef("retention.tls_days", 30, "int", "retention", "TLS 会话保留天数", min=1, max=365),
+    SettingDef("retention.disk_emergency_percent", 90, "int", "retention", "磁盘紧急水位（%）：达到后自动按最旧优先清理数据直到降至目标水位", min=50, max=98),
+    SettingDef("retention.disk_target_percent", 80, "int", "retention", "磁盘清理目标水位（%）：自动清理后磁盘使用率目标（必须低于紧急水位）", min=30, max=97),
+    SettingDef("retention.disk_guard_enabled", True, "bool", "retention", "磁盘水位自动清理总开关（关闭后仍可手动立即清理）"),
     # --- network ---
     SettingDef("network.dns", {"servers": [], "search_domains": []}, "json", "network", "DNS 服务器与搜索域"),
     # --- capture ---

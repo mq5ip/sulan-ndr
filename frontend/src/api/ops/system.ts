@@ -18,6 +18,11 @@ import type {
   OnlineUpgradeCheckResult,
   OnlineUpgradeStatus,
   OnlineUpgradeSubmitResponse,
+  StorageDiskGuardResult,
+  StorageOverview,
+  StoragePurgePreview,
+  StoragePurgeResult,
+  StoragePurgeTarget,
 } from '@/types/system';
 type Params = Record<string, string | number | boolean | null | undefined>;
 
@@ -107,5 +112,25 @@ export const systemOpsApi = {
     const headers: Record<string, string> = {};
     if (confirmToken) headers['X-Confirm-Token'] = confirmToken;
     return api.post<OnlineUpgradeSubmitResponse>('/system/upgrade/online/upgrade', {}, { headers, signal: opts.signal });
+  },
+  // ---- 存储水位与手动清理（/system/storage/*） ----
+  storageOverview(opts: { signal?: AbortSignal } = {}): Promise<StorageOverview> {
+    return api.get<StorageOverview>('/system/storage/overview', undefined, opts);
+  },
+  storageDiskGuard(force: boolean, confirmToken?: string | null): Promise<StorageDiskGuardResult> {
+    const headers: Record<string, string> = {};
+    if (confirmToken) headers['X-Confirm-Token'] = confirmToken;
+    return api.post<StorageDiskGuardResult>('/system/storage/disk-guard', { force }, { headers });
+  },
+  storagePurgePreview(body: { targets: StoragePurgeTarget[]; older_than_days: number }): Promise<StoragePurgePreview> {
+    return api.post<StoragePurgePreview>('/system/storage/purge/preview', body);
+  },
+  storagePurge(
+    body: { targets: StoragePurgeTarget[]; older_than_days: number },
+    confirmToken?: string | null,
+  ): Promise<StoragePurgeResult> {
+    const headers: Record<string, string> = {};
+    if (confirmToken) headers['X-Confirm-Token'] = confirmToken;
+    return api.post<StoragePurgeResult>('/system/storage/purge', body, { headers });
   },
 };

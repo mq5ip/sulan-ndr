@@ -143,6 +143,7 @@ def test_core_child_failure_rolls_back_entire_savepoint_and_session_recovers(cli
 def test_writer_fsyncs_all_pcaps_in_parallel_before_recording_any_reference(client, db_session, monkeypatch, tmp_path) -> None:
     task = _task(db_session)
     task_id = int(task.id)
+    monkeypatch.setenv("NDR_CAPTURE_PCAP_AGGREGATE", "0")
     monkeypatch.setattr(capture_service.settings, "data_dir", str(tmp_path))
     chunks = [[RawPacket(ts=utcnow(), data=bytes([i + 1]) * 24, link_type=1)] for i in range(3)]
     monkeypatch.setattr(capture_service, "_pre_analyze_live_chunk", lambda tid, chunk: _analysis(packets_total=1, bytes_total=24))
@@ -199,6 +200,7 @@ def test_writer_fsyncs_all_pcaps_in_parallel_before_recording_any_reference(clie
 def test_writer_one_pcap_failure_loses_only_that_artifact_not_the_chunk(client, db_session, monkeypatch, tmp_path) -> None:
     task = _task(db_session)
     task_id = int(task.id)
+    monkeypatch.setenv("NDR_CAPTURE_PCAP_AGGREGATE", "0")
     monkeypatch.setattr(capture_service.settings, "data_dir", str(tmp_path))
     original_build = capture_service._build_generated_pcap_artifact
 
@@ -290,3 +292,25 @@ def test_store_pcap_run_parallel_mkdir_resolution_is_thread_safe(tmp_path, monke
     assert len(observations) >= 128 and all(observations), "both resolution callers must hold the path lock"
     files = list((tmp_path / "pcap").rglob("*.pcap"))
     assert len(files) == 64 and all(f.stat().st_size > 0 for f in files)
+
+
+def test_writer_aggregates_group_packets_into_shared_pcap(client, db_session, monkeypatch, tmp_path) -> None:
+    """r19: one writer group -> one PCAP file/row, shared by every chunk."""
+    task = _task(db_session)
+    task_id = int(task.id)
+    monkeypatch.setattr(capture_service.settings, "data_dir", str(tmp_path))
+    monkeypatch.setattr(capture_service, "_pre_analyze_live_chunk", lambda tid, chunk: _analysis(packets_total=1, bytes_total=len(chunk[0].data)))
+    chunks = [[RawPacket(ts=utcnow(), data=bytes([i + 1]) * 24, link_type=1)] for i in range(4)]
+    writer = capture_service._LiveChunkWriter(task_id, maxsize=16)
+    writer._write_chunks(chunks)
+    assert writer.committed_chunks == 4 and writer.committed_packets == 4 and writer.committed_bytes == 96
+    db_session.expire_all()
+    rows = db_session.scalars(select(PcapFile).order_by(PcapFile.id)).all()
+    assert len(rows) == 1, "group aggregation must produce one shared PCAP row"
+    row = rows[0]
+    assert row.packet_count == 4 and row.source == "live" and row.capture_task_id == task_id
+    data = (tmp_path / row.storage_path).read_bytes()
+    assert len(data) == row.size_bytes
+    assert hashlib.sha256(data).hexdigest() == row.sha256
+    flows = db_session.scalars(select(Flow).order_by(Flow.id)).all()
+    assert len(flows) == 0  # analysis stub returns no flows

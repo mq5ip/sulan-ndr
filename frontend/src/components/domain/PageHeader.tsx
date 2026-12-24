@@ -38,9 +38,9 @@ export function PageHeader({ title, description, actions, meta, breadcrumb, icon
           ))}
         </nav>
       ) : null}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="flex items-center gap-2 text-h1 font-semibold tracking-tight text-ink-1">
+          <h1 className="flex min-w-0 items-center gap-2 text-h1 font-semibold tracking-tight text-ink-1 max-sm:text-[22px]">
             {icon ? <span className="inline-flex shrink-0 items-center text-cyan-400">{icon}</span> : null}
             <span className="min-w-0 break-words">{title}</span>
           </h1>

@@ -416,3 +416,78 @@ export interface OnlineUpgradeSubmitResponse {
   package?: OfflineUpgradePackage | null;
   current?: OfflineUpgradeCurrent | null;
 }
+
+// ---------- 存储水位与手动清理（/system/storage/*） ----------
+export interface StorageDiskUsage {
+  total: number;
+  used: number;
+  free: number;
+  percent: number;
+  path?: string;
+}
+
+export interface StorageJobState {
+  name: string;
+  interval_seconds: number;
+  last_run_at?: string | null;
+  last_status?: string | null;
+  last_error?: string | null;
+  run_count?: number;
+}
+
+export interface StorageRetentionConfig {
+  flow_days: number;
+  pcap_days: number;
+  pcap_max_mb: number;
+  pcap_disk_max_percent: number;
+  log_days: number;
+  alert_days: number;
+  file_days: number;
+  audit_days: number;
+  dns_days: number;
+  tls_days: number;
+  disk_emergency_percent: number;
+  disk_target_percent: number;
+  disk_guard_enabled: boolean;
+}
+
+export interface StorageOverview {
+  generated_at: string;
+  disk: StorageDiskUsage | null;
+  db_size_bytes: number | null;
+  pcap_storage_bytes: number;
+  pcap_recorded_bytes: number;
+  counts: Record<string, number>;
+  retention: StorageRetentionConfig;
+  job: StorageJobState | null;
+}
+
+export interface StorageDiskGuardResult {
+  triggered: boolean;
+  forced: boolean;
+  dry_run: boolean;
+  reason?: string;
+  usage_before: StorageDiskUsage | null;
+  usage_after: StorageDiskUsage | null;
+  removed: Record<string, number>;
+  actions?: Array<Record<string, unknown>>;
+  thresholds?: { emergency_percent: number; target_percent: number; enabled: boolean };
+}
+
+export type StoragePurgeTarget = 'flows' | 'dns' | 'tls' | 'logs' | 'alerts' | 'audit' | 'pcap' | 'files';
+
+export interface StoragePurgePreview {
+  targets: StoragePurgeTarget[];
+  older_than_days: number;
+  cutoff: string;
+  counts: Record<string, number>;
+  estimated_bytes: number;
+}
+
+export interface StoragePurgeResult {
+  targets: StoragePurgeTarget[];
+  older_than_days: number;
+  removed: Record<string, number>;
+  total_removed: number;
+  usage_after: StorageDiskUsage | null;
+}

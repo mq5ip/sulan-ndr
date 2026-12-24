@@ -1146,3 +1146,54 @@ html[data-reduce-motion='true'] .tj-topology-edge-pulse,
 html[data-reduce-motion='true'] .tj-topology-3d-motion-dot { animation: none !important; }
 html[data-reduce-motion='true'] .tj-topology-3d-node,
 html[data-reduce-motion='true'] .tj-topology-expand.tj-topology-3d-expand { transition: none; }
+
+/* ---------- 访问关系 3D 重设计：动态攻击彗尾、风险节点脉冲环、资产元信息与自动环绕 ---------- */
+.tj-topology-edge-comet {
+  fill: var(--tj-gold-500);
+  filter: drop-shadow(0 0 6px var(--tj-gold-500)) drop-shadow(0 0 2px #fff);
+  pointer-events: none;
+  opacity: 0.95;
+}
+.tj-topology-edge-comet-core {
+  fill: #fff;
+  filter: drop-shadow(0 0 4px var(--tj-cinnabar-500));
+  pointer-events: none;
+  opacity: 0.9;
+}
+.tj-topology-edge.is-risky .tj-topology-edge-comet { fill: var(--tj-cinnabar-500); filter: drop-shadow(0 0 7px var(--tj-cinnabar-500)); }
+.tj-topology-edge.is-dim .tj-topology-edge-comet,
+.tj-topology-edge.is-dim .tj-topology-edge-comet-core { opacity: 0.08; }
+.tj-topology-3d-node__pulse {
+  position: absolute;
+  inset: -4px;
+  border: 1.5px solid var(--tj-cinnabar-500);
+  border-radius: 11px;
+  pointer-events: none;
+  animation: tj-topology-node-pulse 1.9s ease-out infinite;
+}
+@keyframes tj-topology-node-pulse {
+  0% { opacity: 0.75; transform: scale(0.94); }
+  75% { opacity: 0; transform: scale(1.22); }
+  100% { opacity: 0; transform: scale(1.22); }
+}
+.tj-topology-3d-node__meta {
+  max-width: 142px;
+  overflow: hidden;
+  color: color-mix(in srgb, var(--node-accent) 78%, var(--tj-text-3));
+  font-size: 8px;
+  line-height: 1.25;
+  letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tj-topology-3d-node.is-risk .tj-topology-3d-node__pin { animation: tj-topology-3d-beacon 1.6s ease-in-out infinite alternate; }
+html[data-reduce-motion='true'] .tj-topology-edge-comet,
+html[data-reduce-motion='true'] .tj-topology-edge-comet-core,
+html[data-reduce-motion='true'] .tj-topology-3d-node__pulse { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .tj-topology-edge-comet, .tj-topology-edge-comet-core, .tj-topology-3d-node__pulse,
+  .tj-topology-3d-node__pulse, .tj-topology-3d-node.is-risk .tj-topology-3d-node__pin { animation: none !important; display: none; }
+}
+@media (max-width: 639px) {
+  .tj-topology-3d-node__meta { max-width: 98px; font-size: 7.5px; }
+}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Globe2, Map as MapIcon, Radio, RefreshCw, Search, X } from 'lucide-react';
+import { ArrowRight, Globe2, Map as MapIcon, Pause, Play, Radio, RefreshCw, Search, X } from 'lucide-react';
 import { dashboardsApi } from '@/api/ops/dashboards';
 import { Button } from '@/components/ui/Button';
 import { SeverityBadge } from '@/components/domain/SeverityBadge';
@@ -35,7 +35,7 @@ import {
   GLOBE_ZOOM_STEP, GLOBE_PAN_LIMIT_X, GLOBE_PAN_LIMIT_Y,
   type GlobeCamera, INITIAL_GLOBE_CAMERA, resetGlobeCamera, isGlobeCameraDefault, rotateGlobeCamera,
   panGlobeCamera, zoomGlobeCamera, globeWheelZoomFactor, focusGlobeLocation, projectGlobePoint,
-  buildGlobeLandPath, buildGlobeArc, buildGlobeGraticule,
+  buildGlobeLandPath, buildGlobeArc, buildGlobeGraticule, advanceGlobeRotation,
 } from './geoGlobe';
 
 const MAX_DRAW_ARCS = 28;
@@ -141,6 +141,15 @@ export default function GeoPage() {
   const [camera, setCamera] = useState<GlobeCamera>(() => ({ ...INITIAL_GLOBE_CAMERA }));
   const [flatCamera, setFlatCamera] = useState<FlatCamera>(() => ({ ...INITIAL_FLAT_CAMERA }));
   const [dragging, setDragging] = useState<'rotate' | 'pan' | null>(null);
+  // 3D 地球自动旋转：默认开启，交互/聚焦/查看详情时自动暂停，空闲后恢复；减少动效或平面视角下不旋转。
+  const [autoRotate, setAutoRotate] = useState(true);
+  const [hoveringMap, setHoveringMap] = useState(false);
+  const [fxTick, setFxTick] = useState(0);
+  const interactionLockUntilRef = useRef(0);
+  const spinGateRef = useRef(false);
+  const markInteraction = useCallback((ms = 8000) => {
+    interactionLockUntilRef.current = Date.now() + ms;
+  }, []);
   const mapRef = useRef<HTMLDivElement | null>(null);
   const gestureRef = useRef<GestureState | null>(null);
   const suppressClickRef = useRef(false);
@@ -191,6 +200,39 @@ export default function GeoPage() {
     gestureRef.current = null;
     setDragging(null);
   }, [view]);
+
+  // 自动旋转是否具备条件：3D 视角、未减少动效、未拖拽、无选中/详情、缩放 < 1.5 且不在交互锁定期内。
+  const spinEligible = !isFlat && !reduced && autoRotate && dragging === null && camera.zoom < 1.5
+    && !selectedIp && !pinnedArcKey && !detailArcKey && !hoveringMap;
+  spinGateRef.current = spinEligible && Date.now() >= interactionLockUntilRef.current;
+  useEffect(() => {
+    if (reduced || isFlat || !autoRotate) return undefined;
+    if (typeof window.requestAnimationFrame !== 'function') return undefined;
+    let raf = 0;
+    let last = 0;
+    let startedAt = 0;
+    let alive = true;
+    const tick = (ts: number) => {
+      if (!alive) return;
+      if (!startedAt) startedAt = ts;
+      if (Date.now() < interactionLockUntilRef.current || ts - startedAt < 1500) {
+        last = ts;
+        raf = window.requestAnimationFrame(tick);
+        return;
+      }
+      if (spinGateRef.current && last > 0) {
+        const dt = Math.min(0.1, Math.max(0, (ts - last) / 1000));
+        if (dt > 0) setCamera((c) => advanceGlobeRotation(c, dt, 4.5));
+      }
+      last = ts;
+      raf = window.requestAnimationFrame(tick);
+    };
+    raf = window.requestAnimationFrame(tick);
+    return () => {
+      alive = false;
+      window.cancelAnimationFrame(raf);
+    };
+  }, [reduced, isFlat, autoRotate]);
 
   const data: GeoResponse | undefined = geoQ.data;
   const points = useMemo(() => data?.points ?? [], [data]);
@@ -259,6 +301,7 @@ export default function GeoPage() {
 
   const togglePinnedArc = (key: string) => setPinnedArcKey((prev) => (prev === key ? null : key));
   const openAttackDetail = useCallback((key: string) => {
+    markInteraction(0);
     setPinnedArcKey(key);
     setDetailArcKey(key);
     setAutoCycle(false);
@@ -269,27 +312,39 @@ export default function GeoPage() {
       if (isFlat) setFlatCamera((c) => focusFlatLocation(c, midLon, midLat));
       else setCamera((c) => focusGlobeLocation(c, midLon, midLat));
     }
-  }, [arcs, isFlat]);
+  }, [arcs, isFlat, markInteraction]);
+  // 动态攻击特效心跳：非减少动效时以约 25fps 推进飞线/脉冲，用于实时显示动态攻击流；减少动效时完全静态。
+  useEffect(() => {
+    if (reduced) return undefined;
+    const timer = window.setInterval(() => setFxTick((n) => (n + 1) % 60000), 40);
+    return () => window.clearInterval(timer);
+  }, [reduced]);
+  const fxSeconds = fxTick / 25;
+
   const stopAutoCycle = useCallback(() => setAutoCycle(false), []);
 
   // ---- 双视角相机手势：3D 地球旋转/平移，平面地图只平移；共享缩放与复位入口 ----
   const zoomIn = () => {
+    markInteraction();
     stopAutoCycle();
     if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, FLAT_ZOOM_STEP));
     else setCamera((c) => zoomGlobeCamera(c, GLOBE_ZOOM_STEP));
   };
   const zoomOut = () => {
+    markInteraction();
     stopAutoCycle();
     if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, 1 / FLAT_ZOOM_STEP));
     else setCamera((c) => zoomGlobeCamera(c, 1 / GLOBE_ZOOM_STEP));
   };
   const reset = () => {
+    markInteraction();
     stopAutoCycle();
     if (isFlat) setFlatCamera(resetFlatCamera());
     else setCamera(resetGlobeCamera());
   };
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    markInteraction();
     const target = e.target as HTMLElement | null;
     if (target && typeof target.closest === 'function' && target.closest('button,a,input,textarea,select,[contenteditable=true]')) return;
     let handled = true;
@@ -321,6 +376,7 @@ export default function GeoPage() {
     const target = e.target as Element | null;
     if (isNestedGeoInteractionTarget(target, e.currentTarget)) return;
     const mode = isFlat || e.button === 2 || e.shiftKey ? 'pan' : 'rotate';
+    markInteraction();
     gestureRef.current = { pointerId: e.pointerId, mode, startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY };
     suppressClickRef.current = false;
     setDragging(mode);
@@ -359,13 +415,14 @@ export default function GeoPage() {
       e.preventDefault();
       e.stopPropagation();
       if (!e.deltaY) return;
+      markInteraction();
       stopAutoCycle();
       if (isFlat) setFlatCamera((c) => zoomFlatCamera(c, flatWheelZoomFactor(e.deltaY)));
       else setCamera((c) => zoomGlobeCamera(c, globeWheelZoomFactor(e.deltaY)));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [loading, error, stopAutoCycle, isFlat]);
+  }, [loading, error, stopAutoCycle, isFlat, markInteraction]);
 
   const isReleaseEdition = useIsReleaseEdition();
   const rawDemoSource = geoSource === 'demo_seed';
@@ -443,6 +500,21 @@ export default function GeoPage() {
               <button type="button" data-testid="geoview-globe" aria-pressed={!isFlat} aria-label="切换到 3D 动态地球" title="3D 动态地球（球面投影）" onClick={() => setView('globe')} className={cn('tj-geo-view-btn inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500', !isFlat ? 'is-active font-medium' : 'text-ink-3 hover:text-ink-1')}><Globe2 size={13} aria-hidden />3D 地球</button>
               <button type="button" data-testid="geoview-flat" aria-pressed={isFlat} aria-label="切换到平面世界地图" title="平面世界地图（等距圆柱投影）" onClick={() => setView('flat')} className={cn('tj-geo-view-btn inline-flex items-center gap-1.5 rounded-sm px-2.5 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500', isFlat ? 'is-active font-medium' : 'text-ink-3 hover:text-ink-1')}><MapIcon size={13} aria-hidden />平面世界地图</button>
             </div>
+            {!isFlat ? (
+              <button
+                type="button"
+                data-testid="geo-autorotate-toggle"
+                aria-pressed={autoRotate && !reduced}
+                disabled={reduced}
+                title={reduced ? '已启用减少动效，自动旋转关闭' : autoRotate ? '暂停地球自动旋转' : '恢复地球自动旋转'}
+                aria-label={autoRotate ? '暂停地球自动旋转' : '恢复地球自动旋转'}
+                onClick={() => { markInteraction(0); setAutoRotate((v) => !v); }}
+                className={cn('tj-geo-view-btn inline-flex items-center gap-1.5 rounded-md border border-line-1 px-2 py-1 text-[11px] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-500 disabled:cursor-not-allowed disabled:text-ink-4', autoRotate && !reduced ? 'is-active font-medium' : 'text-ink-3 hover:text-ink-1')}
+              >
+                {autoRotate && !reduced ? <Pause size={12} aria-hidden /> : <Play size={12} aria-hidden />}
+                自动旋转
+              </button>
+            ) : null}
             <span className="text-[11px] text-ink-4" aria-live="polite">{isFlat ? '经纬网 · 等距圆柱投影 · 共享同一实时数据源' : '球面大圆航线 · 3D 动态地球 · 共享同一实时数据源'}</span>
           </div>
           {loading ? <div className="flex min-h-0 flex-1 items-center justify-center px-10"><ScreenSkeleton rows={7} className="w-full max-w-4xl" /></div>
@@ -460,6 +532,8 @@ export default function GeoPage() {
                 data-motion={reduced ? 'off' : 'on'}
                 data-projection={isFlat ? 'equirectangular-flat' : 'orthographic-3d'}
                 data-view={view}
+                data-auto-rotate={autoRotate ? 'on' : 'off'}
+                data-rotating={!isFlat && autoRotate && !reduced && spinEligible ? 'on' : 'off'}
                 data-lon={camera.lon.toFixed(1)}
                 data-lat={camera.lat.toFixed(1)}
                 data-pan-x={isFlat ? Math.round(flatCamera.panX) : Math.round(camera.panX)}
@@ -468,6 +542,8 @@ export default function GeoPage() {
                 data-zoom-pan-wheel-ignore
                 className={cn('tj-geo-map relative min-h-0 flex-1 touch-none overflow-hidden outline-none select-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[color:var(--tj-cyan-500)]', isFlat ? 'tj-geo-map--flat' : 'tj-geo-map--3d', dragging === 'rotate' && !isFlat && 'is-dragging-rotate', dragging === 'pan' && 'is-dragging-pan')}
                 onKeyDown={handleKeyDown}
+                onPointerEnter={() => setHoveringMap(true)}
+                onPointerLeave={() => { setHoveringMap(false); markInteraction(2500); }}
                 onPointerDown={onPointerDown}
                 onPointerMove={onPointerMove}
                 onPointerUp={finishPointer}
@@ -499,9 +575,19 @@ export default function GeoPage() {
                   ) : (
                     <>
                   <g aria-hidden pointerEvents="none">{stars.map((s, i) => <circle key={i} cx={s.x} cy={s.y} r={s.r} fill="var(--tj-ink-3)" opacity={s.o} />)}</g>
+                  <defs>
+                    <radialGradient id="tj-geo-atmo" cx="50%" cy="50%" r="50%">
+                      <stop offset="62%" stopColor="var(--tj-cyan-500)" stopOpacity="0" />
+                      <stop offset="86%" stopColor="var(--tj-cyan-400)" stopOpacity="0.16" />
+                      <stop offset="100%" stopColor="var(--tj-cyan-500)" stopOpacity="0" />
+                    </radialGradient>
+                  </defs>
+                  <circle className="tj-geo-globe-aura" cx={GLOBE_CX + camera.panX} cy={GLOBE_CY + camera.panY} r={GLOBE_RADIUS * camera.zoom + 42} fill="url(#tj-geo-atmo)" pointerEvents="none" />
                   <circle cx={GLOBE_CX + camera.panX} cy={GLOBE_CY + camera.panY} r={GLOBE_RADIUS * camera.zoom + 10} fill="var(--tj-cyan-500)" opacity="0.055" pointerEvents="none" />
                   <g data-testid="geo-viewport" data-projection="orthographic" data-lon={camera.lon.toFixed(2)} data-lat={camera.lat.toFixed(2)} data-zoom={camera.zoom.toFixed(3)} transform={`translate(${camera.panX.toFixed(1)} ${camera.panY.toFixed(1)})`}>
                     <circle cx={GLOBE_CX} cy={GLOBE_CY} r={GLOBE_RADIUS * camera.zoom} fill="url(#tj-geo-globe-bg)" stroke="var(--tj-cyan-500)" strokeOpacity="0.36" strokeWidth="1" pointerEvents="none" />
+                    <ellipse cx={GLOBE_CX} cy={GLOBE_CY} rx={GLOBE_RADIUS * camera.zoom * 1.28} ry={GLOBE_RADIUS * camera.zoom * 0.34} fill="none" stroke="var(--tj-cyan-500)" strokeOpacity="0.22" strokeWidth="0.8" strokeDasharray="4 8" pointerEvents="none" transform={`rotate(-18 ${GLOBE_CX} ${GLOBE_CY})`} />
+                    <circle cx={GLOBE_CX} cy={GLOBE_CY} r={GLOBE_RADIUS * camera.zoom * 1.06} fill="none" stroke="var(--tj-cyan-500)" strokeOpacity="0.14" strokeWidth="0.7" strokeDasharray="1.5 7" pointerEvents="none" />
                     <g className="tj-geo-graticule" aria-hidden pointerEvents="none">{graticule.map((d, i) => <path key={i} d={d} />)}</g>
                     <path d={landPath} className="tj-geo-land" aria-hidden pointerEvents="none" fillRule="evenodd" />
                   </g>
@@ -524,7 +610,29 @@ export default function GeoPage() {
                           <path d={geometry.d} className={cn('tj-geo-arc', background && 'tj-geo-arc--background', focused && 'tj-geo-arc--focus')} stroke={color} strokeWidth={focused ? weight + 0.9 : weight} fill="none" strokeLinecap="round" pointerEvents="none" />
                           <path d="M 0 0 L -9 -4 L -9 4 Z" fill={color} opacity={background ? 0.55 : 0.96} transform={`translate(${geometry.endX.toFixed(1)} ${geometry.endY.toFixed(1)}) rotate(${geometry.angle.toFixed(1)})`} className="tj-geo-arc-arrow" data-geo-direction-arrow pointerEvents="none" />
                           {!reduced ? <circle r={focused ? 2.4 : 1.6} fill={color} className="tj-geo-flow-dot" aria-hidden pointerEvents="none"><animateMotion dur={`${(focused ? 2.4 : 3.2) + (arc.flows % 5) * 0.18}s`} repeatCount="indefinite" path={geometry.d} rotate="auto" /></circle> : null}
+                          {!reduced && !background ? (
+                            <circle r={focused ? 1.6 : 1.1} fill="#fff" opacity={focused ? 0.9 : 0.65} className="tj-geo-flow-spark" aria-hidden pointerEvents="none">
+                              <animateMotion dur={`${(focused ? 1.8 : 2.6) + (arc.flows % 7) * 0.15}s`} repeatCount="indefinite" path={geometry.d} rotate="auto" />
+                            </circle>
+                          ) : null}
+                          {!reduced && !background ? (
+                            <path
+                              d={geometry.d}
+                              className="tj-geo-arc-stream"
+                              fill="none"
+                              stroke={color}
+                              strokeWidth={focused ? weight + 1.4 : weight + 0.5}
+                              strokeLinecap="round"
+                              strokeDasharray={focused ? '10 46' : '6 54'}
+                              strokeDashoffset={-(fxSeconds * (focused ? 72 : 48) + (arc.flows % 9) * 6)}
+                              opacity={focused ? 0.95 : 0.7}
+                              pointerEvents="none"
+                            />
+                          ) : null}
                           {focused ? <circle cx={geometry.endX} cy={geometry.endY} r={5} fill={color} fillOpacity={0.2} className="tj-geo-ping" pointerEvents="none" /> : null}
+                          {!reduced && tone === 'malicious' ? (
+                            <circle cx={geometry.endX} cy={geometry.endY} r={5 + ((fxSeconds * 22 + arc.flows) % 26)} fill="none" stroke={color} strokeWidth={1.1} opacity={Math.max(0, 0.55 - (((fxSeconds * 22 + arc.flows) % 26) / 26) * 0.55)} className="tj-geo-attack-ring" pointerEvents="none" />
+                          ) : null}
                           <circle cx={geometry.endX} cy={geometry.endY} r={12} fill="transparent" stroke="transparent" /> {/* 命中区，不吞整颗地球的手势 */}
                         </g>
                       );
