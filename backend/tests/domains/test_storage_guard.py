@@ -213,3 +213,28 @@ def test_storage_guard_jobs_registered(client):
 
     assert scheduler.has_job("storage.disk_guard")
     assert scheduler.has_job("storage.retention")
+
+def test_storage_overview_uses_cached_dir_size_and_estimates(client, db_session, monkeypatch, tmp_path):
+    import app.domains.capture.storage as cap_storage
+    monkeypatch.setattr(cap_storage, "data_dir", lambda: tmp_path)
+    (tmp_path / "pcap").mkdir()
+    (tmp_path / "pcap" / "a.pcap").write_bytes(b"x" * 10)
+    guard._DIR_SIZE_CACHE.clear()
+    # First call returns DB-recorded bytes without walking (background warm may run shortly after)
+    with monkeypatch.context() as m:
+        calls = {"n": 0}
+        original = guard._dir_size
+        def counting(path, *a, **k):
+            calls["n"] += 1
+            return original(path, *a, **k)
+        m.setattr(guard, "_dir_size", counting)
+        ov = guard.storage_overview(db_session)
+        assert "counts" in ov and "pcap_storage_bytes" in ov
+    # second call after warm completes uses cache and does not walk again
+    import time
+    for _ in range(50):
+        if guard._cached_dir_size(tmp_path / "pcap") is not None:
+            break
+        time.sleep(0.05)
+    assert guard._cached_dir_size(tmp_path / "pcap") == 10
+

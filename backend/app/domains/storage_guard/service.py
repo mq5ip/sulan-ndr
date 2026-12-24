@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import shutil
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -135,7 +136,26 @@ def _file_refs(db: Session) -> set[int]:
 # ---------------------------------------------------------------------------
 # Storage overview
 # ---------------------------------------------------------------------------
-def _dir_size(path: Path, limit: int = 200000) -> int:
+_DIR_SIZE_CACHE: dict[str, tuple[float, int]] = {}
+_DIR_SIZE_TTL_SECONDS = 120.0
+_DIR_SIZE_LOCK = threading.Lock()
+
+
+def _dir_size(path: Path, limit: int = 200000, *, ttl: float | None = None) -> int:
+    """Walk a directory tree for byte size with a short-lived cache.
+
+    The live host holds 100k+ PCAP files under a single data dir; walking it on
+    every overview request (and every 30s UI poll) took ~12s and blocked the
+    request thread.  A 120s cache keeps the overview snappy while still letting
+    operators see recent growth after the next refresh.
+    """
+    key = str(path)
+    now = time.monotonic()
+    ttl = _DIR_SIZE_TTL_SECONDS if ttl is None else ttl
+    with _DIR_SIZE_LOCK:
+        cached = _DIR_SIZE_CACHE.get(key)
+        if cached is not None and ttl > 0 and cached[0] > now:
+            return cached[1]
     total = 0
     count = 0
     try:
@@ -150,21 +170,57 @@ def _dir_size(path: Path, limit: int = 200000) -> int:
                     break
     except OSError:
         pass
+    with _DIR_SIZE_LOCK:
+        _DIR_SIZE_CACHE[key] = (now + max(ttl, 0.0), total)
     return total
 
 
-def _row_counts(db: Session) -> dict[str, int]:
+# Approximate row estimates for the overview only.  count(*) on 10M+ row
+# hypertables / tables takes seconds; pg_class.reltuples (updated by
+# autovacuum/ANALYZE) is instant.  Small tables and other dialects keep exact
+# counts, and exact mode can be requested with exact=True.
+_ESTIMATE_COUNT_MODELS = {
+    "flows": Flow,
+    "dns": DnsRecord,
+    "tls": TlsSession,
+    "logs": LogEntry,
+    "alerts": Alert,
+    "audit": AuditLog,
+    "pcap": PcapFile,
+    "files": RecoveredFile,
+}
+
+
+def _pg_estimated_counts(db: Session, names: list[str], min_estimate: int = 20000) -> dict[str, int] | None:
+    try:
+        bind = db.get_bind()
+        if bind is None or bind.dialect.name != "postgresql":
+            return None
+        out: dict[str, int] = {}
+        for name in names:
+            model = _ESTIMATE_COUNT_MODELS[name]
+            est = db.scalar(
+                text("SELECT reltuples::bigint FROM pg_class WHERE oid = CAST(:rel AS regclass)"),
+                {"rel": model.__tablename__},
+            )
+            if est is None or int(est) < min_estimate:
+                out[name] = int(db.scalar(select(func.count()).select_from(model)) or 0)
+            else:
+                out[name] = int(est)
+        return out
+    except Exception:
+        return None
+
+
+def _row_counts(db: Session, *, exact: bool = False) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for name, model in (
-        ("flows", Flow),
-        ("dns", DnsRecord),
-        ("tls", TlsSession),
-        ("logs", LogEntry),
-        ("alerts", Alert),
-        ("audit", AuditLog),
-        ("pcap", PcapFile),
-        ("files", RecoveredFile),
-    ):
+    names = list(_ESTIMATE_COUNT_MODELS.keys())
+    if not exact:
+        estimated = _pg_estimated_counts(db, names)
+        if estimated is not None:
+            return estimated
+    for name in names:
+        model = _ESTIMATE_COUNT_MODELS[name]
         try:
             counts[name] = int(db.scalar(select(func.count()).select_from(model)) or 0)
         except Exception:
@@ -182,19 +238,70 @@ def _db_size(db: Session) -> int | None:
     return None
 
 
-def _pcap_storage_bytes() -> int:
+_PCAP_SIZE_WARM_LOCK = threading.Lock()
+_PCAP_SIZE_WARM_INFLIGHT = {"running": False}
+
+
+def _pcap_size_paths() -> list[Path]:
     from app.domains.capture import storage as capture_storage
 
     try:
         base = capture_storage.data_dir()
     except Exception:
-        return 0
-    total = 0
+        return []
+    out: list[Path] = []
     for rel in ("pcap", "files"):
         path = base / rel
         if path.exists():
-            total += _dir_size(path)
-    return total
+            out.append(path)
+    return out
+
+
+def _cached_dir_size(path: Path) -> int | None:
+    with _DIR_SIZE_LOCK:
+        cached = _DIR_SIZE_CACHE.get(str(path))
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
+    return None
+
+
+def _warm_pcap_dir_sizes(paths: list[Path]) -> None:
+    try:
+        for path in paths:
+            _dir_size(path)
+    finally:
+        with _PCAP_SIZE_WARM_LOCK:
+            _PCAP_SIZE_WARM_INFLIGHT["running"] = False
+
+
+def _pcap_storage_bytes(fallback_bytes: int | None = None) -> int:
+    """Return on-disk pcap/files bytes without blocking the overview request.
+
+    A full rglob on 100k+ PCAP files took ~12s on the live host.  When cached
+    sizes are warm we return them; otherwise we return the DB-recorded sum (or
+    last cached values) immediately and warm the directory cache in a daemon
+    thread for the next refresh.
+    """
+    paths = _pcap_size_paths()
+    if not paths:
+        return int(fallback_bytes or 0)
+    total = 0
+    missing = False
+    for path in paths:
+        cached = _cached_dir_size(path)
+        if cached is None:
+            missing = True
+        else:
+            total += cached
+    if not missing:
+        return total
+    with _PCAP_SIZE_WARM_LOCK:
+        if not _PCAP_SIZE_WARM_INFLIGHT["running"]:
+            _PCAP_SIZE_WARM_INFLIGHT["running"] = True
+            threading.Thread(
+                target=_warm_pcap_dir_sizes, args=(paths,), name="ndr-storage-size-warm", daemon=True
+            ).start()
+    return total if total else int(fallback_bytes or 0)
 
 
 def _job_state() -> dict[str, Any] | None:
@@ -214,8 +321,12 @@ def _job_state() -> dict[str, Any] | None:
     }
 
 
-def storage_overview(db: Session) -> dict[str, Any]:
-    """Aggregate disk / row / retention view for the UI and tests."""
+def storage_overview(db: Session, *, exact: bool = False) -> dict[str, Any]:
+    """Aggregate disk / row / retention view for the UI and tests.
+
+    Uses cheap catalog estimates for 10M+ row tables and a short-lived
+    directory-size cache so the endpoint stays responsive on production hosts.
+    """
     try:
         total_pcap_bytes = int(db.scalar(select(func.coalesce(func.sum(PcapFile.size_bytes), 0))) or 0)
     except Exception:
@@ -239,9 +350,9 @@ def storage_overview(db: Session) -> dict[str, Any]:
         "generated_at": utcnow().isoformat().replace("+00:00", "Z"),
         "disk": data_disk_usage(),
         "db_size_bytes": _db_size(db),
-        "pcap_storage_bytes": _pcap_storage_bytes(),
+        "pcap_storage_bytes": _pcap_storage_bytes(total_pcap_bytes),
         "pcap_recorded_bytes": total_pcap_bytes,
-        "counts": _row_counts(db),
+        "counts": _row_counts(db, exact=exact),
         "retention": retention,
         "job": _job_state(),
     }
