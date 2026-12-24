@@ -130,3 +130,81 @@
     height: 100% !important;
   }
 }
+
+/* 真实大屏数据下（实时采集包量为 6 位数）底栏文本显著变长：
+ * 1) ≤1180 隐藏次要字段，≤1366 让实时状态条占满可用宽度并允许刷新按钮留在容器内；
+ * 2) 状态条容器自身 shrink-0 会在 flex 中阻止收缩，改为可收缩并将内部文本截断；
+ * 3) tj-backend-freshness 的详情弹层在窄屏改为左对齐，避免超出右边界；
+ * 4) 1366 下大屏导航被裁切时允许缩小字号与内边距。 */
+@media (max-width: 1180px) {
+  .tj-screen-root .tj-screen-footer .tj-rt-field-ws,
+  .tj-screen-root .tj-screen-footer .tj-rt-field-probes,
+  .tj-screen-root .tj-screen-footer .tj-rt-field-traffic,
+  .tj-screen-root .tj-screen-footer .tj-rt-field-latest,
+  .tj-screen-root .tj-screen-footer .tj-rt-field-updated {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .tj-screen-root .tj-screen-footer .tj-rt-toggle {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-realtime-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .tj-screen-root .tj-screen-footer .tj-screen-realtime-wrap > button[aria-label='立即刷新实时状态'] {
+    display: none;
+  }
+}
+
+@media (max-width: 1500px) {
+  .tj-screen-root .tj-screen-nav {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .tj-screen-root .tj-screen-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .tj-screen-root .tj-screen-nav-link {
+    padding-left: clamp(6px, 0.9vw, 14px);
+    padding-right: clamp(6px, 0.9vw, 14px);
+    font-size: clamp(13px, 1.35vw, 17px);
+  }
+}
+
+@media (max-width: 900px) {
+  .tj-backend-freshness__details {
+    left: auto;
+    right: 0;
+    width: min(360px, calc(100vw - 24px));
+  }
+}
+
+/* 1920 等宽屏真实数据下总览环形图/排行列表按面板可用高度收缩，避免面板底部 4–8px 裁切。 */
+.tj-screen-root .tj-overview-page .tj-overview-severity-donut {
+  height: 100%;
+  min-height: 0 !important;
+}
+.tj-screen-root .tj-overview-page .tj-overview-severity-donut > div {
+  height: 100%;
+  min-height: 0 !important;
+}
+.tj-screen-root .tj-overview-page .tj-overview-severity-donut > div > div {
+  height: 100% !important;
+  min-height: 0 !important;
+}
+.tj-overview-page [data-testid='overview-alert-types-panel'] ol,
+.tj-overview-page [data-testid='overview-app-protocol-panel'] ol {
+  gap: 4px;
+  overflow-y: auto;
+  max-height: 100%;
+  padding-right: 2px;
+}

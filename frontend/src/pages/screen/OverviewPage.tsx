@@ -693,7 +693,7 @@ export default function OverviewPage() {
               title="攻击来源 Top"
               subtitle="告警来源分布"
               className="flex-1"
-              bodyClassName="min-h-0 flex-1 px-2 pb-2"
+              bodyClassName="min-h-0 flex-1 overflow-y-auto px-2 pb-2"
               data-testid="overview-sources-panel"
             >
               <TopBarList

@@ -142,13 +142,13 @@ export function RealtimeStatusBarView({
               <>
                 <span className="truncate" data-testid="rt-brief-capture">{brief.capture}</span>
                 <Sep />
-                <span className="shrink-0" data-testid="rt-brief-ws">WS {brief.ws}</span>
+                <span className="tj-rt-field-ws shrink-0" data-testid="rt-brief-ws">WS {brief.ws}</span>
                 <Sep />
-                <span className="shrink-0" data-testid="rt-brief-probes">探针 {brief.probes}</span>
+                <span className="tj-rt-field-probes shrink-0" data-testid="rt-brief-probes">探针 {brief.probes}</span>
                 <Sep />
-                <span className="shrink-0" data-testid="rt-brief-traffic">60s {brief.traffic}</span>
+                <span className="tj-rt-field-traffic shrink-0" data-testid="rt-brief-traffic">60s {brief.traffic}</span>
                 <Sep />
-                <span className="shrink-0" data-testid="rt-brief-alerts">
+                <span className="tj-rt-field-alerts shrink-0" data-testid="rt-brief-alerts">
                   {'告警+' + brief.alertsNew + '/严重' + brief.alertsCritical + '/事件' + brief.incidentsActive}
                 </span>
                 <span className="tj-rt-field-latest inline-flex shrink-0 items-center gap-1.5">
