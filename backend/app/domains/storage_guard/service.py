@@ -761,9 +761,10 @@ def _emergency_release_pcaps(db: Session, target_percent: float) -> tuple[int, l
     (PostgreSQL then fails with ``No space left on device``).  In that state
     we delete the oldest *live-capture* raw PCAP binaries
     (``source == "live"``; uploaded / extracted evidence slices are kept)
-    regardless of alert/flow references and clear the now-dangling references
-    (Alert.pcap_file_id / Flow.pcap_file_id / related_*); alert/incident rows,
-    evidence metadata and all other saved evidence are kept.
+    regardless of alert/flow references, clearing Alert.pcap_file_id on the
+    small alerts table (dangling Flow.pcap_file_id is tolerated by readers and
+    would require an unbounded UPDATE on the huge flows hypertable); alert /
+    incident rows, evidence metadata and all other saved evidence are kept.
 
     Returns (deleted_row_count, paths_to_unlink).  Rows are removed in bounded
     batches so one huge cleanup never holds a long transaction.
@@ -789,11 +790,36 @@ def _emergency_release_pcaps(db: Session, target_percent: float) -> tuple[int, l
             break
         ids = [int(r[0]) for r in rows]
         batch_paths = [str(r[1]) for r in rows if r[1]]
-        freed += sum(max(int(r[2] or 0), 0) for r in rows)
-        # Clear dangling references first so APIs never point at a missing row.
+        # Only files that still exist actually free disk space.  Rows left by
+        # earlier manual deletions (missing files) are removed for free and
+        # must not count toward the target, or cleanup would stop early while
+        # the disk is still full.
+        try:
+            from app.domains.capture import storage as capture_storage
+
+            data_root = capture_storage.data_dir()
+        except Exception:  # pragma: no cover - defensive
+            data_root = None
+        for r in rows:
+            path = r[1]
+            size = max(int(r[2] or 0), 0)
+            if data_root is not None and path:
+                try:
+                    if (data_root / str(path)).is_file():
+                        freed += size
+                except OSError:
+                    pass
+            else:
+                freed += size
+        # Delete the PcapFile rows and their files first.  Do NOT UPDATE the
+        # huge flows hypertable here: ``UPDATE flows ... WHERE pcap_file_id IN``
+        # has no supporting index and scans/decompresses every flow chunk (on
+        # the real host that took minutes and blocked emergency cleanup while
+        # the disk was at 96%).  Readers already treat a dangling
+        # pcap_file_id as "PCAP_UNAVAILABLE" (Flow rows and alerts degrade
+        # gracefully), and alert.pcap_file_id is cleared cheaply via the
+        # alerts table (small).
         db.execute(update(Alert).where(Alert.pcap_file_id.in_(ids)).values(pcap_file_id=None))
-        db.execute(update(Flow).where(Flow.pcap_file_id.in_(ids)).values(pcap_file_id=None))
-        db.execute(update(PcapFile).where(PcapFile.id.in_(ids)).values(related_alert_id=None, related_incident_id=None))
         db.execute(delete(PcapFile).where(PcapFile.id.in_(ids)))
         db.commit()
         deleted_total += len(ids)

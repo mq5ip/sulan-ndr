@@ -81,7 +81,7 @@
 
 发布物包含：中心节点 x86_64 离线包、合并离线包 `offline-all`（仅含 x86_64 载荷）、独立探针 x86_64 包，以及 `SHA256SUMS`。请先校验 SHA-256，再按[部署说明](docs/DEPLOYMENT.md)安装。
 
-正式 Release 共 6 个资产：上述 3 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `2.0.9`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
+正式 Release 共 6 个资产：上述 3 个 ZIP、`SHA256SUMS`、在线升级清单 `update-manifest.json` 及其 Ed25519 分离签名 `update-manifest.json.sig`。当前源码版本为 `2.0.10`；各资产的构建号与校验值以 Releases 页面、随包 `RELEASE.json` 与 `SHA256SUMS` 为准。受信发布公钥位于 `backend/app/domains/system/trusted_release_key.pub`（指纹 `aa75f922c3f782dc8bccb7b4bbc1562b8780c282ef53d99e9c22c08840d89879`）。在线升级清单的正式签名与 Release 上传由维护者在本机使用发布私钥完成，仓库不包含私钥；在签名清单发布前，在线升级保持 fail-closed。
 
 ```bash
 # 以合并离线包为例（版本号与校验值以 Releases 页面为准）
@@ -132,7 +132,7 @@ npm run dev
 | Gitee（主发布源） | <https://gitee.com/mq5ip/sulan-ndr> | <https://gitee.com/mq5ip/sulan-ndr/releases> |
 | GitHub（镜像） | <https://github.com/mq5ip/sulan-ndr> | <https://github.com/mq5ip/sulan-ndr/releases> |
 
-- **版本号**：`VERSION`（当前 2.0.9）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
+- **版本号**：`VERSION`（当前 2.0.10）；发布包中 `RELEASE.json` 记录构建号、edition 与许可。
 - **v2.0.4 变更**：修复真实大屏数据下的底栏/大屏导航/总览面板响应式溢出与裁切问题，保持仅 x86_64、6 资产、无官网链接与 TimescaleDB 修复；**v2.0.3 变更**：修复 TimescaleDB 压缩 flows 分块上的应用识别注解 UPDATE 缺少 start_time 条件导致的 tuple decompression limit 日志刷屏与磁盘耗尽，并为 flow 预取查询增加时间窗避免扫描压缩块；**v2.0.2 变更**（v2.0.1 基础同上）：仅支持 x86_64 架构，移除 aarch64 wheelhouse、构建目标与发布包；Release 资产精简为 x86_64 中心包、x86_64 合并离线包 `offline-all` 与 x86_64 探针包（共 6 个资产）；发行包、发布说明与仓库文档移除官网链接。v2.0.0 引入 PostgreSQL 16 + TimescaleDB 存储、带 Ed25519 验签的在线升级与 r15 数据面修复：独立事件处理子进程、异步应用识别注解落库、IDS contains 合并正则桶、应用指纹倒排索引、实时写端组提交与队列高/低水位背压、pcap 配额/保留批量删除、启动快照预热与慢刷新保护。真机热补丁 522s 配对验收 T5-01/02/04 PASS（event_bus dropped=0、writer shed_chunks=0、同进程不重启），T5-03 功能矩阵 80/80 通过（原始探针固定 2s 容差/导航 abort 的 50 FAIL 已逐项披露）；本机后端全量 QA 结果见 Releases 发布说明。**边界**：真机证据为对 r14 release 目录的源码热补丁验收，不是 2.0.0/v2.0.1 签名离线包的 `install.sh upgrade` 覆盖升级；主机历史 pcap 被告警引用导致配额无法释放空间，过载时内核 socket 层丢弃不计入应用层计数丢失；真实防火墙设备 0/11（仅协议级）、动态沙箱默认开启未交付（默认仍 local_static，remote_api 仅元数据）、探针仅 WSL2 等价 Linux 验证（离线窗口 5/6 成流）、导入证书后的独立监听进程重启握手、生产 SSL 解密及真实 TTS 供应商或物理发声未验证等既有边界仍适用。详见 Releases 发布说明及 docs/PERFORMANCE.md、docs/DEPLOYMENT.md、docs/OPERATIONS.md。
 - **在线升级**：Gitee Releases 作为中心升级源，支持内置升级源检查、Ed25519 签名校验、管理员确认与失败回滚；管理员也可在控制台「系统升级」页上传离线 ZIP 完成系统内升级（SHA-256 校验 + 二次确认 + 失败自动回滚）。受信公钥位于 `backend/app/domains/system/trusted_release_key.pub`；签名缺失或无效时在线升级按 fail-closed 拒绝（页面显示不可用），离线升级不受影响。签名、密钥托管与发布步骤见 [docs/RELEASE_SIGNING.md](docs/RELEASE_SIGNING.md)。
 - **本仓库结构**：
