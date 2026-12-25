@@ -202,17 +202,40 @@ def _pg_estimated_counts(db: Session, names: list[str], min_estimate: int = 2000
         bind = db.get_bind()
         if bind is None or bind.dialect.name != "postgresql":
             return None
+        has_tsdb_approx = False
+        try:
+            has_tsdb_approx = bool(
+                db.scalar(text("SELECT 1 FROM pg_proc WHERE proname = 'approximate_row_count' LIMIT 1"))
+            )
+        except Exception:
+            has_tsdb_approx = False
         out: dict[str, int] = {}
         for name in names:
             model = _ESTIMATE_COUNT_MODELS[name]
+            table = model.__tablename__
             est = db.scalar(
                 text("SELECT reltuples::bigint FROM pg_class WHERE oid = CAST(:rel AS regclass)"),
-                {"rel": model.__tablename__},
+                {"rel": table},
             )
-            if est is None or int(est) < min_estimate:
+            est_i = int(est) if est is not None else -1
+            if est_i < 1 and has_tsdb_approx:
+                # TimescaleDB hypertable parents (e.g. flows) never get
+                # autovacuum stats, so reltuples stays -1 and the old code fell
+                # back to an exact count(*) over tens of millions of rows
+                # (blocking /storage/overview for minutes on the real host).
+                # approximate_row_count() sums chunk stats in milliseconds.
+                try:
+                    approx = db.scalar(
+                        text("SELECT approximate_row_count(CAST(:rel AS regclass))"), {"rel": table}
+                    )
+                    if approx is not None:
+                        est_i = int(approx)
+                except Exception:
+                    pass
+            if est_i < min_estimate:
                 out[name] = int(db.scalar(select(func.count()).select_from(model)) or 0)
             else:
-                out[name] = int(est)
+                out[name] = est_i
         return out
     except Exception:
         return None

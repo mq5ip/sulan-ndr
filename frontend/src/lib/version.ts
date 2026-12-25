@@ -2,7 +2,7 @@
 // 发布时三处同步修改；src/lib/__tests__/version.test.ts 会校验 package.json 与本常量一致。
 export const APP_NAME = '溯澜 NDR';
 export const APP_NAME_EN = 'Sulan NDR';
-export const APP_VERSION = '2.0.10';
+export const APP_VERSION = '2.0.11';
 export const APP_TAGLINE = '以镜观流，以鉴断链';
 /** 产品副标题：登录页品牌区 / 关于页页头统一引用。 */
 export const APP_SUBTITLE = '网络流量分析、追踪与威胁检测系统';
