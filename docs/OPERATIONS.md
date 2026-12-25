@@ -97,7 +97,7 @@ ndrctl doctor
 
 `<data_dir>` 关键内容：`ndr.db`（SQLite，WAL 模式，含 `-wal`/`-shm`）、`.secret`（**必须与数据库一同备份**，丢失会导致加密凭据/令牌不可用）、`pcap/`、`files/`（隔离区，危险扩展名落盘改写为 `.qtn`）、`logs/`、`reports/`、`exports/`、`signatures/`、`upgrade/`、`geoip/`、`uploads/`、`initial_admin_password.txt`（仅首次启动未注入环境变量时短暂存在，改密后删除）。
 
-保留策略默认值（系统设置 `retention.*`，后台任务 `storage.retention` 每 6 小时清理）：流 30 天、DNS 30 天、TLS 30 天、日志 30 天、告警 180 天、审计 180 天、还原文件 30 天、未引用 PCAP 7 天；磁盘水位守护 `storage.disk_guard` 每 30 秒检查，达到紧急水位（默认 90%）后按严重度分档缩短有效保留天数并清理孤立 PCAP/最旧未引用 PCAP，直到降到目标水位（默认 80%），引用中的证据文件始终保留；PCAP 另有容量上限 `retention.pcap_max_mb` 与 85% 预警阈值 `retention.pcap_disk_max_percent`。手动清理入口：控制台「系统设置 → 存储清理」或 `POST /api/v1/system/storage/purge`（需 `storage.purge` 确认令牌；先 `POST /api/v1/system/storage/purge/preview` 预览）。**部署时务必确保根分区足够大**：`/opt/sulan-ndr` 下全部数据与 PostgreSQL 数据目录默认都在根分区 `/`。
+保留策略默认值（系统设置 `retention.*`，后台任务 `storage.retention` 每 6 小时清理）：流 30 天、DNS 30 天、TLS 30 天、日志 30 天、告警 180 天、审计 180 天、还原文件 30 天、未引用 PCAP 7 天；磁盘水位守护 `storage.disk_guard` 每 30 秒检查，达到紧急水位（默认 90%）后按严重度分档缩短有效保留天数并清理孤立 PCAP/最旧未引用 PCAP，直到降到目标水位（默认 80%），引用中的证据文件始终保留；使用率达到临界水位 95% 时进入紧急释放，按最旧优先删除 `source=live` 原始采集 PCAP 并清空对应告警/流外键（告警/事件记录与其他证据保留），同时采集侧在磁盘使用率 ≥ 94% 或可用 < 1024MB 时暂停写新 PCAP（流/告警继续入库）；PCAP 另有容量上限 `retention.pcap_max_mb` 与 85% 预警阈值 `retention.pcap_disk_max_percent`。手动清理入口：控制台「系统设置 → 存储清理」或 `POST /api/v1/system/storage/purge`（需 `storage.purge` 确认令牌；先 `POST /api/v1/system/storage/purge/preview` 预览）。**部署时务必确保根分区足够大**：`/opt/sulan-ndr` 下全部数据与 PostgreSQL 数据目录默认都在根分区 `/`。
 
 ## 4. 账号、初始口令与安全运维
 

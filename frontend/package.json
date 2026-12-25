@@ -1,7 +1,7 @@
 {
   "name": "sulan-ndr-frontend",
   "private": true,
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "溯澜 NDR — 流量分析追踪威胁检测系统前端（玄青曜黑 × 东方赛博）",
   "type": "module",
   "scripts": {

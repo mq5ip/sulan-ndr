@@ -168,6 +168,8 @@ systemd 单元模板要点：`User=ndr`、`Group=ndr`、Systemd 服务名 `sulan
 
 | 键 | 默认 | 说明 |
 |---|---|---|
+| `NDR_CAPTURE_MAX_DISK_PERCENT` | `94` | 实时采集写 PCAP 的磁盘使用率上限（%）；达到后暂停写新 PCAP（流/告警仍入库），避免写满根分区。 |
+| `NDR_CAPTURE_MIN_FREE_MB` | `1024` | 实时采集写 PCAP 的最小可用空间（MB）；低于该值同样暂停写 PCAP。 |
 | `NDR_DASHBOARD_CACHE_TTL` | `30` | 非 realtime 仪表盘快照的进程内 TTL（秒），`0` 关闭缓存。 |
 | `NDR_ALERT_STATS_CACHE_TTL` | `15` | `GET /alerts/stats` 默认近 24h 统计的进程内短缓存（秒），告警变更即失效，`0` 关闭。 |
 | `NDR_DASHBOARD_INFLIGHT_WAIT` | `120` | 同一快照并发重建时等待 leader 的上限（秒，夹取 1–600，非法值回默认）。应不小于该部署最慢的长窗构建耗时；旧版本固定 30s。 |

@@ -238,3 +238,58 @@ def test_storage_overview_uses_cached_dir_size_and_estimates(client, db_session,
         time.sleep(0.05)
     assert guard._cached_dir_size(tmp_path / "pcap") == 10
 
+
+
+def test_disk_guard_critical_releases_referenced_live_pcaps(client, db_session, monkeypatch):
+    """At >=95% disk usage (critical), oldest *live* PCAPs are released even when
+    referenced; alert/flow references are cleared, rows kept, slice PCAPs kept."""
+    total = 1000 * 1024 * 1024
+    # Always report 98% so the guard keeps trying to reach the 80% target.
+    monkeypatch.setattr(guard, "data_disk_usage", lambda: {
+        "total": total, "used": int(total * 0.98), "free": int(total * 0.02), "percent": 98.0, "path": "/data",
+    })
+    rels = []
+    live_rel, _, _ = storage.store_pcap_slice(b"live-ref", label="guard-live")
+    slice_rel, _, _ = storage.store_pcap_slice(b"slice-keep", label="guard-slice")
+    rels += [live_rel, slice_rel]
+    now = utcnow()
+    live = PcapFile(filename="live.pcap", storage_path=live_rel, size_bytes=400 * 1024 * 1024, source="live", created_at=now)
+    # Fake created_at must be old enough to be first in order; use an old timestamp.
+    live.created_at = now - timedelta(days=2)
+    keep = PcapFile(filename="slice.pcap", storage_path=slice_rel, size_bytes=400 * 1024 * 1024, source="slice", created_at=now - timedelta(days=3))
+    db_session.add_all([live, keep])
+    db_session.flush()
+    live_id, keep_id = int(live.id), int(keep.id)
+    alert = Alert(alert_uid="guard-emergency-ref", title="ref", severity="high", pcap_file_id=live_id)
+    keep_alert = Alert(alert_uid="guard-emergency-slice-ref", title="slice ref", severity="low", pcap_file_id=keep_id)
+    db_session.add_all([alert, keep_alert])
+    db_session.flush()
+    alert_id = int(alert.id)
+    flow = Flow(src_ip="10.0.0.1", dst_ip="10.0.0.2", protocol="TCP", start_time=now, pcap_file_id=live_id)
+    db_session.add(flow)
+    db_session.commit()
+    try:
+        result = guard.enforce_disk_guard()
+        assert result["triggered"] is True
+        assert result["removed"]["emergency_pcaps"] >= 1
+        db_session.expire_all()
+        assert db_session.get(PcapFile, live_id) is None
+        assert db_session.get(PcapFile, keep_id) is not None
+        assert db_session.get(Alert, alert_id).pcap_file_id is None
+        assert storage.stored_file_exists(slice_rel)
+        assert not storage.stored_file_exists(live_rel)
+    finally:
+        for rel in rels:
+            storage.delete_stored_file(rel)
+
+
+def test_live_pcap_disk_guard_pauses_when_disk_nearly_full(monkeypatch):
+    from app.domains.capture import service as cap
+
+    cap._live_pcap_disk_state.update({"at": 0.0, "ok": True, "warn": 0.0})
+    gb = 1024 ** 3
+    monkeypatch.setattr(cap.shutil, "disk_usage", lambda _p: type("U", (), {"total": 100 * gb, "used": 99 * gb, "free": 1 * gb})())
+    assert cap._live_pcap_disk_ok() is False
+    cap._live_pcap_disk_state.update({"at": 0.0, "ok": True, "warn": 0.0})
+    monkeypatch.setattr(cap.shutil, "disk_usage", lambda _p: type("U", (), {"total": 100 * gb, "used": 50 * gb, "free": 50 * gb})())
+    assert cap._live_pcap_disk_ok() is True

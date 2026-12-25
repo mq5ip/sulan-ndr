@@ -50,6 +50,7 @@ _AUDIT_BATCH = 5000
 _FILE_SCAN_BATCH = 5000
 _PCAP_SCAN_BATCH = 5000
 _PCAP_LAST_RESORT = 5000
+_EMERGENCY_PCAP_BATCH = 2000
 _CRITICAL_PERCENT = 95.0
 _DISK_GUARD_JOB = "storage.disk_guard"
 _DISK_GUARD_INTERVAL = 30.0
@@ -139,6 +140,11 @@ def _file_refs(db: Session) -> set[int]:
 _DIR_SIZE_CACHE: dict[str, tuple[float, int]] = {}
 _DIR_SIZE_TTL_SECONDS = 120.0
 _DIR_SIZE_LOCK = threading.Lock()
+
+
+def _invalidate_dir_size_cache() -> None:
+    with _DIR_SIZE_LOCK:
+        _DIR_SIZE_CACHE.clear()
 
 
 def _dir_size(path: Path, limit: int = 200000, *, ttl: float | None = None) -> int:
@@ -745,6 +751,58 @@ def _effective_retention(db: Session, severity: float) -> dict[str, int]:
     return scaled
 
 
+def _emergency_release_pcaps(db: Session, target_percent: float) -> tuple[int, list[str]]:
+    """Last-resort release of *referenced* raw PCAP binaries at critical disk usage.
+
+    At ``retention.disk_emergency_percent`` (default 90%) only unreferenced
+    PCAP files are reclaimed, so evidence stays intact.  When the disk reaches
+    the critical watermark (``_CRITICAL_PERCENT``, 95%) and retention has
+    nothing left to free, keeping every historical raw PCAP would fill the
+    filesystem (PostgreSQL then fails with ``No space left on device``).  In
+    that state we delete the oldest *live-capture* raw PCAP binaries
+    (``source == "live"``; uploaded / extracted evidence slices are kept)
+    regardless of alert/flow references and clear the now-dangling references
+    (Alert.pcap_file_id / Flow.pcap_file_id / related_*); alert/incident rows,
+    evidence metadata and all other saved evidence are kept.
+
+    Returns (deleted_row_count, paths_to_unlink).  Rows are removed in bounded
+    batches so one huge cleanup never holds a long transaction.
+    """
+    current = data_disk_usage()
+    if current is None:
+        return 0, []
+    target_used = int(current["total"] * target_percent / 100.0)
+    need_bytes = max(0, int(current["used"] - target_used))
+    if need_bytes <= 0:
+        return 0, []
+    deleted_total = 0
+    paths: list[str] = []
+    freed = 0
+    while freed < need_bytes:
+        rows = db.execute(
+            select(PcapFile.id, PcapFile.storage_path, PcapFile.size_bytes)
+            .where(PcapFile.source == "live")
+            .order_by(PcapFile.created_at.asc(), PcapFile.id.asc())
+            .limit(_EMERGENCY_PCAP_BATCH)
+        ).all()
+        if not rows:
+            break
+        ids = [int(r[0]) for r in rows]
+        batch_paths = [str(r[1]) for r in rows if r[1]]
+        freed += sum(max(int(r[2] or 0), 0) for r in rows)
+        # Clear dangling references first so APIs never point at a missing row.
+        db.execute(update(Alert).where(Alert.pcap_file_id.in_(ids)).values(pcap_file_id=None))
+        db.execute(update(Flow).where(Flow.pcap_file_id.in_(ids)).values(pcap_file_id=None))
+        db.execute(update(PcapFile).where(PcapFile.id.in_(ids)).values(related_alert_id=None, related_incident_id=None))
+        db.execute(delete(PcapFile).where(PcapFile.id.in_(ids)))
+        db.commit()
+        deleted_total += len(ids)
+        paths.extend(batch_paths)
+        if deleted_total >= 500000:  # hard safety bound per call
+            break
+    return deleted_total, list(dict.fromkeys(paths))
+
+
 def _pcap_last_resort(db: Session, target_percent: float, emergency_percent: int) -> tuple[int, list[str]]:
     """Delete oldest unreferenced PCAP rows until usage should reach target."""
     current = data_disk_usage()
@@ -787,7 +845,7 @@ def enforce_disk_guard(*, force: bool = False, dry_run: bool = False) -> dict[st
     """Reclaim disk space when usage crosses the configured watermarks."""
     removals: dict[str, int] = {
         "flows": 0, "dns": 0, "tls": 0, "logs": 0, "alerts": 0,
-        "audit": 0, "files": 0, "pcaps": 0, "orphan_pcaps": 0,
+        "audit": 0, "files": 0, "pcaps": 0, "orphan_pcaps": 0, "emergency_pcaps": 0,
     }
     result: dict[str, Any] = {
         "triggered": False,
@@ -872,6 +930,20 @@ def enforce_disk_guard(*, force: bool = False, dry_run: bool = False) -> dict[st
             result["actions"].append({"round": round_no + 1, "action": "pcap_last_resort", "count": deleted})
             _delete_paths(to_delete)
             continue
+        # 4. critical disk (>= 95%): release oldest raw PCAP binaries even when
+        #    referenced, clearing their references, to keep PostgreSQL alive.
+        cur_after = data_disk_usage()
+        if cur_after is not None and cur_after.get("percent", 0) >= _CRITICAL_PERCENT:
+            with session_scope() as db:
+                released, released_paths = _emergency_release_pcaps(db, float(target))
+            if released:
+                removals["emergency_pcaps"] += released
+                result["actions"].append(
+                    {"round": round_no + 1, "action": "emergency_pcap_release", "count": released}
+                )
+                _delete_paths(released_paths)
+                _invalidate_dir_size_cache()
+                continue
         result["reason"] = "no_reclaimable_data"
         break
     result["usage_after"] = data_disk_usage()

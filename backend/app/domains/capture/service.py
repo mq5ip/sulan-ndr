@@ -74,6 +74,7 @@ _LIVE_GROUP_CHUNKS = 64
 _PCAP_DISK_HYSTERESIS_PERCENT = 5
 _PCAP_QUOTA_WARN_INTERVAL = 600.0
 _pcap_quota_lock = threading.Lock()
+_live_pcap_disk_state: dict[str, Any] = {"at": 0.0, "ok": True, "warn": 0.0}
 _pcap_quota_warn_state: dict[str, float] = {"warn": 0.0}
 _live_analysis_scope = threading.local()
 
@@ -460,6 +461,49 @@ def _record_generated_pcap(db: Session, artifact: dict[str, Any]) -> int:
     db.add(pf)
     db.flush()
     return pf.id
+
+
+def _live_pcap_disk_ok() -> bool:
+    """Whether live capture may write new PCAP files right now.
+
+    The live PCAP files are the dominant disk consumer (hundreds of MB per
+    minute on a busy mirror).  When the data filesystem approaches full
+    (default: usage >= 94% or free < 1024 MB, override with
+    NDR_CAPTURE_MAX_DISK_PERCENT / NDR_CAPTURE_MIN_FREE_MB) the writer skips
+    creating PCAP artifacts while continuing to persist flow/DNS/TLS metadata
+    and alerts; this leaves headroom for PostgreSQL and for
+    storage.disk_guard to reclaim space.  Checked at most every 2 seconds.
+    """
+    now = time.monotonic()
+    cached_at = float(_live_pcap_disk_state.get("at", 0.0))
+    if cached_at > 0 and now - cached_at < 2.0:
+        return bool(_live_pcap_disk_state.get("ok", True))
+    ok = True
+    try:
+        usage = shutil.disk_usage(str(storage.data_dir()))
+        percent = (usage.used / usage.total * 100.0) if usage.total > 0 else 0.0
+        try:
+            max_percent = float(os.environ.get("NDR_CAPTURE_MAX_DISK_PERCENT", "94") or 94)
+        except ValueError:
+            max_percent = 94.0
+        try:
+            min_free = int(float(os.environ.get("NDR_CAPTURE_MIN_FREE_MB", "1024") or 1024)) * 1024 * 1024
+        except ValueError:
+            min_free = 1024 * 1024 * 1024
+        ok = usage.free > min_free and percent < max_percent
+    except OSError:
+        ok = True
+    _live_pcap_disk_state["at"] = now
+    _live_pcap_disk_state["ok"] = ok
+    if not ok and now - float(_live_pcap_disk_state.get("warn", 0.0)) >= 60.0:
+        _live_pcap_disk_state["warn"] = now
+        logger.warning(
+            "live capture pcap writes paused: disk usage too high (max_percent=%s min_free_mb=%s); "
+            "flows/alerts are still persisted until storage.disk_guard reclaims space",
+            os.environ.get("NDR_CAPTURE_MAX_DISK_PERCENT", "94"),
+            os.environ.get("NDR_CAPTURE_MIN_FREE_MB", "1024"),
+        )
+    return ok
 
 
 def _live_pcap_task_metadata(task_id: int) -> dict[str, Any] | None:
@@ -1362,6 +1406,14 @@ class _PreparedPcap:
         self.artifact = artifact
 
 
+class _NoPcapArtifact:
+    """Sentinel: live capture skipped PCAP artifact creation (disk pressure)."""
+    __slots__ = ()
+
+
+_NO_PCAP = _NoPcapArtifact()
+
+
 class _SharedPcapRef:
     """Reference from another chunk in the same writer group to an aggregated PCAP."""
     __slots__ = ("key",)
@@ -1746,7 +1798,14 @@ class _LiveChunkWriter:
             for i in real_pcap_indices:
                 prepared_flags[i] = True
 
-            if real_pcap_indices and _live_pcap_aggregate_enabled():
+            pcap_write_ok = _live_pcap_disk_ok()
+            if real_pcap_indices and not pcap_write_ok:
+                # Critical disk pressure: skip PCAP artifacts entirely (no file
+                # write, no PcapFile row) while flows/alerts still persist.
+                for i in real_pcap_indices:
+                    prepared_flags[i] = False
+                    prepared_pcaps[i] = _NO_PCAP
+            elif real_pcap_indices and _live_pcap_aggregate_enabled():
                 max_packets = _live_pcap_max_packets()
                 segments: list[list[int]] = []
                 current: list[int] = []
@@ -1881,18 +1940,25 @@ class _LiveChunkWriter:
                         chunk_first_flow_id = flow_cursor
                         flow_cursor += len(getattr(analysis, "flows", ()) or ())
                         pcap_entry = prepared_pcaps[item_index]
-                        if isinstance(pcap_entry, _SharedPcapRef):
+                        if isinstance(pcap_entry, _NoPcapArtifact):
+                            pcap_prepared_arg = False
+                            pcap_artifact_arg = None
+                            pcap_source_arg = None
+                        elif isinstance(pcap_entry, _SharedPcapRef):
                             pcap_prepared_arg = True
                             pcap_artifact_arg = None
                             pcap_file_id_arg = resolved_pcaps.get(pcap_entry.key)
+                            pcap_source_arg = "live"
                         elif isinstance(pcap_entry, _PreparedPcap):
                             pcap_prepared_arg = True
                             pcap_artifact_arg = pcap_entry.artifact
                             pcap_file_id_arg = None
+                            pcap_source_arg = "live"
                         else:
                             pcap_prepared_arg = prepared_flags[item_index]
                             pcap_artifact_arg = pcap_entry
                             pcap_file_id_arg = None
+                            pcap_source_arg = "live"
                         # t27: events are deferred on the session until its commit.
                         # A savepoint rollback fires after_rollback, which drops the
                         # whole pending list - including events queued by earlier
@@ -1910,7 +1976,7 @@ class _LiveChunkWriter:
                                 # Reuse the aggregated PCAP row recorded by the segment owner.
                                 chunk_result = _process_task(
                                     db, task, packets=chunk, finalize=False, rebase=False,
-                                    pcap_source="live", pcap_kind="live",
+                                    pcap_source=pcap_source_arg, pcap_kind="live",
                                     analysis=analysis, commit=False,
                                     first_flow_id=chunk_first_flow_id,
                                     counters=False,
@@ -1921,7 +1987,7 @@ class _LiveChunkWriter:
                             else:
                                 chunk_result = _process_task(
                                     db, task, packets=chunk, finalize=False, rebase=False,
-                                    pcap_source="live", pcap_kind="live",
+                                    pcap_source=pcap_source_arg, pcap_kind="live",
                                     analysis=analysis, commit=False,
                                     first_flow_id=chunk_first_flow_id,
                                     counters=False,
