@@ -454,11 +454,12 @@ BUILTIN_RULES: list[dict[str, Any]] = [
 
 def ensure_builtin_rules(db: Session) -> int:
     """Insert builtin rules that are missing (by name). Existing rows are left untouched."""
+    # Check by name across ALL rules (the name column is UNIQUE).  A rule
+    # renamed from builtin or an operator rule that happens to use a builtin
+    # name must not trigger UniqueViolation at startup.
     existing = {
         row[0]
-        for row in db.execute(
-            select(CorrelationRule.name).where(CorrelationRule.is_builtin.is_(True))
-        ).all()
+        for row in db.execute(select(CorrelationRule.name)).all()
     }
     created = 0
     for spec in BUILTIN_RULES:

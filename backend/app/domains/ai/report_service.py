@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select, text
 from sqlalchemy.orm import Session
 
 from app.core import (
@@ -190,59 +190,193 @@ def _action_brief(r: ResponseAction) -> dict[str, Any]:
     }
 
 
+_REPORT_FLOW_EXACT_CAP = 20000
+_REPORT_FLOW_EXACT_TIMEOUT_MS = 3000
+
+
+def _flow_aggregates(db: Session, ps_n: datetime, pe_n: datetime) -> tuple[int, int, int, bool]:
+    """Flow totals for the report period without multi-minute full scans.
+
+    Returns (flows_total, flows_bytes, flows_packets, estimated).  Small
+    windows are aggregated exactly.  On large hypertables an exact aggregate
+    is attempted inside a savepoint with a short ``statement_timeout``; if it
+    cannot finish, the totals fall back to an id-boundary estimate and a
+    recent-row sample average, and the report marks the figure as estimated.
+    """
+    where = (Flow.start_time >= ps_n, Flow.start_time <= pe_n)
+    try:
+        bounded = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    select(Flow.id).where(*where).limit(_REPORT_FLOW_EXACT_CAP + 1).subquery()
+                )
+            )
+            or 0
+        )
+    except Exception:
+        bounded = _REPORT_FLOW_EXACT_CAP + 1
+    if bounded <= _REPORT_FLOW_EXACT_CAP:
+        row = db.execute(
+            select(
+                func.count(Flow.id),
+                func.coalesce(func.sum(Flow.bytes_total), 0),
+                func.coalesce(func.sum(Flow.packets_total), 0),
+            ).where(*where)
+        ).one()
+        return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), False
+    # Large window: exact aggregate with a bounded statement timeout.
+    try:
+        with db.begin_nested():
+            db.execute(text(f"SET LOCAL statement_timeout = '{_REPORT_FLOW_EXACT_TIMEOUT_MS}ms'"))
+            row = db.execute(
+                select(
+                    func.count(Flow.id),
+                    func.coalesce(func.sum(Flow.bytes_total), 0),
+                    func.coalesce(func.sum(Flow.packets_total), 0),
+                ).where(*where)
+            ).one()
+            return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0), False
+    except Exception:
+        pass
+    # Estimate: id span between the newest flow and the first flow in range
+    # (ids are assigned in ingestion order, tracking start_time for live
+    # capture), times the average of the most recent 2000 flows in range.
+    estimated_total = bounded
+    try:
+        with db.begin_nested():
+            db.execute(text("SET LOCAL statement_timeout = '1500ms'"))
+            max_id = db.scalar(select(func.max(Flow.id)))
+            edge_id = db.scalar(
+                select(Flow.id)
+                .where(*where)
+                .order_by(Flow.start_time.asc(), Flow.id.asc())
+                .limit(1)
+            )
+            if max_id is not None and edge_id is not None:
+                estimated_total = max(int(max_id) - int(edge_id) + 1, 1)
+            sample = db.execute(
+                select(Flow.bytes_total, Flow.packets_total)
+                .where(*where)
+                .order_by(Flow.start_time.desc(), Flow.id.desc())
+                .limit(2000)
+            ).all()
+            if sample:
+                count = len(sample)
+                avg_bytes = sum(int(r[0] or 0) for r in sample) / count
+                avg_packets = sum(int(r[1] or 0) for r in sample) / count
+                return (
+                    estimated_total,
+                    int(avg_bytes * estimated_total),
+                    int(avg_packets * estimated_total),
+                    True,
+                )
+    except Exception:
+        pass
+    return estimated_total, 0, 0, True
+
+
 def _collect(db: Session, report_type: str, ps: datetime, pe: datetime, incident: Incident | None) -> dict[str, Any]:
     ps_n = _naive(ps)
     pe_n = _naive(pe)
 
     if incident is not None:
-        alert_rows = list(db.execute(select(Alert).where(Alert.incident_id == incident.id)).scalars().all())
-        alert_ids = [a.id for a in alert_rows]
-        inc_rows = [incident]
-        inc_cond = AttackChain.incident_id == incident.id
-        chain_rows = list(db.execute(select(AttackChain).where(inc_cond).order_by(AttackChain.confidence.desc(), AttackChain.id.desc())).scalars().all())
-        action_conds = [ResponseAction.incident_id == incident.id]
-        if alert_ids:
-            action_conds.append(ResponseAction.alert_id.in_(alert_ids))
-        action_rows = list(db.execute(select(ResponseAction).where(*action_conds).order_by(ResponseAction.created_at.desc(), ResponseAction.id.desc())).scalars().all())
+        alert_conds = [Alert.incident_id == incident.id]
+        inc_conds = None
+        chain_conds = [AttackChain.incident_id == incident.id]
     else:
-        alert_rows = list(db.execute(select(Alert).where(Alert.created_at >= ps_n, Alert.created_at <= pe_n)).scalars().all())
-        inc_rows = list(db.execute(select(Incident).where(Incident.created_at >= ps_n, Incident.created_at <= pe_n)).scalars().all())
-        chain_rows = list(
-            db.execute(
-                select(AttackChain)
-                .where(func.coalesce(AttackChain.generated_at, AttackChain.created_at) >= ps_n)
-                .where(func.coalesce(AttackChain.generated_at, AttackChain.created_at) <= pe_n)
-                .order_by(AttackChain.confidence.desc(), AttackChain.id.desc())
-            ).scalars().all()
-        )
-        action_rows = list(db.execute(select(ResponseAction).where(ResponseAction.created_at >= ps_n, ResponseAction.created_at <= pe_n)).scalars().all())
+        alert_conds = [Alert.created_at >= ps_n, Alert.created_at <= pe_n]
+        inc_conds = [Incident.created_at >= ps_n, Incident.created_at <= pe_n]
+        chain_conds = [
+            func.coalesce(AttackChain.generated_at, AttackChain.created_at) >= ps_n,
+            func.coalesce(AttackChain.generated_at, AttackChain.created_at) <= pe_n,
+        ]
 
-    # Alerts
+    # Alerts: aggregate in SQL instead of loading hundreds of thousands of
+    # ORM rows (with evidence JSON) just to count by severity/status/type.
+    alerts_total = int(db.scalar(select(func.count()).select_from(Alert).where(*alert_conds)) or 0)
     alerts_by_severity = {s: 0 for s in SEVERITIES}
-    alerts_by_status: dict[str, int] = {}
-    alerts_by_type: dict[str, int] = {}
-    for a in alert_rows:
-        sev = (a.severity or "medium").lower()
-        alerts_by_severity[sev] = alerts_by_severity.get(sev, 0) + 1
-        st = a.status or "new"
-        alerts_by_status[st] = alerts_by_status.get(st, 0) + 1
-        at = a.alert_type or "unknown"
-        alerts_by_type[at] = alerts_by_type.get(at, 0) + 1
-    top_alerts = sorted(alert_rows, key=lambda a: (SEV_ORDER.get((a.severity or "medium").lower(), 9), -_ts(a.created_at)))[:10]
+    severity_expr = func.lower(func.coalesce(Alert.severity, "medium"))
+    for sev, count in db.execute(
+        select(severity_expr, func.count())
+        .where(*alert_conds)
+        .group_by(severity_expr)
+    ).all():
+        alerts_by_severity[str(sev)] = int(count or 0)
+    alerts_by_status: dict[str, int] = {
+        (st or "new"): int(count or 0)
+        for st, count in db.execute(
+            select(Alert.status, func.count()).where(*alert_conds).group_by(Alert.status)
+        ).all()
+    }
+    alerts_by_type: dict[str, int] = {
+        (at or "unknown"): int(count or 0)
+        for at, count in db.execute(
+            select(Alert.alert_type, func.count()).where(*alert_conds).group_by(Alert.alert_type)
+        ).all()
+    }
+    severity_rank = case(
+        SEV_ORDER, value=func.lower(func.coalesce(Alert.severity, "medium")), else_=9
+    )
+    top_alerts = list(
+        db.execute(
+            select(Alert)
+            .where(*alert_conds)
+            .order_by(severity_rank.asc(), Alert.created_at.desc(), Alert.id.desc())
+            .limit(10)
+        ).scalars().all()
+    )
 
     # Incidents
-    incidents_by_severity = {s: 0 for s in SEVERITIES}
-    incidents_by_status: dict[str, int] = {}
-    for i in inc_rows:
-        sev = (i.severity or "medium").lower()
+    if incident is not None:
+        inc_rows = [incident]
+        incidents_total = 1
+        incidents_by_severity = {s: 0 for s in SEVERITIES}
+        sev = (incident.severity or "medium").lower()
         incidents_by_severity[sev] = incidents_by_severity.get(sev, 0) + 1
-        st = i.status or "open"
-        incidents_by_status[st] = incidents_by_status.get(st, 0) + 1
-    top_incidents = sorted(inc_rows, key=lambda i: (-float(i.risk_score or 0.0), -_ts(i.created_at)))[:10]
+        incidents_by_status = {incident.status or "open": 1}
+        top_incidents = [incident]
+    else:
+        incidents_total = int(
+            db.scalar(select(func.count()).select_from(Incident).where(*inc_conds)) or 0
+        )
+        incidents_by_severity = {s: 0 for s in SEVERITIES}
+        inc_severity_expr = func.lower(func.coalesce(Incident.severity, "medium"))
+        for sev, count in db.execute(
+            select(inc_severity_expr, func.count())
+            .where(*inc_conds)
+            .group_by(inc_severity_expr)
+        ).all():
+            incidents_by_severity[str(sev)] = int(count or 0)
+        incidents_by_status = {
+            (st or "open"): int(count or 0)
+            for st, count in db.execute(
+                select(Incident.status, func.count()).where(*inc_conds).group_by(Incident.status)
+            ).all()
+        }
+        top_incidents = list(
+            db.execute(
+                select(Incident)
+                .where(*inc_conds)
+                .order_by(Incident.risk_score.desc(), Incident.created_at.desc(), Incident.id.desc())
+                .limit(10)
+            ).scalars().all()
+        )
+        inc_rows = top_incidents
 
-    # Attack chains
+    # Attack chains: count in SQL, load only the top 5.
+    attack_chains_total = int(
+        db.scalar(select(func.count()).select_from(AttackChain).where(*chain_conds)) or 0
+    )
+    chain_rows = list(
+        db.execute(
+            select(AttackChain)
+            .where(*chain_conds)
+            .order_by(AttackChain.confidence.desc(), AttackChain.id.desc())
+            .limit(5)
+        ).scalars().all()
+    )
     chains = []
-    for c in chain_rows[:5]:
+    for c in chain_rows:
         phases = c.phases if isinstance(c.phases, list) else []
         chains.append({
             "id": c.id,
@@ -259,11 +393,20 @@ def _collect(db: Session, report_type: str, ps: datetime, pe: datetime, incident
             "generated_at": _iso(c.generated_at or c.created_at),
         })
 
-    # IOCs
+    # IOCs: sum in SQL, load only the top 10.
     ioc_active_total = int(db.scalar(select(func.count()).select_from(Ioc).where(Ioc.is_active.is_(True))) or 0)
     ioc_cond = [Ioc.last_hit_at.is_not(None), Ioc.last_hit_at >= ps_n, Ioc.last_hit_at <= pe_n]
-    ioc_rows = list(db.execute(select(Ioc).where(*ioc_cond)).scalars().all())
-    ioc_hits_total = int(sum(int(r.hit_count or 0) for r in ioc_rows))
+    ioc_hits_total = int(
+        db.scalar(select(func.coalesce(func.sum(Ioc.hit_count), 0)).where(*ioc_cond)) or 0
+    )
+    ioc_rows = list(
+        db.execute(
+            select(Ioc)
+            .where(*ioc_cond)
+            .order_by(Ioc.hit_count.desc(), Ioc.last_hit_at.desc(), Ioc.id.desc())
+            .limit(10)
+        ).scalars().all()
+    )
     ioc_hits = [
         {
             "id": r.id,
@@ -276,43 +419,63 @@ def _collect(db: Session, report_type: str, ps: datetime, pe: datetime, incident
             "last_hit_at": _iso(r.last_hit_at),
             "is_active": bool(r.is_active),
         }
-        for r in sorted(ioc_rows, key=lambda r: (-int(r.hit_count or 0), -_ts(r.last_hit_at)))[:10]
+        for r in ioc_rows
     ]
 
     # Response actions
-    actions_by_status: dict[str, int] = {}
-    actions_by_type: dict[str, int] = {}
-    for r in action_rows:
-        st = r.status or "pending"
-        actions_by_status[st] = actions_by_status.get(st, 0) + 1
-        actions_by_type[r.action_type or "unknown"] = actions_by_type.get(r.action_type or "unknown", 0) + 1
+    if incident is not None:
+        alert_ids = [int(x) for x in db.execute(select(Alert.id).where(Alert.incident_id == incident.id)).scalars().all()]
+        action_conds = [ResponseAction.incident_id == incident.id]
+        if alert_ids:
+            action_conds.append(ResponseAction.alert_id.in_(alert_ids))
+    else:
+        action_conds = [ResponseAction.created_at >= ps_n, ResponseAction.created_at <= pe_n]
+    response_actions_total = int(
+        db.scalar(select(func.count()).select_from(ResponseAction).where(*action_conds)) or 0
+    )
+    actions_by_status = {
+        (st or "pending"): int(count or 0)
+        for st, count in db.execute(
+            select(ResponseAction.status, func.count()).where(*action_conds).group_by(ResponseAction.status)
+        ).all()
+    }
+    actions_by_type = {
+        (at or "unknown"): int(count or 0)
+        for at, count in db.execute(
+            select(ResponseAction.action_type, func.count()).where(*action_conds).group_by(ResponseAction.action_type)
+        ).all()
+    }
     success_count = actions_by_status.get("success", 0) + actions_by_status.get("rolled_back", 0)
-    success_rate = round(success_count / len(action_rows), 4) if action_rows else 0.0
-    top_actions = sorted(action_rows, key=lambda r: -_ts(r.created_at))[:10]
+    success_rate = round(success_count / response_actions_total, 4) if response_actions_total else 0.0
+    top_actions = list(
+        db.execute(
+            select(ResponseAction)
+            .where(*action_conds)
+            .order_by(ResponseAction.created_at.desc(), ResponseAction.id.desc())
+            .limit(10)
+        ).scalars().all()
+    )
 
     # Flows
-    flow_where = [Flow.start_time >= ps_n, Flow.start_time <= pe_n]
-    flows_total = int(db.scalar(select(func.count()).select_from(Flow).where(*flow_where)) or 0)
-    flows_bytes = int(db.scalar(select(func.coalesce(func.sum(Flow.bytes_total), 0)).where(*flow_where)) or 0)
-    flows_packets = int(db.scalar(select(func.coalesce(func.sum(Flow.packets_total), 0)).where(*flow_where)) or 0)
+    flows_total, flows_bytes, flows_packets, flows_estimated = _flow_aggregates(db, ps_n, pe_n)
 
     return {
-        "alerts_total": len(alert_rows),
+        "alerts_total": alerts_total,
         "alerts_by_severity": alerts_by_severity,
         "alerts_by_status": alerts_by_status,
         "alerts_by_type": alerts_by_type,
         "top_alerts": [_alert_brief(a) for a in top_alerts],
-        "incidents_total": len(inc_rows),
+        "incidents_total": incidents_total,
         "incidents_by_severity": incidents_by_severity,
         "incidents_by_status": incidents_by_status,
         "top_incidents": [_incident_brief(i) for i in top_incidents],
         "incident_detail": _incident_brief(incident) if incident is not None else None,
-        "attack_chains_total": len(chain_rows),
+        "attack_chains_total": attack_chains_total,
         "attack_chains": chains,
         "ioc_active_total": ioc_active_total,
         "ioc_hits_total": ioc_hits_total,
         "ioc_hits": ioc_hits,
-        "response_actions_total": len(action_rows),
+        "response_actions_total": response_actions_total,
         "response_actions_by_status": actions_by_status,
         "response_actions_by_type": actions_by_type,
         "response_success_rate": success_rate,
@@ -320,6 +483,7 @@ def _collect(db: Session, report_type: str, ps: datetime, pe: datetime, incident
         "flows_total": flows_total,
         "flows_bytes": flows_bytes,
         "flows_packets": flows_packets,
+        "flows_estimated": flows_estimated,
     }
 
 
@@ -366,7 +530,8 @@ def _local_summary(report_type: str, title: str, agg: dict[str, Any], ps: dateti
             f"中危 {sev.get('medium', 0)}、低危 {sev.get('low', 0)}、信息 {sev.get('info', 0)}），"
             f"安全事件 {agg['incidents_total']} 起，攻击链 {agg['attack_chains_total']} 条，"
             f"IOC 命中 {agg['ioc_hits_total']} 次（活跃情报 {agg['ioc_active_total']} 条），"
-            f"响应处置动作 {agg['response_actions_total']} 个，流量会话 {agg['flows_total']} 条。"
+            f"响应处置动作 {agg['response_actions_total']} 个，流量会话 {agg['flows_total']} 条"
+            + ("（大时间窗流量为估算值）" if agg.get("flows_estimated") else "") + "。"
         ),
     ]
     if agg["incident_detail"]:

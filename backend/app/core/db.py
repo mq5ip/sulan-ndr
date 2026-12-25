@@ -483,6 +483,7 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
     "tls_sessions": ("ix_tls_sessions_handshake_time_id", "ix_tls_sessions_probe_created_at"),
     "log_entries": ("ix_log_entries_event_time_id", "ix_log_entries_probe_created_at"),
     "ingest_batches": ("ix_ingest_batches_received_at",),
+    "broadcasts": ("ix_broadcasts_status_expires",),
 }
 
 
@@ -686,6 +687,15 @@ def reset_db() -> None:
     with session_scope() as db:
         ensure_defaults(db)
         ensure_default_admin(db)
+    # Probe caches in /system/info (upgrade availability, raw capture) are
+    # process-wide; a test that monkeypatches those probes expects a fresh
+    # read after reset_db().
+    try:
+        from app.domains.system import info as _system_info
+
+        _system_info.clear_probe_cache()
+    except Exception:
+        pass
 
 
 def dispose_engine() -> None:

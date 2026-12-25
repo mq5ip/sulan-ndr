@@ -22,6 +22,7 @@ from app.core import (
     ensure_utc,
     get_db,
     paginate,
+    page_response,
     parse_datetime,
     parse_time_range,
     publish_after_commit,
@@ -592,9 +593,33 @@ def list_flows(
             )
         )
     stmt = stmt.order_by(*FLOW_SORTS[sort])
-    return paginate(
-        db, stmt, params, schema=lambda row: sc.flow_to_dict(row, include_meta=include_meta)
-    )
+    # COUNT(*) over a 30d window on the 49M-row flows hypertable takes
+    # seconds even with the time index.  Count up to a cap first (cheap
+    # LIMIT subquery); only build the exact count when the page is small
+    # enough that users actually paginate through it.
+    cap = 20000
+    bounded_count = int(
+        db.scalar(
+            select(func.count()).select_from(
+                select(Flow.id)
+                .where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
+                .limit(cap + 1)
+                .subquery()
+            )
+        )
+        or 0
+    ) if params.offset < cap else cap + 1
+    if bounded_count <= cap:
+        count_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
+        total = int(db.scalar(count_stmt) or 0)
+    else:
+        total = cap + 1
+    rows = db.scalars(stmt.offset(params.offset).limit(params.limit)).all()
+    items = [sc.flow_to_dict(row, include_meta=include_meta) for row in rows]
+    page = page_response(items, total, params.page, params.page_size)
+    if total > cap:
+        page["total_is_lower_bound"] = True
+    return page
 
 
 @router.post("/flows", status_code=201, summary="手动导入会话流")

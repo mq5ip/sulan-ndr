@@ -2334,6 +2334,11 @@ def _realtime_threat_stats(
     # round trips on every realtime poll; conditional counts use CASE so the
     # same scan serves the window counters and the current open-state counters.
     window = and_(Alert.first_seen >= start_dt, Alert.first_seen < end_dt)
+    active = Alert.status.in_(OPEN_ALERT_STATUSES)
+    latest_subq = select(func.max(Alert.first_seen)).scalar_subquery()
+    # A WHERE prefilter lets PostgreSQL use ix_alerts_first_seen (window rows)
+    # and ix_alerts_status (currently open rows) instead of scanning the full
+    # alerts table with unqualified SUM(CASE ...) on every 3s screen poll.
     alert_row = db.execute(
         select(
             func.coalesce(func.sum(case((window, 1), else_=0)), 0),
@@ -2344,7 +2349,7 @@ def _realtime_threat_stats(
                     case(
                         (
                             and_(
-                                Alert.status.in_(OPEN_ALERT_STATUSES),
+                                active,
                                 Alert.severity == "critical",
                             ),
                             1,
@@ -2354,19 +2359,23 @@ def _realtime_threat_stats(
                 ),
                 0,
             ),
-            func.max(Alert.first_seen),
-        ).select_from(Alert)
+            latest_subq,
+        )
+        .where(or_(window, active))
+        .select_from(Alert)
     ).one()
+    incident_window = and_(Incident.first_seen >= start_dt, Incident.first_seen < end_dt)
+    incident_active = Incident.status.in_(ACTIVE_INCIDENT_STATUSES)
     incident_row = db.execute(
         select(
             func.coalesce(
-                func.sum(case((Incident.status.in_(ACTIVE_INCIDENT_STATUSES), 1), else_=0)), 0
+                func.sum(case((incident_active, 1), else_=0)), 0
             ),
             func.coalesce(
                 func.sum(
                     case(
                         (
-                            and_(Incident.first_seen >= start_dt, Incident.first_seen < end_dt),
+                            incident_window,
                             1,
                         ),
                         else_=0,
@@ -2374,7 +2383,9 @@ def _realtime_threat_stats(
                 ),
                 0,
             ),
-        ).select_from(Incident)
+        )
+        .where(or_(incident_active, incident_window))
+        .select_from(Incident)
     ).one()
     counts = {
         "alerts_new": int(alert_row[0] or 0),

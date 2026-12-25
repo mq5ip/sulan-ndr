@@ -25,7 +25,7 @@ export default function CapturePage() {
   const tab = CAPTURE_TABS.includes(rawTab) ? rawTab : 'tasks';
   const { role } = useOpsRole();
   const isReleaseEdition = useIsReleaseEdition();
-  const statsQuery = useQuery({ queryKey: ['ops', 'capture', 'stats'], queryFn: () => captureApi.stats(), refetchInterval: 15_000 });
+  const statsQuery = useQuery({ queryKey: ['ops', 'capture', 'stats'], queryFn: () => captureApi.stats(), refetchInterval: 30_000, refetchIntervalInBackground: false });
   const stats = statsQuery.data;
   const setTab = (next: string) => setRawTab(next);
   const [createSignal, setCreateSignal] = useState(0);

@@ -7,6 +7,13 @@ import { ALERT_CENTER_KEY } from '@/hooks/useAlertsCenter';
 
 const EVENT_FLUSH_MS = 350;
 const RECONNECT_FLUSH_MS = 500;
+/**
+ * 告警/播报事件在高峰期会持续不断（主机上实时采集可能每秒产生多条 alert.created）。
+ * 首个 350ms 合并窗口保持不变；之后同一类事件的最小失效间隔用于避免每 350ms
+ * 反复失效告警中心/播报队列查询，导致 /alerts 与 /broadcasts/queue 被请求风暴拖垮。
+ */
+const ALERT_MIN_INTERVAL_MS = 3000;
+const BROADCAST_MIN_INTERVAL_MS = 1000;
 
 /** 合并短时间内的重复 WS 事件 / 重连，只失效活跃查询；避免每个 stats.tick 都触发全屏重取。 */
 export interface RealtimeInvalidationScheduler {
@@ -20,6 +27,9 @@ export function createRealtimeInvalidationScheduler(qc: Pick<QueryClient, 'inval
   let broadcasts = false;
   let allActive = false;
   let disposed = false;
+  let lastAlertFlush = 0;
+  let lastBroadcastFlush = 0;
+  const nowMs = () => Date.now();
   const flush = () => {
     timer = null;
     if (disposed) return;
@@ -27,6 +37,9 @@ export function createRealtimeInvalidationScheduler(qc: Pick<QueryClient, 'inval
     const alertDirty = alerts;
     const broadcastDirty = broadcasts;
     alerts = false; broadcasts = false; allActive = false;
+    const now = nowMs();
+    if (alertDirty) lastAlertFlush = now;
+    if (broadcastDirty) lastBroadcastFlush = now;
     const run = (promise: unknown) => { if (promise && typeof (promise as Promise<unknown>).catch === 'function') void (promise as Promise<unknown>).catch(() => undefined); };
     if (full) { run(qc.invalidateQueries({ refetchType: 'active' })); return; }
     if (alertDirty) run(qc.invalidateQueries({ queryKey: ALERT_CENTER_KEY, refetchType: 'active' }));
@@ -36,11 +49,21 @@ export function createRealtimeInvalidationScheduler(qc: Pick<QueryClient, 'inval
     if (disposed || timer !== null) return;
     timer = setTimeout(flush, delay);
   };
+  const alertDelay = () => {
+    const now = nowMs();
+    const throttle = lastAlertFlush > 0 ? lastAlertFlush + ALERT_MIN_INTERVAL_MS - now : 0;
+    return Math.max(EVENT_FLUSH_MS, throttle);
+  };
+  const broadcastDelay = () => {
+    const now = nowMs();
+    const throttle = lastBroadcastFlush > 0 ? lastBroadcastFlush + BROADCAST_MIN_INTERVAL_MS - now : 0;
+    return Math.max(EVENT_FLUSH_MS, throttle);
+  };
   return {
     handleEvent(event) {
       const type = typeof event?.type === 'string' ? event.type : '';
-      if (type.startsWith('alert.')) { alerts = true; schedule(EVENT_FLUSH_MS); }
-      else if (type.startsWith('broadcast.')) { broadcasts = true; schedule(EVENT_FLUSH_MS); }
+      if (type.startsWith('alert.')) { alerts = true; schedule(alertDelay()); }
+      else if (type.startsWith('broadcast.')) { broadcasts = true; schedule(broadcastDelay()); }
     },
     handleReconnected() { allActive = true; schedule(RECONNECT_FLUSH_MS); },
     dispose() { disposed = true; if (timer !== null) clearTimeout(timer); timer = null; alerts = false; broadcasts = false; allActive = false; },

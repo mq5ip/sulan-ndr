@@ -1548,6 +1548,10 @@ def replay_broadcast(db: Session, orig: Broadcast, *, user: Any = None, request:
     return b
 
 
+def publish_broadcast_updated(db: Session, b: Broadcast) -> None:
+    _publish(db, "broadcast.updated", _ws_broadcast(b))
+
+
 def expire_broadcasts(now: datetime | None = None) -> int:
     now = ensure_utc(now or utcnow())
     with session_scope() as db:

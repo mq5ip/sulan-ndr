@@ -462,11 +462,39 @@ def broadcast_queue(
     user: Any = Depends(_viewer()),
 ):
     now = utcnow()
-    stmt = select(Broadcast).where(
+    active = (
         Broadcast.status.in_(("pending", "queued")),
         or_(Broadcast.expires_at.is_(None), Broadcast.expires_at > now),
         or_(Broadcast.scheduled_at.is_(None), Broadcast.scheduled_at <= now),
-    ).order_by(_PRIORITY_ORDER.asc(), Broadcast.created_at.asc(), Broadcast.id.asc())
+    )
+    # Opportunistically transition a bounded batch of expired rows before the
+    # queue read.  The scheduler job runs once a minute; on a busy host with
+    # thousands of stale "pending" alerts the unfiltered queue scan was one of
+    # the slowest endpoints (152s observed).  Bounded LIMIT keeps this cheap.
+    try:
+        stale = db.scalars(
+            select(Broadcast)
+            .where(
+                Broadcast.status.in_(("pending", "queued")),
+                Broadcast.expires_at.isnot(None),
+                Broadcast.expires_at <= now,
+            )
+            .order_by(Broadcast.id.asc())
+            .limit(2000)
+        ).all()
+        for b in stale:
+            b.status = "expired"
+            service.publish_broadcast_updated(db, b)
+        if stale:
+            db.commit()
+    except Exception:
+        db.rollback()
+    stmt = (
+        select(Broadcast)
+        .where(*active)
+        .order_by(_PRIORITY_ORDER.asc(), Broadcast.created_at.asc(), Broadcast.id.asc())
+        .limit(200)
+    )
     rows = db.scalars(stmt).all()
     items = [service.serialize_broadcast(b) for b in rows]
     return {"items": items, "total": len(items), "server_time": to_iso(now)}

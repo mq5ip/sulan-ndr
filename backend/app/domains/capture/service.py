@@ -2903,26 +2903,204 @@ def capture_health(db: Session | None = None) -> dict[str, Any]:
     }
 
 
+# The flows hypertable grows to tens of millions of rows on production hosts
+# (49M+ / 70GB on the reference host).  Exact COUNT(*)/SUM()/MAX(end_time)
+# over the whole table or over the last 24h does not finish in seconds and
+# used to block /api/v1/capture/stats for 11-12 minutes, saturating the DB
+# pool and starving every other request.  Small tables (tests / fresh
+# installs) still return exact counts via a bounded scan; large tables use
+# PostgreSQL/TimescaleDB catalog estimates and an id-boundary estimate.
+_FLOW_STATS_EXACT_CAP = 20000
+_CAPTURE_STATS_CACHE_TTL = 15.0
+_CAPTURE_STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CAPTURE_STATS_LOCK = threading.Lock()
+_CAPTURE_STATS_MAX = 8
+
+
+def _bounded_row_count(db: Session, model: Any, cap: int | None = None) -> tuple[int, bool]:
+    """Return (count, exact) without scanning an arbitrary-size table.
+
+    Counts up to ``cap + 1`` rows with a LIMIT subquery: small tables get an
+    exact count, huge hypertables stop after the cap.  Returns
+    ``(cap + 1, False)`` when the table is larger than the cap.
+    """
+    if cap is None:
+        cap = _FLOW_STATS_EXACT_CAP
+    try:
+        count = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    select(model.id).limit(cap + 1).subquery()
+                )
+            )
+            or 0
+        )
+        return count, count <= cap
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return cap + 1, False
+
+
+def _approximate_table_count(db: Session, model: Any) -> int | None:
+    """Cheap catalog estimate for PostgreSQL/TimescaleDB hypertables."""
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return None
+    table = model.__tablename__
+    try:
+        has_tsdb_approx = bool(
+            db.scalar(text("SELECT 1 FROM pg_proc WHERE proname = 'approximate_row_count' LIMIT 1"))
+        )
+        if has_tsdb_approx:
+            approx = db.scalar(
+                text("SELECT approximate_row_count(CAST(:rel AS regclass))"), {"rel": table}
+            )
+            if approx is not None and int(approx) >= 0:
+                return int(approx)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    try:
+        est = db.scalar(
+            text("SELECT reltuples::bigint FROM pg_class WHERE oid = CAST(:rel AS regclass)"),
+            {"rel": table},
+        )
+        if est is not None and int(est) >= 0:
+            return int(est)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    return None
+
+
+def _flow_count_since(db: Session, since: datetime) -> tuple[int, bool]:
+    """Count flows started at/after ``since`` cheaply.
+
+    Exact (bounded) for small tables.  For huge hypertables count at most
+    ``cap + 1`` matching rows; when capped, estimate using the id distance
+    between the newest flow and the first flow at/after ``since`` (flow ids
+    are assigned in ingestion order, which tracks start_time closely for live
+    capture).  The result is marked estimated so callers can label it.
+    """
+    bounded = _FLOW_STATS_EXACT_CAP + 1
+    try:
+        bounded = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    select(Flow.id)
+                    .where(Flow.start_time >= since)
+                    .limit(_FLOW_STATS_EXACT_CAP + 1)
+                    .subquery()
+                )
+            )
+            or 0
+        )
+        if bounded <= _FLOW_STATS_EXACT_CAP:
+            return bounded, False
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    try:
+        max_id = db.scalar(select(func.max(Flow.id)))
+        edge_id = db.scalar(
+            select(Flow.id)
+            .where(Flow.start_time >= since)
+            .order_by(Flow.start_time.asc(), Flow.id.asc())
+            .limit(1)
+        )
+        if max_id is not None and edge_id is not None:
+            estimate = max(int(max_id) - int(edge_id) + 1, 1)
+            return estimate, True
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    return bounded, True
+
+
+def _pcap_totals(db: Session) -> tuple[int, int]:
+    """Return (pcap row count, total size bytes); table is small (thousands)."""
+    try:
+        row = db.execute(
+            select(func.count(PcapFile.id), func.coalesce(func.sum(PcapFile.size_bytes), 0))
+        ).one()
+        return int(row[0] or 0), int(row[1] or 0)
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return 0, 0
+
+
 def capture_stats(db: Session) -> dict[str, Any]:
+    cache_now = time.monotonic()
+    with _CAPTURE_STATS_LOCK:
+        cached = _CAPTURE_STATS_CACHE.get("snapshot")
+        if cached is not None and cached[0] > cache_now:
+            return dict(cached[1])
+
     now = utcnow()
     since = now - timedelta(hours=24)
-    flows_total = int(db.scalar(select(func.count()).select_from(Flow)) or 0)
-    flows_24h = int(db.scalar(select(func.count()).select_from(Flow).where(Flow.start_time >= since)) or 0)
-    dns_24h = int(db.scalar(select(func.count()).select_from(DnsRecord).where(DnsRecord.query_time >= since)) or 0)
-    tls_24h = int(db.scalar(select(func.count()).select_from(TlsSession).where(TlsSession.handshake_time >= since)) or 0)
+    flows_total, flows_total_exact = _bounded_row_count(db, Flow)
+    if not flows_total_exact:
+        approx = _approximate_table_count(db, Flow)
+        if approx is not None and approx >= 0:
+            flows_total = approx
+    flows_24h, flows_24h_estimated = _flow_count_since(db, since)
+    try:
+        dns_24h = int(db.scalar(select(func.count()).select_from(DnsRecord).where(DnsRecord.query_time >= since)) or 0)
+    except Exception:
+        db.rollback()
+        dns_24h = 0
+    try:
+        tls_24h = int(db.scalar(select(func.count()).select_from(TlsSession).where(TlsSession.handshake_time >= since)) or 0)
+    except Exception:
+        db.rollback()
+        tls_24h = 0
     files_total = int(db.scalar(select(func.count()).select_from(RecoveredFile)) or 0)
-    pcap_files_total = int(db.scalar(select(func.count()).select_from(PcapFile)) or 0)
-    pcap_bytes_total = int(db.scalar(select(func.coalesce(func.sum(PcapFile.size_bytes), 0))) or 0)
+    pcap_files_total, pcap_bytes_total = _pcap_totals(db)
     active_tasks = int(
         db.scalar(select(func.count()).select_from(CaptureTask).where(CaptureTask.status.in_(ACTIVE_STATUSES))) or 0
     )
-    last_flow_at = db.scalar(select(func.max(Flow.start_time)))
-    last_packet_at = db.scalar(select(func.max(Flow.end_time)))
+    # max(start_time) is backed by ix_flows_start_time(_id) and stays fast;
+    # max(end_time) has no index and scanned the whole 49M-row hypertable.
+    try:
+        last_flow_at = db.scalar(select(func.max(Flow.start_time)))
+    except Exception:
+        db.rollback()
+        last_flow_at = None
+    last_packet_at = None
+    try:
+        live_rows = db.scalars(
+            select(CaptureTask).where(CaptureTask.status.in_(ACTIVE_STATUSES), CaptureTask.mode == "live")
+        ).all()
+        for task in live_rows:
+            snap = _live_snapshot(int(task.id))
+            ts = snap.get("last_packet_at") if isinstance(snap, dict) else None
+            if isinstance(ts, datetime) and (last_packet_at is None or ensure_utc(ts) > ensure_utc(last_packet_at)):
+                last_packet_at = ts
+    except Exception:
+        last_packet_at = None
     if last_packet_at is None:
         last_packet_at = db.scalar(select(func.max(CaptureTask.stopped_at)))
-    return {
+    if last_packet_at is None:
+        last_packet_at = last_flow_at
+    result = {
         "flows_total": flows_total,
+        "flows_total_estimated": not flows_total_exact,
         "flows_24h": flows_24h,
+        "flows_24h_estimated": bool(flows_24h_estimated),
         "dns_24h": dns_24h,
         "tls_24h": tls_24h,
         "files_total": files_total,
@@ -2932,6 +3110,16 @@ def capture_stats(db: Session) -> dict[str, Any]:
         "last_flow_at": _iso(last_flow_at),
         "last_packet_at": _iso(last_packet_at),
     }
+    try:
+        ttl = float(os.environ.get("NDR_CAPTURE_STATS_CACHE_TTL", _CAPTURE_STATS_CACHE_TTL))
+    except (TypeError, ValueError):
+        ttl = _CAPTURE_STATS_CACHE_TTL
+    if ttl > 0:
+        with _CAPTURE_STATS_LOCK:
+            if len(_CAPTURE_STATS_CACHE) >= _CAPTURE_STATS_MAX:
+                _CAPTURE_STATS_CACHE.clear()
+            _CAPTURE_STATS_CACHE["snapshot"] = (time.monotonic() + ttl, dict(result))
+    return result
 
 
 def _is_autostart_live(task: CaptureTask) -> bool:

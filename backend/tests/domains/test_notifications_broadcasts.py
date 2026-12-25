@@ -635,6 +635,50 @@ def test_broadcast_quiet_hours_and_tts_setting(client, analyst_headers, viewer_h
     assert m["mode"] == "tts" and m["tts_text"] == "手动语音仍可"
 
 
+def test_broadcast_queue_expires_stale_rows_on_read(client, viewer_headers, db_session):
+    """A queue read quickly drains overdue pending/queued rows instead of
+    leaving thousands of stale rows for the 60s scheduler job to expire."""
+    now = utcnow()
+    db = SessionLocal()
+    stale_ids = []
+    try:
+        for i in range(3):
+            b = Broadcast(
+                broadcast_uid=f"BC-STALE-{i}-{uuid.uuid4().hex[:6]}", broadcast_type="manual",
+                text=f"stale-{i}", priority="urgent", mode="tts", status="pending",
+                scheduled_at=now - timedelta(minutes=10),
+                expires_at=now - timedelta(minutes=1),
+                created_at=now - timedelta(minutes=10),
+            )
+            db.add(b)
+            db.flush()
+            stale_ids.append(b.id)
+        fresh = Broadcast(
+            broadcast_uid="BC-FRESH-" + uuid.uuid4().hex[:6], broadcast_type="manual",
+            text="fresh", priority="normal", mode="tts", status="pending",
+            scheduled_at=now, expires_at=now + timedelta(minutes=10), created_at=now,
+        )
+        db.add(fresh)
+        db.flush()
+        fresh_id = fresh.id
+        db.commit()
+    finally:
+        db.close()
+
+    r = client.get(B + "/queue", headers=viewer_headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    ids = {x["id"] for x in body["items"]}
+    assert fresh_id in ids and not (set(stale_ids) & ids)
+    db = SessionLocal()
+    try:
+        for sid in stale_ids:
+            assert db.get(Broadcast, sid).status == "expired"
+        assert db.get(Broadcast, fresh_id).status == "pending"
+    finally:
+        db.close()
+
+
 def test_broadcast_expire_job(client, analyst_headers, viewer_headers, db_session):
     updated_ev = _collect("broadcast.updated")
     now = utcnow()

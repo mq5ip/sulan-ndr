@@ -287,13 +287,64 @@ class _RiskContext:
         self.ioc_types: dict[int, list[str]] = {}
 
 
-def _build_risk_context(db: Session, assets: list[Asset]) -> _RiskContext:
-    """Load alert / incident / IOC signals once for a whole batch of assets.
+def _group_alert_rows(db: Session, asset_ids: set[int], ip_to_assets: dict[str, list[int]]) -> dict[int, list[dict[str, Any]]]:
+    """Aggregate matching alerts by asset in SQL.
 
-    Replaces the per-asset N+1 pattern in ``_refresh_risk`` (one alert query,
-    one full Incident load and one IOC query *per asset*) with three bulk
-    reads and in-memory indexes, keeping the matching rules identical.
+    The old query fetched every matching Alert ORM row (hundreds of thousands
+    of alert rows on production when assets cover many IPs).  Grouping by the
+    matching columns and counting in SQL keeps the same scoring semantics
+    while returning only distinct (asset/ip/severity/type/source) groups.
     """
+    ips = list(ip_to_assets)
+    conds = [Alert.asset_id.in_(asset_ids)] if asset_ids else []
+    if ips:
+        conds.extend([Alert.src_ip.in_(ips), Alert.dst_ip.in_(ips)])
+    if not conds:
+        return {}
+    grouped = db.execute(
+        select(
+            Alert.asset_id,
+            Alert.src_ip,
+            Alert.dst_ip,
+            Alert.severity,
+            Alert.alert_type,
+            Alert.source,
+            func.count(Alert.id),
+            func.max(Alert.last_seen),
+            func.max(Alert.first_seen),
+        )
+        .where(or_(*conds))
+        .group_by(
+            Alert.asset_id, Alert.src_ip, Alert.dst_ip,
+            Alert.severity, Alert.alert_type, Alert.source,
+        )
+    ).all()
+    out: dict[int, list[dict[str, Any]]] = {}
+    for (asset_id, src_ip, dst_ip, severity, alert_type, source, count, max_last, max_first) in grouped:
+        targets: set[int] = set()
+        if asset_id is not None and asset_id in asset_ids:
+            targets.add(int(asset_id))
+        if src_ip in ip_to_assets:
+            targets.update(ip_to_assets[src_ip])
+        if dst_ip in ip_to_assets:
+            targets.update(ip_to_assets[dst_ip])
+        if not targets:
+            continue
+        entry = {
+            "count": int(count or 0),
+            "severity": severity,
+            "alert_type": alert_type,
+            "source": source,
+            "last_seen": max_last,
+            "first_seen": max_first,
+        }
+        for target in targets:
+            out.setdefault(target, []).append(entry)
+    return out
+
+
+def _build_risk_context(db: Session, assets: list[Asset]) -> _RiskContext:
+    """Load alert / incident / IOC signals once for a whole batch of assets."""
     ctx = _RiskContext()
     asset_ids = {a.id for a in assets}
     ip_to_assets: dict[str, list[int]] = {}
@@ -301,40 +352,9 @@ def _build_risk_context(db: Session, assets: list[Asset]) -> _RiskContext:
         if a.ip:
             ip_to_assets.setdefault(a.ip, []).append(a.id)
 
-    ips = set(ip_to_assets)
-    alert_rows = db.execute(
-        select(
-            Alert.asset_id,
-            Alert.src_ip,
-            Alert.dst_ip,
-            Alert.severity,
-            Alert.status,
-            Alert.alert_type,
-            Alert.source,
-            Alert.first_seen,
-            Alert.last_seen,
-        )
-        .where(or_(
-            Alert.asset_id.in_(asset_ids),
-            Alert.src_ip.in_(ips),
-            Alert.dst_ip.in_(ips),
-        ))
-    ).all()
-    for row in alert_rows:
-        targets: set[int] = set()
-        if row.asset_id is not None and row.asset_id in asset_ids:
-            targets.add(row.asset_id)
-        if row.src_ip in ip_to_assets:
-            targets.update(ip_to_assets[row.src_ip])
-        if row.dst_ip in ip_to_assets:
-            targets.update(ip_to_assets[row.dst_ip])
-        for target in targets:
-            ctx.alerts_by_asset.setdefault(target, []).append(row)
+    ctx.alerts_by_asset = _group_alert_rows(db, asset_ids, ip_to_assets)
 
-    # JSON-array membership has no portable indexed predicate. For ordinary
-    # page-sized batches add a LIKE prefilter (false positives are removed by
-    # the exact membership check below); for very large batches skip it so a
-    # valid incident is never dropped by a SQL length limit.
+    ips = set(ip_to_assets)
     incident_conds = [
         Incident.src_ip.in_(ips),
         Incident.dst_ip.in_(ips),
@@ -409,11 +429,7 @@ def _refresh_risk(
     """
     ip = asset.ip
     if ctx is None:
-        alert_rows = db.execute(
-            select(Alert.severity, Alert.status, Alert.alert_type, Alert.source, Alert.first_seen, Alert.last_seen).where(
-                or_(Alert.asset_id == asset.id, Alert.src_ip == ip, Alert.dst_ip == ip)
-            )
-        ).all()
+        alert_rows = _group_alert_rows(db, {asset.id}, {ip: [asset.id]} if ip else {}).get(asset.id, [])
         incident_rows = db.execute(
             select(Incident.src_ip, Incident.dst_ip, Incident.affected_asset_ids)
         ).all()
@@ -437,19 +453,30 @@ def _refresh_risk(
     alert_score = 0
     last_alert_at: datetime | None = None
     anomaly_count = 0
+    alert_total = 0
     for row in alert_rows:
-        sev = (row.severity or "medium").lower()
-        severity_counts[sev] = severity_counts.get(sev, 0) + 1
-        alert_score += SEVERITY_WEIGHT.get(sev, 3)
-        ts = row.last_seen or row.first_seen
+        if isinstance(row, dict):
+            cnt = int(row.get("count") or 0)
+            sev = (row.get("severity") or "medium").lower()
+            atype = (row.get("alert_type") or "").lower()
+            source = row.get("source")
+            ts = row.get("last_seen") or row.get("first_seen")
+        else:
+            cnt = 1
+            sev = (row.severity or "medium").lower()
+            atype = (row.alert_type or "").lower()
+            source = row.source
+            ts = row.last_seen or row.first_seen
+        alert_total += cnt
+        severity_counts[sev] = severity_counts.get(sev, 0) + cnt
+        alert_score += SEVERITY_WEIGHT.get(sev, 3) * cnt
         if ts is not None and (last_alert_at is None or _dt_key(ts) > _dt_key(last_alert_at)):
             last_alert_at = ts
-        atype = (row.alert_type or "").lower()
-        if atype in ANOMALY_ALERT_TYPES or (row.source or "").lower() == "anomaly":
-            anomaly_count += 1
+        if atype in ANOMALY_ALERT_TYPES or (source or "").lower() == "anomaly":
+            anomaly_count += cnt
     alert_score = min(40, alert_score)
     if alert_score:
-        detail = "关联告警 %d 条" % len(alert_rows)
+        detail = "关联告警 %d 条" % alert_total
         parts = [f"{k} {v}" for k, v in sorted(severity_counts.items())]
         if parts:
             detail += "（" + " / ".join(parts) + "）"
@@ -513,7 +540,7 @@ def _refresh_risk(
     asset.risk_score = total
     asset.risk_level = level
     if sync_counts:
-        asset.alert_count = len(alert_rows)
+        asset.alert_count = alert_total
         asset.incident_count = incident_count
         asset.last_alert_at = last_alert_at
     return {

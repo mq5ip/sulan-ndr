@@ -97,7 +97,7 @@ export function BroadcastsTab() {
     return p;
   }, [q, status, priority, btype, mode, page, pageSize]);
   const listQuery = useQuery({ queryKey: ['ops', 'notifications', 'broadcasts', query], queryFn: () => notificationsApi.broadcasts(query) });
-  const queueQuery = useQuery({ queryKey: ['ops', 'notifications', 'queue'], queryFn: () => notificationsApi.broadcastQueue(), refetchInterval: 4000, refetchIntervalInBackground: true });
+  const queueQuery = useQuery({ queryKey: ['ops', 'notifications', 'queue'], queryFn: () => notificationsApi.broadcastQueue(), refetchInterval: 10_000, refetchIntervalInBackground: false });
   const quietQ = useQuery({ queryKey: ['ops', 'system', 'settings', 'broadcast'], queryFn: () => systemOpsApi.settings('broadcast'), enabled: quietOpen, staleTime: 15_000 });
   const availabilityQuery = useQuery({ queryKey: TTS_AVAILABILITY_KEY, queryFn: ({ signal }) => ttsApi.availability(signal), staleTime: 10_000 });
   const externalConfigured = availabilityQuery.data?.configured_provider === 'openai_compatible' || availabilityQuery.data?.configured_provider === 'azure_speech';

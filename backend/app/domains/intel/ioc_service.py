@@ -863,35 +863,52 @@ def export_iocs(
 # ---------------------------------------------------------------------------
 def ioc_stats(db: Session) -> dict[str, Any]:
     now = utcnow()
-    iocs = list(db.scalars(select(Ioc)).all())
-    by_type: dict[str, int] = {}
-    by_level: dict[str, int] = {}
-    by_threat: dict[str, int] = {}
-    expired = 0
-    active = 0
-    hits_total = 0
-    for ioc in iocs:
-        by_type[ioc.ioc_type] = by_type.get(ioc.ioc_type, 0) + 1
-        by_level[ioc.threat_level] = by_level.get(ioc.threat_level, 0) + 1
-        tt = ioc.threat_type or "unknown"
-        by_threat[tt] = by_threat.get(tt, 0) + 1
-        exp = ensure_utc(ioc.expires_at)
-        is_expired = exp is not None and exp < now
-        if is_expired:
-            expired += 1
-        if ioc.is_active and not is_expired:
-            active += 1
-        hits_total += int(ioc.hit_count or 0)
-    top = sorted(
-        iocs,
-        key=lambda i: (-int(i.hit_count or 0), i.id),
-    )[:10]
+    total = int(db.scalar(select(func.count()).select_from(Ioc)) or 0)
+    # Aggregate in SQL.  The previous implementation loaded every IOC ORM row
+    # into Python (tens of thousands on production) on each 30s poll.
+    by_type = {
+        str(k): int(v or 0)
+        for k, v in db.execute(select(Ioc.ioc_type, func.count()).group_by(Ioc.ioc_type)).all()
+    }
+    by_level = {
+        str(k): int(v or 0)
+        for k, v in db.execute(select(Ioc.threat_level, func.count()).group_by(Ioc.threat_level)).all()
+    }
+    by_threat = {
+        (k or "unknown"): int(v or 0)
+        for k, v in db.execute(select(Ioc.threat_type, func.count()).group_by(Ioc.threat_type)).all()
+    }
+    hits_total = int(db.scalar(select(func.coalesce(func.sum(Ioc.hit_count), 0))) or 0)
+    expired = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Ioc)
+            .where(Ioc.expires_at.is_not(None), Ioc.expires_at < now)
+        )
+        or 0
+    )
+    active = int(
+        db.scalar(
+            select(func.count())
+            .select_from(Ioc)
+            .where(
+                Ioc.is_active.is_(True),
+                or_(Ioc.expires_at.is_(None), Ioc.expires_at >= now),
+            )
+        )
+        or 0
+    )
+    top = list(
+        db.scalars(
+            select(Ioc).order_by(Ioc.hit_count.desc(), Ioc.id.asc()).limit(10)
+        ).all()
+    )
     by_threat_list = [
         {"threat_type": k, "count": v}
         for k, v in sorted(by_threat.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
     return {
-        "total": len(iocs),
+        "total": total,
         "active": active,
         "expired": expired,
         "by_type": by_type,

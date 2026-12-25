@@ -438,8 +438,13 @@ def _delete_flows_before(db: Session, cutoff: datetime) -> int:
     run row-level DELETE against large compressed chunks.
     """
     deleted = 0
-    _drop_old_timescale_chunks(db, "flows", cutoff)
+    chunks = _drop_old_timescale_chunks(db, "flows", cutoff)
     db.commit()
+    # drop_chunks reports the dropped chunk count (not row count).  Count the
+    # chunks as at least that many reclaimed units so the caller continues
+    # with the boundary chunk's row-level delete and the disk-guard loop
+    # sees progress.
+    deleted += chunks
     while True:
         ids = list(
             db.scalars(

@@ -194,6 +194,23 @@ def test_dns_nxdomain_and_compression():
     assert q1[2] & 0x01  # RD flag (high byte of the DNS flags word)
 
 
+def test_dns_nul_and_control_bytes_are_sanitized():
+    """Malformed DNS labels can carry NUL/control octets; PostgreSQL text
+    columns reject NUL, so the parser must escape them instead of failing the
+    whole flow batch."""
+    assert dns_parser.sanitize_dns_name("a\x00b") == "a\\x00b"
+    assert dns_parser.sanitize_dns_name(None) == ""
+    cleaned = dns_parser.sanitize_dns_name("bad\x00\x01name")
+    assert "\x00" not in cleaned and "\x01" not in cleaned
+    # hand-craft a DNS query whose label contains a NUL byte
+    bad = bytearray(b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+    bad += bytes([3]) + b"a\x00b" + b"\x00"
+    bad += b"\x00\x01\x00\x01"
+    msg = dns_parser.parse_dns_message(bytes(bad))
+    assert msg.questions and "\x00" not in msg.questions[0].name
+    assert msg.questions[0].name == "a\\x00b"
+
+
 def test_dns_looks_like_and_errors():
     assert not dns_parser.looks_like_dns(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
     assert not dns_parser.looks_like_dns(b"\x00" * 20)

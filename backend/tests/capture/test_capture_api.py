@@ -162,6 +162,50 @@ def test_demo_task_pipeline_events_and_stats(client, analyst_headers, viewer_hea
     assert stats["last_flow_at"] and stats["last_flow_at"].endswith("Z")
 
 
+def test_capture_stats_caches_snapshot_and_bounds_large_tables(client, analyst_headers, viewer_headers, monkeypatch):
+    """capture_stats must not run unbounded COUNT/SUM over huge hypertables on every poll."""
+    from app.domains.capture import service as cap
+    from app.models.traffic import Flow
+
+    _demo_task(client, analyst_headers)
+    cap._CAPTURE_STATS_CACHE.clear()
+    calls = {"n": 0}
+    original = cap._flow_count_since
+
+    def spy(db, since):
+        calls["n"] += 1
+        return original(db, since)
+
+    monkeypatch.setattr(cap, "_flow_count_since", spy)
+    r1 = client.get(f"{PREFIX}/stats", headers=viewer_headers)
+    assert r1.status_code == 200, r1.text
+    first = r1.json()
+    assert first["flows_total"] == 16 and first["flows_24h"] == 16
+    assert first["flows_total_estimated"] is False and first["flows_24h_estimated"] is False
+    n1 = calls["n"]
+    # second call inside the 15s TTL is served from the in-memory snapshot
+    r2 = client.get(f"{PREFIX}/stats", headers=viewer_headers)
+    assert r2.status_code == 200
+    assert r2.json()["flows_total"] == first["flows_total"]
+    assert calls["n"] == n1
+
+    # bounded count: once the cap is exceeded the helper estimates instead of scanning
+    monkeypatch.setattr(cap, "_FLOW_STATS_EXACT_CAP", 2)
+    from datetime import timedelta
+    from app.core import utcnow
+    from app.core.db import SessionLocal
+    db = SessionLocal()
+    try:
+        cap._CAPTURE_STATS_CACHE.clear()
+        bounded_total, exact_total = cap._bounded_row_count(db, Flow)
+        assert exact_total is False and bounded_total == 3
+        est_count, est_flag = cap._flow_count_since(db, utcnow() - timedelta(hours=24))
+        assert est_flag is True and est_count > 2
+    finally:
+        db.close()
+    cap._CAPTURE_STATS_CACHE.clear()
+
+
 def test_flows_api_filters_detail_and_slice(client, analyst_headers, viewer_headers):
     task = _demo_task(client, analyst_headers)
     r = client.get(f"{PREFIX}/flows", headers=viewer_headers)

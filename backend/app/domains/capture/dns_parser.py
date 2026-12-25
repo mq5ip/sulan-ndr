@@ -80,6 +80,14 @@ def _qclass_name(code: int) -> str:
     return f"CLASS{code}"
 
 
+def sanitize_dns_name(name: str | None) -> str:
+    """Return a PostgreSQL-text-safe DNS name (no NUL / control bytes)."""
+    if not name:
+        return ""
+    cleaned = str(name).replace("\x00", "\\x00")
+    return "".join(ch if (ch == "\t" or ord(ch) >= 0x20) else f"\\x{ord(ch):02x}" for ch in cleaned)
+
+
 def encode_name(name: str) -> bytes:
     """Encode a domain name (no compression).  Root '.' -> single zero byte."""
     name = (name or "").strip()
@@ -131,7 +139,13 @@ def _read_name(data: bytes, offset: int) -> tuple[str, int]:
         offset += 1
         if offset + length > len(data):
             raise DnsParseError("truncated DNS label")
-        labels.append(data[offset : offset + length].decode("latin-1"))
+        # DNS labels are arbitrary octets on the wire; a malformed/malicious
+        # packet can carry NUL or control bytes.  PostgreSQL text columns
+        # reject NUL (0x00), which used to fail the whole flow batch and drop
+        # every DNS/TLS row of the chunk.  Keep printable ASCII/Latin-1 text
+        # and escape NUL/control bytes so the record still persists.
+        raw_label = data[offset : offset + length].replace(b"\x00", b"\\x00")
+        labels.append("".join(ch if (ch == "\t" or ord(ch) >= 0x20) else f"\\x{ord(ch):02x}" for ch in raw_label.decode("latin-1")))
         total_len += length + 1
         if total_len > 255 or len(labels) > 128:
             raise DnsParseError("DNS name too long")

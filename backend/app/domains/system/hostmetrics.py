@@ -226,6 +226,7 @@ class PsutilCollector:
         self._proc_next_refresh = 0.0
         self._proc_refresh_interval = self.process_refresh_seconds
         self._proc_last_error: str | None = None
+        self._bg_refresh_running = False
 
     # -- helpers -----------------------------------------------------------
     @staticmethod
@@ -1200,6 +1201,25 @@ class HostMetricsSampler:
                 return []
             return self._history_slice(self._latest_ts, window_seconds)
 
+    def _sample_background(self) -> None:
+        # Do not hold the sampler lock while collecting: a slow psutil
+        # enumeration must never block snapshot()/sample() callers.  The
+        # regular sample() path already uses the lock; here we collect first
+        # and swap in the result under the lock.
+        try:
+            now = self._now()
+            with self._lock:
+                # Serialise against the scheduler sample; if it already
+                # refreshed while we waited, skip the duplicate work.
+                if self._latest_ts is not None and (now - self._latest_ts) < self.interval_seconds:
+                    return
+                self._sample_locked(now)
+        except Exception:
+            logger.debug("host metrics background sample failed", exc_info=True)
+        finally:
+            with self._lock:
+                self._bg_refresh_running = False
+
     def snapshot(
         self,
         window_seconds: int = DEFAULT_WINDOW_SECONDS,
@@ -1222,9 +1242,22 @@ class HostMetricsSampler:
                 self._latest_core is None
                 or self._latest_ts is None
                 or force_sample
-                or (now - self._latest_ts) >= self.interval_seconds
             ):
                 self._sample_locked(now)
+            elif (now - self._latest_ts) >= self.interval_seconds:
+                # The scheduler samples every 2s; on a loaded host a process
+                # enumeration can take seconds.  Never block an HTTP request
+                # on a synchronous re-sample while a recent snapshot exists:
+                # trigger one single-flight background refresh and serve the
+                # latest data immediately.
+                if not self._bg_refresh_running:
+                    try:
+                        self._bg_refresh_running = True
+                        threading.Thread(
+                            target=self._sample_background, name="ndr-hostmetrics-refresh", daemon=True
+                        ).start()
+                    except Exception:
+                        self._bg_refresh_running = False
             core = copy.deepcopy(self._latest_core)
             anchor = self._latest_ts if self._latest_ts is not None else now
             history_slice = self._history_slice(anchor, window_seconds)

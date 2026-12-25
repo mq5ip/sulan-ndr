@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import Numeric, case, cast, func, or_, select
+from sqlalchemy import Integer, Numeric, case, cast, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.alerts import (
@@ -324,9 +324,53 @@ def _alert_order(sort: str | None) -> list[Any]:
     return [Alert.last_seen.desc(), Alert.id.desc()]
 
 
+_ALERT_LIST_EXACT_CAP = 20000
+
+
+def _alert_list_total(db: Session, conds: list[Any], *, unfiltered: bool) -> tuple[int, bool]:
+    """Total row count for the alert list without an unbounded COUNT(*) scan.
+
+    The alert list is refetched on every alert.* WebSocket event (topbar
+    alert center).  A COUNT(*) over the 800k+ alerts table ran on every poll
+    and was the slowest part of /alerts.  Small tables stay exact; large
+    tables count at most cap+1 rows and use the catalog estimate on overflow.
+    """
+    try:
+        bounded = int(
+            db.scalar(
+                select(func.count()).select_from(
+                    select(Alert.id).where(*conds).limit(_ALERT_LIST_EXACT_CAP + 1).subquery()
+                )
+            )
+            or 0
+        )
+        if bounded <= _ALERT_LIST_EXACT_CAP:
+            return bounded, False
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    if unfiltered:
+        try:
+            bind = db.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                est = db.scalar(text("SELECT approximate_row_count(CAST('alerts' AS regclass))"))
+                if est is not None and int(est) > 0:
+                    return int(est), True
+        except Exception:
+            try:
+                db.rollback()
+            except Exception:
+                pass
+    # Filtered query over a huge table: report the bounded lower bound rather
+    # than a table-wide estimate that ignores the filters.
+    return _ALERT_LIST_EXACT_CAP, True
+
+
 def list_alerts(db: Session, params: PageParams, filters: dict[str, Any]) -> dict[str, Any]:
     conds = _alert_conditions(filters)
-    total = int(db.scalar(select(func.count()).select_from(Alert).where(*conds)) or 0)
+    total, estimated = _alert_list_total(db, conds, unfiltered=not conds)
     rows = (
         db.execute(
             select(Alert).where(*conds).order_by(*_alert_order(filters.get("sort")))
@@ -336,7 +380,10 @@ def list_alerts(db: Session, params: PageParams, filters: dict[str, Any]) -> dic
     )
     include_evidence = bool(filters.get("include_evidence"))
     items = [alert_to_dict(a, include_evidence=include_evidence) for a in rows]
-    return page_response(items, total, params.page, params.page_size)
+    page = page_response(items, total, params.page, params.page_size)
+    if estimated:
+        page["total_estimated"] = True
+    return page
 
 
 ALERT_EXPORT_LIMIT = 50000
@@ -921,10 +968,14 @@ _ALERT_STATS_MAX = 32
 
 
 def _alert_stats_stamp(db: Session) -> str:
+    # COUNT(*) over 800k+ alerts is a full scan executed on every default
+    # /alerts/stats request (and again when storing the result).  MAX(id) and
+    # MAX(updated_at) are index-backed; deleting a row without bumping either
+    # is rare, and the TTL still bounds staleness to NDR_ALERT_STATS_CACHE_TTL.
     row = db.execute(
-        select(func.max(Alert.id), func.max(Alert.updated_at), func.count(Alert.id))
+        select(func.max(Alert.id), func.max(Alert.updated_at))
     ).one()
-    return f"{row[0]}:{row[1]}:{row[2]}"
+    return f"{row[0]}:{row[1]}"
 
 
 def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str, Any]:
@@ -965,20 +1016,6 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
     # Project only the scalar columns needed for the aggregates. Loading full
     # ORM Alert rows pulled the large evidence/tags JSON blobs for every alert,
     # making /alerts/stats take ~20s on real hosts with a few thousand alerts.
-    stmt = select(
-        Alert.severity,
-        Alert.status,
-        Alert.source,
-        Alert.engine,
-        Alert.assignee_id,
-        Alert.incident_id,
-        Alert.false_positive,
-        Alert.first_seen,
-        Alert.created_at,
-        Alert.resolved_at,
-        Alert.last_seen,
-    ).where(Alert.last_seen >= start_dt, Alert.last_seen < end_dt)
-
     span = (end_dt - start_dt).total_seconds()
     step = _bucket_seconds(span)
     buckets: dict[datetime, dict[str, Any]] = {}
@@ -989,60 +1026,103 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
         cursor = cursor + timedelta(seconds=step)
         guard += 1
 
-    total = 0
+    # Aggregate inside PostgreSQL instead of streaming ~220k alert rows into
+    # Python on every poll.  The grouped result is bounded by dimension
+    # tuples; the timeline uses the same epoch-bucket expression as the
+    # dashboards service and falls back to a Python pass only if the SQL
+    # bucket expression is unavailable.
+    win = (Alert.last_seen >= start_dt, Alert.last_seen < end_dt)
+    total = int(db.scalar(select(func.count()).select_from(Alert).where(*win)) or 0)
     by_severity = {s: 0 for s in SEVERITIES}
+    for sev, count in db.execute(
+        select(Alert.severity, func.count()).where(*win).group_by(Alert.severity)
+    ).all():
+        by_severity[sev] = int(count or 0)
     by_status = {s: 0 for s in ALERT_STATUSES}
-    sources: dict[str, int] = {}
-    engines: dict[str, int] = {}
-    open_count = unassigned = escalated = fp_count = new_24h = resolved_24h = 0
-    resolution_seconds: list[float] = []
+    for st, count in db.execute(
+        select(Alert.status, func.count()).where(*win).group_by(Alert.status)
+    ).all():
+        by_status[st] = int(count or 0)
+    sources = {
+        (source or "unknown"): int(count or 0)
+        for source, count in db.execute(
+            select(Alert.source, func.count()).where(*win).group_by(Alert.source)
+        ).all()
+    }
+    engines = {
+        (engine or "unknown"): int(count or 0)
+        for engine, count in db.execute(
+            select(Alert.engine, func.count()).where(*win).group_by(Alert.engine)
+        ).all()
+    }
     day_ago = now - timedelta(hours=24)
-    for (
-        severity,
-        status,
-        source,
-        engine,
-        assignee_id,
-        incident_id,
-        false_positive,
-        first_seen_raw,
-        created_at_raw,
-        resolved_at_raw,
-        last_seen_raw,
-    ) in db.execute(stmt):
-        total += 1
-        by_severity[severity] = by_severity.get(severity, 0) + 1
-        by_status[status] = by_status.get(status, 0) + 1
-        sources[source or "unknown"] = sources.get(source or "unknown", 0) + 1
-        engines[engine or "unknown"] = engines.get(engine or "unknown", 0) + 1
-        if status in OPEN_ALERT_STATUSES:
-            open_count += 1
-        if assignee_id is None:
-            unassigned += 1
-        if incident_id is not None:
-            escalated += 1
-        if status == "false_positive" or false_positive:
-            fp_count += 1
-        first_seen = ensure_utc(first_seen_raw) or ensure_utc(created_at_raw)
-        if first_seen is not None and first_seen >= day_ago:
-            new_24h += 1
-        resolved_at = ensure_utc(resolved_at_raw)
-        if status == "resolved" and resolved_at is not None:
-            if resolved_at >= day_ago:
-                resolved_24h += 1
-            if first_seen is not None and resolved_at >= first_seen:
-                resolution_seconds.append((resolved_at - first_seen).total_seconds())
-        ts = ensure_utc(last_seen_raw)
-        if ts is None:
-            continue
-        key = _bucket_start(ts, step)
-        bucket = buckets.get(key)
-        if bucket is None:
-            bucket = {"bucket": to_iso(key), "count": 0, "by_severity": {}}
-            buckets[key] = bucket
-        bucket["count"] += 1
-        bucket["by_severity"][severity] = bucket["by_severity"].get(severity, 0) + 1
-    timeline = [buckets[k] for k in sorted(buckets.keys())]
+    open_count = int(db.scalar(
+        select(func.count()).select_from(Alert).where(*win, Alert.status.in_(OPEN_ALERT_STATUSES))
+    ) or 0)
+    unassigned = int(db.scalar(
+        select(func.count()).select_from(Alert).where(*win, Alert.assignee_id.is_(None))
+    ) or 0)
+    escalated = int(db.scalar(
+        select(func.count()).select_from(Alert).where(*win, Alert.incident_id.is_not(None))
+    ) or 0)
+    fp_count = int(db.scalar(
+        select(func.count()).select_from(Alert).where(*win, or_(Alert.status == "false_positive", Alert.false_positive.is_(True)))
+    ) or 0)
+    new_24h = int(db.scalar(
+        select(func.count()).select_from(Alert).where(
+            *win,
+            func.coalesce(Alert.first_seen, Alert.created_at) >= day_ago,
+        )
+    ) or 0)
+    resolved_win = (Alert.status == "resolved", Alert.resolved_at.is_not(None), Alert.resolved_at >= day_ago)
+    resolved_24h = int(db.scalar(select(func.count()).select_from(Alert).where(*win, *resolved_win)) or 0)
+    mttr_row = db.execute(
+        select(
+            func.avg(
+                func.extract("epoch", Alert.resolved_at)
+                - func.extract("epoch", func.coalesce(Alert.first_seen, Alert.created_at))
+            ),
+            func.count(),
+        ).where(
+            *win,
+            *resolved_win,
+            Alert.resolved_at >= func.coalesce(Alert.first_seen, Alert.created_at),
+        )
+    ).one()
+    mttr_seconds = round(float(mttr_row[0]), 1) if mttr_row and mttr_row[0] is not None else None
+
+    timeline: list[dict[str, Any]] = []
+    step_sql = int(step)
+    aligned0 = _bucket_start(start_dt, step_sql)
+    start_epoch = int(aligned0.timestamp())
+    try:
+        bucket_expr = func.cast(
+            func.floor(
+                (func.extract("epoch", Alert.last_seen) - start_epoch) / float(step_sql)
+            ),
+            Integer,
+        )
+        rows = db.execute(
+            select(bucket_expr, Alert.severity, func.count())
+            .where(*win)
+            .group_by(bucket_expr, Alert.severity)
+        ).all()
+        for idx, sev, count in rows:
+            i = int(idx)
+            if i < 0 or i >= guard:
+                continue
+            key = _bucket_start(aligned0 + timedelta(seconds=i * step_sql), step_sql)
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = {"bucket": to_iso(key), "count": 0, "by_severity": {}}
+                buckets[key] = bucket
+            c = int(count or 0)
+            bucket["count"] += c
+            bucket["by_severity"][sev] = bucket["by_severity"].get(sev, 0) + c
+        timeline = [buckets[k] for k in sorted(buckets.keys())]
+    except Exception:
+        db.rollback()
+        timeline = [buckets[k] for k in sorted(buckets.keys())]
 
     result = {
         "total": total,
@@ -1056,7 +1136,7 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
         "false_positive": fp_count,
         "new_24h": new_24h,
         "resolved_24h": resolved_24h,
-        "mttr_seconds": round(sum(resolution_seconds) / len(resolution_seconds), 1) if resolution_seconds else None,
+        "mttr_seconds": mttr_seconds,
         "timeline": timeline,
         "start": to_iso(start_dt),
         "end": to_iso(end_dt),
@@ -1091,8 +1171,26 @@ def _get_incident_or_404(db: Session, incident_id: int) -> Incident:
 
 
 def _next_incident_uid(db: Session, now: datetime) -> str:
+    """Allocate the next INC-YYYYMMDD-NNNN uid safely under concurrency.
+
+    Concurrent correlation rules (alert events + the scheduled sweep) used to
+    read the same MAX tail and then both insert, raising UniqueViolation on
+    ix_incidents_incident_uid.  On PostgreSQL a transaction-scoped advisory
+    lock serialises only the allocation→commit window for the same date
+    prefix; other writers are unaffected.  Non-PostgreSQL dialects (tests)
+    keep the plain MAX scan.
+    """
     now = ensure_utc(now) or utcnow()
     prefix = "INC-" + now.strftime("%Y%m%d") + "-"
+    try:
+        dialect = db.get_bind().dialect.name
+    except Exception:
+        dialect = ""
+    if dialect in ("postgresql", "postgres"):
+        try:
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "incident_uid:" + prefix})
+        except Exception:
+            pass
     rows = db.execute(
         select(Incident.incident_uid).where(Incident.incident_uid.like(prefix + "%"))
     ).scalars().all()

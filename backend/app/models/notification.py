@@ -93,6 +93,10 @@ class Broadcast(CreatedAtMixin, Base):
     __table_args__ = (
         Index("ix_broadcasts_created_at", "created_at"),
         Index("ix_broadcasts_status", "status"),
+        # Queue reads filter status IN (...) AND expires_at/scheduled_at; the
+        # composite index keeps the 4-15s polling cheap when stale pending
+        # rows exist (the on-read expiry drains them, this bounds the scan).
+        Index("ix_broadcasts_status_expires", "status", "expires_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

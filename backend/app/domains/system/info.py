@@ -5,6 +5,8 @@ import importlib
 import os
 import platform
 import socket
+import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -78,22 +80,68 @@ def _raw_capture_available() -> bool:
         return False
 
 
-def _offline_upgrade_available() -> bool:
+_PROBE_CACHE: dict[str, tuple[float, Any]] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_TTL_SECONDS = 30.0
+
+
+def _cached_probe(key: str, fn: Any, ttl: float = _PROBE_TTL_SECONDS) -> Any:
+    """Cache a slow system probe for a few seconds across /system/info calls.
+
+    offline_upgrade.get_status() shells out to ``systemctl is-active`` (3s
+    timeout) and scans upgrade job files; on a loaded host two of those took
+    several seconds inside every /system/info request and the frontend polls
+    it from multiple components.  Capability flags are not second-level data.
+    """
+    now = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        if hit is not None and hit[0] > now:
+            return hit[1]
     try:
+        value = fn()
+    except Exception:
+        value = None
+    # Cache only positive/structured results.  A negative feature probe is
+    # cheap to re-check (and frequently reflects a temporarily inactive unit
+    # or a monkeypatched test state), while the expensive case is the normal
+    # healthy host where the probe succeeds every /system/info call.
+    if value not in (None, False):
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[key] = (time.monotonic() + max(0.0, float(ttl)), value)
+    return value
+
+
+def clear_probe_cache() -> None:
+    """Reset cached /system/info probes (tests / settings changes)."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+
+
+def _offline_upgrade_available() -> bool:
+    def _probe() -> bool:
         from . import offline_upgrade
 
         return bool(offline_upgrade.get_status().get("supported"))
-    except Exception:
-        return False
+
+    return bool(_cached_probe("offline_upgrade", _probe))
 
 
 def _online_upgrade_available() -> bool:
-    try:
+    def _probe() -> bool:
         from . import online_upgrade
 
         return bool(online_upgrade.get_status().get("available"))
-    except Exception:
-        return False
+
+    return bool(_cached_probe("online_upgrade", _probe))
+
+
+def _raw_capture_cached() -> bool:
+    def _probe() -> bool:
+        return _raw_capture_available()
+
+    value = _cached_probe("raw_capture", _probe, ttl=15.0)
+    return bool(value) if value is not None else _raw_capture_available()
 
 
 def _local_ip_addresses() -> list[str]:
@@ -199,10 +247,18 @@ def _host_info() -> dict[str, Any]:
     return info
 
 
+def _host_info_cached() -> dict[str, Any]:
+    def _probe() -> dict[str, Any]:
+        return _host_info()
+
+    value = _cached_probe("host_info", _probe, ttl=10.0)
+    return dict(value) if isinstance(value, dict) else _host_info()
+
+
 def get_system_info(db: Session) -> dict[str, Any]:
     now = utcnow()
     linux = hostops.is_linux()
-    raw_available = _raw_capture_available()
+    raw_available = _raw_capture_cached()
     demo_mode = bool(settings.demo_mode)
     edition = str(getattr(settings, "edition", "standard") or "standard")
     real_capture = bool(raw_available and not demo_mode)
@@ -271,7 +327,7 @@ def get_system_info(db: Session) -> dict[str, Any]:
             "hostname": socket.gethostname(),
             "is_linux": linux,
         },
-        "host": _host_info(),
+        "host": _host_info_cached(),
         "features": features,
         "capabilities": capabilities,
         "limits": limits,
