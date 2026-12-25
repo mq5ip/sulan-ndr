@@ -754,12 +754,12 @@ def _effective_retention(db: Session, severity: float) -> dict[str, int]:
 def _emergency_release_pcaps(db: Session, target_percent: float) -> tuple[int, list[str]]:
     """Last-resort release of *referenced* raw PCAP binaries at critical disk usage.
 
-    At ``retention.disk_emergency_percent`` (default 90%) only unreferenced
-    PCAP files are reclaimed, so evidence stays intact.  When the disk reaches
-    the critical watermark (``_CRITICAL_PERCENT``, 95%) and retention has
-    nothing left to free, keeping every historical raw PCAP would fill the
-    filesystem (PostgreSQL then fails with ``No space left on device``).  In
-    that state we delete the oldest *live-capture* raw PCAP binaries
+    At ``retention.disk_emergency_percent`` (default 90%) unreferenced PCAP
+    files and age-based expired rows are reclaimed first, so evidence stays
+    intact.  When that watermark is still exceeded and retention has nothing
+    left to free, keeping every historical raw PCAP would fill the filesystem
+    (PostgreSQL then fails with ``No space left on device``).  In that state
+    we delete the oldest *live-capture* raw PCAP binaries
     (``source == "live"``; uploaded / extracted evidence slices are kept)
     regardless of alert/flow references and clear the now-dangling references
     (Alert.pcap_file_id / Flow.pcap_file_id / related_*); alert/incident rows,
@@ -930,10 +930,14 @@ def enforce_disk_guard(*, force: bool = False, dry_run: bool = False) -> dict[st
             result["actions"].append({"round": round_no + 1, "action": "pcap_last_resort", "count": deleted})
             _delete_paths(to_delete)
             continue
-        # 4. critical disk (>= 95%): release oldest raw PCAP binaries even when
-        #    referenced, clearing their references, to keep PostgreSQL alive.
+        # 4. emergency watermark reached with no safe reclaimable data left:
+        #    release oldest *live* raw PCAP binaries even when referenced,
+        #    clearing their references, and stop once usage <= target.  Without
+        #    this, referenced live PCAPs could fill the disk (PostgreSQL then
+        #    fails with ENOSPC) or leave the host stuck above the emergency
+        #    watermark with capture paused.
         cur_after = data_disk_usage()
-        if cur_after is not None and cur_after.get("percent", 0) >= _CRITICAL_PERCENT:
+        if cur_after is not None and cur_after.get("percent", 0) >= float(emergency):
             with session_scope() as db:
                 released, released_paths = _emergency_release_pcaps(db, float(target))
             if released:
