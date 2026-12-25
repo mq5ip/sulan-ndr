@@ -1,6 +1,7 @@
 import { api, apiFetch } from '@/api/client';
 import { downloadFile, uploadMultipart } from './download';
 import type { Rec } from './ai';
+import type { BatchDeleteResult } from '@/types/api';
 type Params = Record<string, string | number | boolean | null | undefined>;
 
 export const logsApi = {
@@ -9,6 +10,7 @@ export const logsApi = {
   createSource(body: Rec): Promise<Rec> { return api.post('/logs/sources', body); },
   updateSource(id: number, body: Rec): Promise<Rec> { return api.patch(`/logs/sources/${id}`, body); },
   deleteSource(id: number): Promise<void> { return api.delete(`/logs/sources/${id}`); },
+  batchDeleteSources(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/logs/sources/batch-delete', { ids }); },
   startSource(id: number): Promise<Rec> { return api.post(`/logs/sources/${id}/start`, {}); },
   stopSource(id: number): Promise<Rec> { return api.post(`/logs/sources/${id}/stop`, {}); },
   ingest(id: number, text: string): Promise<Rec> {

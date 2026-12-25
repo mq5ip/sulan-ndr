@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { BellRing, CheckCheck, Clock3, RefreshCw, ShieldAlert, Siren, XCircle } from 'lucide-react';
+import { BellRing, CheckCheck, Clock3, Download, RefreshCw, ShieldAlert, Siren, Trash2, XCircle } from 'lucide-react';
 import {
   Banner,
   Button,
@@ -21,7 +21,7 @@ import { PageHeader, SectionCard, SeverityBadge, StatCard, StatusPill } from '@/
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useDrawerParam } from '@/hooks/useUrlParam';
 import { useDebouncedValue, useListQuery } from '@/hooks/useListQuery';
-import { formatDateTime, formatRelativeTime, quickRangeToIso, type QuickRangeKey } from '@/lib/format';
+import { formatDateTime, formatNumber, formatRelativeTime, quickRangeToIso, type QuickRangeKey } from '@/lib/format';
 import { listQueryOptions } from '@/lib/queryOptions';
 import { errorMessage } from '@/api/client';
 import { alertsOpsApi } from '@/api/ops/alerts';
@@ -49,6 +49,49 @@ const ALERT_SORT_MAP: Record<string, string> = {
   confidence: 'confidence',
   hit_count: 'hit_count',
 };
+
+/** 告警类型中文映射（未收录的自定义类型原样显示） */
+export const ALERT_TYPE_LABELS: Record<string, string> = {
+  brute_force: '暴力破解',
+  web_attack: 'Web 攻击',
+  web_scan: 'Web 扫描',
+  sql_injection: 'SQL 注入',
+  sqli: 'SQL 注入',
+  xss: 'XSS 跨站脚本',
+  rce: '远程命令执行',
+  webfile: 'WebShell / 文件上传',
+  scan: '端口扫描',
+  port_scan: '端口扫描',
+  malware: '恶意软件',
+  trojan: '木马',
+  c2: '命令与控制',
+  exfil: '数据外泄',
+  ioc_match: '威胁情报命中',
+  anomaly: '异常行为',
+  ids_match: 'IDS 规则命中',
+  manual: '手工创建',
+  correlation: '关联分析',
+  dns_tunnel: 'DNS 隧道',
+  icmp_tunnel: 'ICMP 隧道',
+  tor: 'Tor 匿名流量',
+  tls_anomaly: 'TLS 异常',
+  dga: 'DGA 域名',
+};
+
+export function alertTypeLabel(value: string | null | undefined): string {
+  const key = String(value ?? '').trim();
+  if (!key) return '';
+  return ALERT_TYPE_LABELS[key] ?? key;
+}
+
+export function triggerRuleLabel(r: Pick<AlertRecord, 'rule_name' | 'rule_sid' | 'rule_id' | 'av_signature_id'>): string {
+  const parts: string[] = [];
+  if (r.rule_name) parts.push(String(r.rule_name));
+  if (r.rule_sid) parts.push(`SID ${r.rule_sid}`);
+  else if (r.rule_id != null && String(r.rule_id) !== '') parts.push(`规则 #${r.rule_id}`);
+  if (r.av_signature_id != null && r.av_signature_id !== '') parts.push(`特征 ${r.av_signature_id}`);
+  return parts.join(' · ');
+}
 
 const SEVERITY_FILTER_OPTIONS = [
   { value: '', label: '全部严重级' },
@@ -136,6 +179,10 @@ export default function AlertsPage() {
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
   const [bulkNote, setBulkNote] = useState('');
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
 
   const apiParams = useMemo(() => {
     const params: Record<string, string | number | boolean | null | undefined> = { ...LQ.query, ...buildAlertSearchParams(LQ.filters) };
@@ -231,11 +278,50 @@ export default function AlertsPage() {
     }
   };
 
+  const doExport = async (format: 'csv' | 'json') => {
+    setExporting(format);
+    try {
+      const name = await alertsOpsApi.exportAlerts(format, apiParams);
+      toast.success(`已导出告警明细：${name}`, { title: '导出成功' });
+    } catch (err) {
+      toast.error(errorMessage(err, '导出告警失败'));
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const confirmDeleteBatch = async () => {
+    const ids = Array.from(selected)
+      .map((s) => Number(s))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (ids.length === 0) {
+      setDeleteError('所选告警 ID 无效');
+      return;
+    }
+    setDeleteBusy(true);
+    setDeleteError(null);
+    try {
+      const res = await alertsOpsApi.batchRemove(ids);
+      const missing = res.missing_ids?.length ?? 0;
+      const deleted = res.deleted ?? 0;
+      const suffix = missing > 0 ? `，${missing} 条不存在` : '';
+      if (deleted > 0) toast.success(`已删除 ${deleted} 条告警${suffix}`);
+      else toast.warning(`未删除任何告警${suffix}`);
+      setDeleteOpen(false);
+      setSelected(new Set());
+      invalidate();
+    } catch (err) {
+      setDeleteError(errorMessage(err, '批量删除告警失败'));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const columns: DataTableColumn<AlertRecord>[] = [
     {
       id: 'severity',
-      header: '严重级',
-      width: '88px',
+      header: '严重等级',
+      width: '92px',
       accessor: 'severity',
       sortable: true,
       cell: (r) => <SeverityBadge severity={r.severity} size="sm" />,
@@ -248,7 +334,7 @@ export default function AlertsPage() {
           <Link
             to={`/alerts/${r.id}`}
             onClick={(e) => e.stopPropagation()}
-            className="tj-truncate block max-w-[420px] font-medium text-ink-1 hover:text-cyan-400"
+            className="tj-truncate block max-w-[360px] font-medium text-ink-1 hover:text-cyan-400"
             title={r.title}
           >
             {r.title}
@@ -257,25 +343,65 @@ export default function AlertsPage() {
             <span className="font-mono">{r.alert_uid}</span>
             {r.source ? <span>· {r.source}</span> : null}
             {r.engine ? <span>· {r.engine}</span> : null}
-            {r.rule_sid ? <span>· SID {r.rule_sid}</span> : null}
           </div>
         </div>
       ),
     },
     {
-      id: 'src',
-      header: '源 / 目的',
-      width: '210px',
+      id: 'alert_type',
+      header: '告警类型',
+      width: '118px',
       cell: (r) => (
-        <div className="space-y-0.5 font-mono text-caption">
-          <div className="tj-truncate text-ink-1" title={r.src_ip ?? undefined}>
-            {r.src_ip ? `${r.src_ip}${r.src_port != null ? `:${r.src_port}` : ''}` : <Dash />}
-          </div>
-          <div className="tj-truncate text-ink-3" title={r.dst_ip ?? undefined}>
-            {r.dst_ip ? `→ ${r.dst_ip}${r.dst_port != null ? `:${r.dst_port}` : ''}` : <Dash />}
-          </div>
-        </div>
+        <span className="tj-truncate block text-caption text-ink-2" title={r.alert_type ? `${alertTypeLabel(r.alert_type)}（${r.alert_type}）` : undefined}>
+          {r.alert_type ? alertTypeLabel(r.alert_type) : <Dash />}
+        </span>
       ),
+    },
+    {
+      id: 'confidence',
+      header: '告警置信度',
+      width: '104px',
+      align: 'right',
+      accessor: 'confidence',
+      sortable: true,
+      cell: (r) => (
+        <span className="tj-nums font-mono text-ink-2" title={r.confidence != null ? `${formatNumber(r.confidence)}%` : undefined}>
+          {r.confidence != null ? `${formatNumber(r.confidence)}%` : <Dash />}
+        </span>
+      ),
+    },
+    {
+      id: 'src_ip',
+      header: '源地址',
+      width: '158px',
+      cell: (r) => (
+        <span className="tj-truncate block font-mono text-caption text-ink-1" title={r.src_ip ? `${r.src_ip}${r.src_port != null ? `:${r.src_port}` : ''}` : undefined}>
+          {r.src_ip ? `${r.src_ip}${r.src_port != null ? `:${r.src_port}` : ''}` : <Dash />}
+        </span>
+      ),
+    },
+    {
+      id: 'dst_ip',
+      header: '目的地址',
+      width: '158px',
+      cell: (r) => (
+        <span className="tj-truncate block font-mono text-caption text-ink-1" title={r.dst_ip ? `${r.dst_ip}${r.dst_port != null ? `:${r.dst_port}` : ''}` : undefined}>
+          {r.dst_ip ? `${r.dst_ip}${r.dst_port != null ? `:${r.dst_port}` : ''}` : <Dash />}
+        </span>
+      ),
+    },
+    {
+      id: 'trigger_rule',
+      header: '触发规则',
+      width: '190px',
+      cell: (r) => {
+        const rule = triggerRuleLabel(r);
+        return (
+          <span className="tj-truncate block text-caption text-ink-2" title={rule || undefined}>
+            {rule || <Dash />}
+          </span>
+        );
+      },
     },
     {
       id: 'status',
@@ -339,7 +465,7 @@ export default function AlertsPage() {
       <PageHeader
         title="告警中心"
         icon={<Siren size={20} />}
-        description="多引擎告警统一收口：按严重级、状态、来源与时间筛选，支持批量确认、误报标记与升级为安全事件。"
+        description="多引擎告警统一收口：展示告警类型、严重等级、置信度、触发规则与源/目的地址明细，支持批量处置、批量删除与明细导出。"
         meta={
           <div className="flex flex-wrap items-center gap-2">
             <Tag tone="outline">GET /api/v1/alerts</Tag>
@@ -347,18 +473,44 @@ export default function AlertsPage() {
           </div>
         }
         actions={
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={<RefreshCw size={13} />}
-            loading={listQuery.isFetching}
-            onClick={() => {
-              void listQuery.refetch();
-              void statsQuery.refetch();
-            }}
-          >
-            刷新
-          </Button>
+          <>
+            <RoleButton
+              minRole="viewer"
+              variant="secondary"
+              size="sm"
+              icon={<Download size={13} />}
+              loading={exporting === 'csv'}
+              disabled={exporting != null}
+              onClick={() => void doExport('csv')}
+              data-testid="alerts-export-csv"
+            >
+              导出 CSV
+            </RoleButton>
+            <RoleButton
+              minRole="viewer"
+              variant="secondary"
+              size="sm"
+              icon={<Download size={13} />}
+              loading={exporting === 'json'}
+              disabled={exporting != null}
+              onClick={() => void doExport('json')}
+              data-testid="alerts-export-json"
+            >
+              导出 JSON
+            </RoleButton>
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<RefreshCw size={13} />}
+              loading={listQuery.isFetching}
+              onClick={() => {
+                void listQuery.refetch();
+                void statsQuery.refetch();
+              }}
+            >
+              刷新
+            </Button>
+          </>
         }
       />
 
@@ -528,6 +680,21 @@ export default function AlertsPage() {
           <RoleButton minRole="analyst" size="sm" variant="ghost" disabled={selected.size === 0} onClick={() => openBulk('close')}>
             关闭
           </RoleButton>
+          <RoleButton
+            minRole="admin"
+            size="sm"
+            variant="outline-danger"
+            icon={<Trash2 size={13} />}
+            disabled={selected.size === 0}
+            deniedTip="批量删除告警需要管理员权限"
+            onClick={() => {
+              setDeleteError(null);
+              setDeleteOpen(true);
+            }}
+            data-testid="alerts-batch-delete"
+          >
+            批量删除
+          </RoleButton>
           {selected.size > 0 ? (
             <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
               取消选择
@@ -625,6 +792,24 @@ export default function AlertsPage() {
             <p className="text-caption text-ink-3">批量处置将逐条校验权限与状态，失败项会在结果中返回；该操作会写入审计日志。</p>
           </div>
         ) : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={deleteOpen}
+        onOpenChange={(o) => {
+          if (!o && !deleteBusy) setDeleteOpen(false);
+        }}
+        title={`批量删除告警（${selected.size} 条）？`}
+        target={`告警 ID：${Array.from(selected).slice(0, 12).join('、')}${selected.size > 12 ? ` 等 ${selected.size} 条` : ''}`}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={deleteBusy}
+        error={deleteError}
+        onConfirm={() => void confirmDeleteBatch()}
+      >
+        <p className="text-body text-ink-2">
+          删除后不可恢复；已关联事件中的所选告警会被解除关联并重新计算事件统计。该操作写入审计日志（alert.batch_delete），需要管理员权限。
+        </p>
       </ConfirmDialog>
     </div>
   );

@@ -20,6 +20,7 @@ from app.core.db import get_db
 from app.core.deps import require_admin, require_role
 from app.core.errors import AppError, NotFoundError, ValidationAppError
 from app.core.pagination import PageParams, paginate
+from app.core.schemas import BatchDeleteIn
 from app.core.settings_service import get_setting, get_settings_items, update_settings
 from app.core.time import ensure_utc, to_iso, utcnow
 from app.core.version import get_version_info
@@ -262,6 +263,29 @@ def geoip_record_delete(
     )
     db.commit()
     return Response(status_code=http_status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/geoip/records/batch-delete", summary="批量删除 GeoIP 记录")
+def geoip_records_batch_delete(
+    body: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    result = geoip.batch_delete_records(db, list(body.ids))
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="system.geoip.batch_delete",
+        resource_type="geoip_record",
+        resource_id=None,
+        outcome="success",
+        status_code=200,
+        detail={"deleted": result["deleted"], "deleted_ids": result["deleted_ids"][:100], "missing_ids": result["missing_ids"]},
+    )
+    db.commit()
+    return result
 
 
 @router.post("/geoip/import", summary="导入 GeoIP 记录（CSV/JSON）")

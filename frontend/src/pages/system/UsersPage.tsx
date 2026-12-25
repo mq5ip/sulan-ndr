@@ -3,7 +3,7 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { KeyRound, LockKeyhole, Pencil, Plus, RefreshCw, ShieldCheck, ShieldOff, Trash2, UserPlus, Users } from 'lucide-react';
 import {
-  Banner, Button, CodeBlock, CopyButton, DataTable, Field, Input, Modal, Select, Switch, Tag, Tabs, TabsContent, TabsList, TabsTrigger,
+  Banner, Button, CodeBlock, ConfirmDialog, CopyButton, DataTable, Field, Input, Modal, Select, Switch, Tag, Tabs, TabsContent, TabsList, TabsTrigger,
   type DataTableColumn,
 } from '@/components/ui';
 import { PageHeader, SectionCard, StatCard } from '@/components/domain';
@@ -11,6 +11,8 @@ import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useTabParam } from '@/hooks/useUrlParam';
 import { useListQuery } from '@/hooks/useListQuery';
 import { FilterSearchInput, OpsErrorBanner, RoleButton, Dash, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { usersApi } from '@/api/ops/users';
 import { errorMessage } from '@/api/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
@@ -68,6 +70,11 @@ export default function UsersPage() {
   const [form, setForm] = useState({ username: '', password: '', role: 'analyst' as Role, display_name: '', email: '', is_active: true, must_change_password: true });
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<UserRow | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => usersApi.batchRemove(ids),
+    onDeleted: () => void qc.invalidateQueries({ queryKey: ['ops', 'users'] }),
+    entityLabel: '用户',
+  });
   const [reset2faTarget, setReset2faTarget] = useState<UserRow | null>(null);
 
   const openCreate = () => {
@@ -273,8 +280,18 @@ export default function UsersPage() {
                 <RoleButton minRole="admin" size="sm" icon={<UserPlus size={14} />} onClick={openCreate}>新建用户</RoleButton>
               </div>
             </div>
+            <BatchDeleteBar
+              count={batch.count}
+              entityLabel="用户"
+              minRole="admin"
+              busy={batch.busy}
+              deniedTip="批量停用用户需要管理员权限"
+              onDelete={batch.ask}
+              onClear={batch.clear}
+            />
             <DataTable
               columns={userColumns} data={users} rowKey={(u) => String(u.id)}
+              selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
               loading={usersQuery.isLoading} error={usersQuery.error ? errorMessage(usersQuery.error, '加载失败') : null} onRetry={() => void usersQuery.refetch()}
               emptyTitle="暂无用户" emptyDescription="调整筛选条件，或新建一个账号。"
               serverPagination={{ page: list.page, pageSize: list.pageSize, total: usersTotal, onPageChange: list.setPage, onPageSizeChange: list.setPageSize }}
@@ -445,6 +462,23 @@ export default function UsersPage() {
           </div>
         ) : null}
       </Modal>
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量停用用户（${batch.count} 个）？`}
+        target={batch.ids.length > 0 ? `用户 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认停用"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">
+          所选用户会被停用并撤销其全部会话与 API 令牌（不可登录）；当前登录账号与最后一个启用的管理员会自动跳过。该操作写入审计日志（user.batch_delete）。
+        </p>
+      </ConfirmDialog>
     </div>
   );
 }

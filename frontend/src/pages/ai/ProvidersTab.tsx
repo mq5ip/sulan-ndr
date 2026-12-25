@@ -7,6 +7,8 @@ import {
 } from '@/components/ui';
 import { SectionCard, StatCard } from '@/components/domain';
 import { Dash, OpsErrorBanner, RoleButton } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { aiApi, type Rec } from '@/api/ops/ai';
 import { errorMessage } from '@/api/client';
 import { useListQuery } from '@/hooks/useListQuery';
@@ -49,6 +51,11 @@ export default function ProvidersTab({ status, statusLoading, onRefreshStatus }:
   const [form, setForm] = useState<ProviderForm>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Rec | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => aiApi.batchDeleteProviders(ids),
+    onDeleted: () => invalidate(),
+    entityLabel: 'AI 服务商',
+  });
   const [testResult, setTestResult] = useState<{ id: number; name: string; ok: boolean; status: string; message: string; latency_ms?: number } | null>(null);
 
   const invalidate = () => {
@@ -213,8 +220,18 @@ export default function ProvidersTab({ status, statusLoading, onRefreshStatus }:
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新增服务商</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar
+          count={batch.count}
+          entityLabel="AI 服务商"
+          minRole="admin"
+          busy={batch.busy}
+          deniedTip="批量删除 AI 服务商需要管理员权限"
+          onDelete={batch.ask}
+          onClear={batch.clear}
+        />
         <DataTable
           columns={columns} data={items} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={query.isLoading} error={query.error ? errorMessage(query.error, '加载失败') : null} onRetry={() => void query.refetch()}
           emptyTitle="尚未配置 AI 服务商" emptyDescription="未配置时，AI 助手、研判与报告将由本地规则引擎降级生成。管理员可新增 OpenAI 兼容服务或本地引擎。"
           emptyAction={<RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新增服务商</RoleButton>}
@@ -290,6 +307,22 @@ export default function ProvidersTab({ status, statusLoading, onRefreshStatus }:
         impact={<ul className="list-disc space-y-1 pl-4 text-small"><li>将删除该服务商的地址、密钥与参数配置</li><li>若其为默认服务商，系统会自动切换到其他可用服务商或本地降级引擎</li><li>历史会话与洞察记录保留</li></ul>}
         confirmLabel="删除服务商" loading={deleteMut.isPending} onConfirm={() => { if (deleteTarget) deleteMut.mutate(deleteTarget); }}
       />
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除 AI 服务商（${batch.count} 个）？`}
+        target={batch.ids.length > 0 ? `服务商 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">删除后不可恢复；若删除默认服务商，系统会自动把下一个启用的服务商设为默认。该操作写入审计日志（ai.provider.batch_delete）。</p>
+      </ConfirmDialog>
     </div>
   );
 }

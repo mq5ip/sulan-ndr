@@ -448,6 +448,26 @@ def test_broadcast_queue_ordering_and_filtering(client, viewer_headers, analyst_
     assert client.get(B + "/queue", headers=viewer_headers).status_code == 200
 
 
+def test_auto_broadcast_chinese_sanitizes_emoji_and_english_tags(db_session):
+    from app.domains.notifications.service import SEVERITY_ZH, sanitize_speech_text
+
+    assert SEVERITY_ZH["critical"] == "严重" and SEVERITY_ZH["high"] == "高危"
+    assert sanitize_speech_text("[IDS] 🚨 SSH 暴力破解 🔥") == "SSH 暴力破解"
+    assert sanitize_speech_text("【AV】恶意文件 **木马** ✅") == "恶意文件 木马"
+    assert sanitize_speech_text("⚠️ 高风险告警 ❗") == "高风险告警"
+    db = SessionLocal()
+    try:
+        alert = _make_alert(db, severity="critical", title="[IDS] 🚨 勒索软件外联 🔥", src_ip="198.51.100.7", dst_ip="203.0.113.10")
+        b = nsvc.maybe_auto_broadcast(db, "alert.created", {"id": alert.id})
+        assert b is not None
+        assert b.text == "发现严重告警：勒索软件外联，来源地址 198.51.100.7，目的地址 203.0.113.10"
+        assert b.tts_text == b.text
+        assert "critical" not in b.text.lower() and "🚨" not in b.text and "[" not in b.text
+        assert b.tts_text and all(ord(ch) < 0x1F000 for ch in b.tts_text)
+    finally:
+        db.close()
+
+
 def test_auto_broadcast_on_alert_and_incident_events(client, db_session):
     created_ev = _collect("broadcast.created")
     db = SessionLocal()
@@ -468,7 +488,7 @@ def test_auto_broadcast_on_alert_and_incident_events(client, db_session):
         assert b.source == "auto:alert.created" and b.broadcast_type == "alert"
         assert b.priority == "urgent" and b.status == "pending" and b.ref_type == "alert" and b.ref_id == str(a_crit.id)
         assert b.mode == "tts" and b.tts_text == b.text and b.template == "auto" and b.created_by is None
-        assert b.text == "发现critical级告警：勒索软件外联，源198.51.100.7，目的203.0.113.10"
+        assert b.text == "发现严重告警：勒索软件外联，来源地址 198.51.100.7，目的地址 203.0.113.10"
         crit_id = b.id
     finally:
         db.close()
@@ -504,13 +524,13 @@ def test_auto_broadcast_on_alert_and_incident_events(client, db_session):
         assert set(by_ref) == {("alert", str(a_crit.id)), ("alert", str(a_high.id)), ("incident", str(i_high.id)), ("incident", str(i_crit.id))}
         hb = by_ref[("alert", str(a_high.id))]
         assert hb.source == "auto:alert.created" and hb.broadcast_type == "alert" and hb.priority == "high"
-        assert hb.text == "发现high级告警：SSH 暴力破解，源198.51.100.8，目的203.0.113.11"
+        assert hb.text == "发现高危告警：SSH 暴力破解，来源地址 198.51.100.8，目的地址 203.0.113.11"
         ih = by_ref[("incident", str(i_high.id))]
         assert ih.source == "auto:incident.created" and ih.broadcast_type == "incident" and ih.priority == "high"
-        assert ih.text == "发现high级安全事件：横向移动，源198.51.100.9，目的10.0.0.5"
+        assert ih.text == "发现高危安全事件：横向移动，来源地址 198.51.100.9，目的地址 10.0.0.5"
         ic = by_ref[("incident", str(i_crit.id))]
         assert ic.priority == "urgent" and ic.broadcast_type == "incident"
-        assert ic.text == "发现critical级安全事件：数据外泄，源198.51.100.9，目的10.0.0.5"
+        assert ic.text == "发现严重安全事件：数据外泄，来源地址 198.51.100.9，目的地址 10.0.0.5"
         assert all(x.created_by is None and x.template == "auto" for x in rows)
     finally:
         db.close()
@@ -607,7 +627,7 @@ def test_broadcast_quiet_hours_and_tts_setting(client, analyst_headers, viewer_h
     try:
         auto = db.scalars(select(Broadcast).where(Broadcast.ref_type == "alert", Broadcast.ref_id == str(a_text.id))).one()
         assert auto.mode == "text" and auto.tts_text is None and auto.status == "pending"
-        assert auto.text == "发现high级告警：纯文本播报，源198.51.100.7，目的203.0.113.10"
+        assert auto.text == "发现高危告警：纯文本播报，来源地址 198.51.100.7，目的地址 203.0.113.10"
     finally:
         db.close()
     # manual broadcasts keep explicit mode regardless of tts setting

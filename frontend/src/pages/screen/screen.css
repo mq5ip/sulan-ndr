@@ -556,10 +556,10 @@ html[data-reduce-motion='true'] .tj-geo-view-btn { transition: none; }
   from { stroke-dashoffset: 0; }
   to { stroke-dashoffset: -60; }
 }
-.tj-geo-attack-ring { animation: tj-geo-attack-ring 1.4s ease-out infinite; }
+.tj-geo-attack-ring { animation: tj-geo-attack-ring 1.6s ease-out infinite; transform-box: fill-box; transform-origin: center; }
 @keyframes tj-geo-attack-ring {
-  0% { opacity: 0.6; }
-  100% { opacity: 0; }
+  0% { opacity: 0.6; transform: scale(0.55); }
+  100% { opacity: 0; transform: scale(3.2); }
 }
 .tj-geo-flow-spark { filter: drop-shadow(0 0 3px currentColor); pointer-events: none; }
 .tj-geo-map[data-rotating='on'] { cursor: grab; }

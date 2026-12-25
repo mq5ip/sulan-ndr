@@ -498,6 +498,42 @@ def delete_insight(db: Session, ins: AiInsight, *, user: Any, request: Any = Non
     )
 
 
+def batch_delete_insights(db: Session, insight_ids: list[int], *, user: Any, request: Any = None) -> dict[str, Any]:
+    """Delete multiple AI insights in one transaction."""
+    ids: list[int] = []
+    for raw in insight_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    rows = {r.id: r for r in db.scalars(select(AiInsight).where(AiInsight.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for iid in ids:
+        ins = rows.get(iid)
+        if ins is None:
+            missing_ids.append(iid)
+            continue
+        db.delete(ins)
+        deleted_ids.append(iid)
+    db.flush()
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="ai.insight.batch_delete",
+        resource_type="ai_insight",
+        resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 def list_insights(
     db: Session,
     *,

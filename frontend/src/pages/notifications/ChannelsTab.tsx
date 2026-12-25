@@ -7,6 +7,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, OpsErrorBanner, RoleButton, Dash } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { notificationsApi } from '@/api/ops/notifications';
 import { errorMessage } from '@/api/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
@@ -103,6 +105,11 @@ export function ChannelsTab() {
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
   const [testResult, setTestResult] = useState<{ id: number; name: string; data: Record<string, any> } | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => notificationsApi.batchDeleteChannels(ids),
+    onDeleted: () => { void qc.invalidateQueries({ queryKey: ['ops', 'notifications'] }); },
+    entityLabel: '通知渠道',
+  });
 
   const openCreate = () => { setForm(EMPTY); setFormError(null); setModal({ mode: 'create' }); };
   const openEdit = (row: Record<string, any>) => { setForm(formFromChannel(row)); setFormError(null); setModal({ mode: 'edit', row }); };
@@ -179,7 +186,9 @@ export function ChannelsTab() {
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新建渠道</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="通知渠道" minRole="admin" busy={batch.busy} deniedTip="批量删除通知渠道需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading} error={listQuery.error ? errorMessage(listQuery.error, '加载失败') : null} onRetry={() => void listQuery.refetch()}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           emptyTitle="尚未配置通知渠道" emptyDescription="添加企业微信、飞书、钉钉机器人、Webhook 或邮件渠道，把告警与事件推送给值守团队。" emptyAction={<RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新建渠道</RoleButton>}
           serverPagination={{ page, pageSize, total, onPageChange: setPage, onPageSizeChange: (s) => { setPageSize(s); setPage(1); } }}
         />
@@ -262,6 +271,11 @@ export function ChannelsTab() {
       <Modal open={deleteTarget !== null} onOpenChange={(o) => { if (!o) setDeleteTarget(null); }} title="删除通知渠道" description="删除渠道后引用该渠道的路由将失效，历史投递记录保留。" size="sm"
         footer={<><Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button><Button variant="danger" loading={deleteMut.isPending} onClick={() => deleteTarget && deleteMut.mutate(deleteTarget)}>确认删除</Button></>}>
         {deleteTarget ? <p className="text-body text-ink-2">确定删除渠道 <span className="font-medium text-ink-1">{String(deleteTarget.name)}</span> 吗？</p> : null}
+      </Modal>
+      <Modal open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }} title={`批量删除 ${batch.count} 个通知渠道？`} description="删除渠道后引用该渠道的路由将一并删除或失效，历史投递记录保留。" size="sm"
+        footer={<><Button variant="ghost" onClick={batch.cancel} disabled={batch.busy}>取消</Button><Button variant="danger" loading={batch.busy} onClick={() => void batch.confirm()}>确认删除 {batch.count} 个</Button></>}>
+        {batch.error ? <Banner tone="danger">{batch.error}</Banner> : null}
+        <p className="text-body text-ink-2">已选 <span className="font-mono font-medium text-ink-1">{batch.count}</span> 个通知渠道。</p>
       </Modal>
       <Dash />
     </div>

@@ -20,6 +20,7 @@ import {
 import {
   Banner,
   Button,
+  Checkbox,
   ConfirmDialog,
   EmptyState,
   Field,
@@ -33,6 +34,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { Dash, FilterSearchInput, OpsErrorBanner, TagList, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { useDebouncedValue, useListQuery } from '@/hooks/useListQuery';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
 import { ApiError, errorMessage } from '@/api/client';
@@ -459,6 +462,8 @@ interface FeedCardProps {
   onEdit: (source: IocSource) => void;
   onDelete: (source: IocSource) => void;
   onViewIocs: () => void;
+  selected?: boolean;
+  onSelect?: (source: IocSource, checked: boolean) => void;
 }
 
 function FeedCard({
@@ -478,6 +483,8 @@ function FeedCard({
   onEdit,
   onDelete,
   onViewIocs,
+  selected = false,
+  onSelect,
 }: FeedCardProps) {
   const builtin = isBuiltinSource(source);
   const title = sourceTitle(source, index);
@@ -505,7 +512,13 @@ function FeedCard({
       className="rounded-md border border-line-1 bg-bg-1 p-3 transition-colors hover:border-line-2"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-[420px]">
+        <div className="flex min-w-0 flex-1 basis-[420px] items-start gap-2.5">
+          {onSelect ? (
+            <span className="mt-0.5 inline-flex h-5 items-center" onClick={(e) => e.stopPropagation()}>
+              <Checkbox checked={selected} disabled={builtin} onCheckedChange={(v) => onSelect(source, v === true)} aria-label={`选择订阅源 ${title}`} />
+            </span>
+          ) : null}
+          <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
             {builtin ? (
               <Tag tone="cyan" icon={<ShieldCheck size={11} aria-hidden />}>
@@ -577,6 +590,7 @@ function FeedCard({
                 ) : null}
               </div>
             ) : null}
+          </div>
           </div>
         </div>
 
@@ -833,6 +847,11 @@ export function IocFeedsTab() {
   const [syncAllResult, setSyncAllResult] = useState<IocSourceSyncAllResult | null>(null);
   const [pageActionError, setPageActionError] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<number, string>>({});
+  const batch = useBatchDelete({
+    remove: (ids) => intelApi.batchDeleteIocSources(ids),
+    onDeleted: () => void invalidateSources(),
+    entityLabel: 'IOC 订阅源',
+  });
   const [tests, setTests] = useState<Record<number, IocSourceTestResult>>({});
   const [syncs, setSyncs] = useState<Record<number, IocSourceSyncResult>>({});
 
@@ -1237,6 +1256,16 @@ export function IocFeedsTab() {
             }
           />
         ) : (
+          <>
+          <BatchDeleteBar
+            count={batch.count}
+            entityLabel="IOC 订阅源"
+            minRole="admin"
+            busy={batch.busy}
+            deniedTip="批量删除 IOC 订阅源需要管理员权限"
+            onDelete={batch.ask}
+            onClear={batch.clear}
+          />
           <div className="flex flex-col gap-3 p-3">
             {items.map((source, index) => (
               <FeedCard
@@ -1260,9 +1289,16 @@ export function IocFeedsTab() {
                   setDeleteTarget(s);
                 }}
                 onViewIocs={goIocs}
+                selected={batch.selected.has(String(source.id))}
+                onSelect={(s, checked) => batch.setSelected((prev) => {
+                  const next = new Set(prev);
+                  if (checked) next.add(String(s.id)); else next.delete(String(s.id));
+                  return next;
+                })}
               />
             ))}
           </div>
+          </>
         )}
       </SectionCard>
 
@@ -1301,6 +1337,22 @@ export function IocFeedsTab() {
         error={deleteError}
         onConfirm={() => void doDelete()}
       />
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除 IOC 订阅源（${batch.count} 个）？`}
+        target={batch.ids.length > 0 ? `订阅源 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">内置订阅源会自动跳过，仅删除自定义订阅源；已入库的 IOC 保留。该操作写入审计日志（intel.ioc_source.batch_delete）。</p>
+      </ConfirmDialog>
     </div>
   );
 }

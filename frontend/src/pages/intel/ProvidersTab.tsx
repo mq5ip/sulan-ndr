@@ -5,6 +5,8 @@ import { FlaskConical, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-
 import { Banner, Button, Checkbox, ConfirmDialog, DataTable, Field, Input, Modal, Select, Switch, Tag, type DataTableColumn } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { Dash, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
 import { ApiError, errorMessage } from '@/api/client';
 import { intelApi } from '@/api/ops/intel';
@@ -217,6 +219,11 @@ export function ProvidersTab() {
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<IntelProvider | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<IntelProvider | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => intelApi.batchDeleteProviders(ids),
+    onDeleted: () => invalidate(),
+    entityLabel: '情报源',
+  });
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<number | null>(null);
@@ -416,10 +423,22 @@ export function ProvidersTab() {
             <OpsErrorBanner error={providersQuery.error} fallback="情报源配置加载失败" onRetry={() => void providersQuery.refetch()} />
           </div>
         ) : (
+          <>
+          <BatchDeleteBar
+            count={batch.count}
+            entityLabel="情报源"
+            minRole="admin"
+            busy={batch.busy}
+            deniedTip="批量删除情报源需要管理员权限"
+            onDelete={batch.ask}
+            onClear={batch.clear}
+          />
           <DataTable<IntelProvider>
             columns={columns}
             data={providers}
             rowKey={(r) => String(r.id)}
+            selectedKeys={batch.selected}
+            onSelectionChange={batch.setSelected}
             loading={providersQuery.isLoading}
             bare
             pageSizes={[10, 20, 50]}
@@ -442,6 +461,7 @@ export function ProvidersTab() {
               ) : undefined
             }
           />
+          </>
         )}
       </SectionCard>
 
@@ -472,6 +492,22 @@ export function ProvidersTab() {
           </ul>
         }
       />
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除情报源（${batch.count} 个）？`}
+        target={batch.ids.length > 0 ? `情报源 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">删除后不可恢复；对应缓存与 API Key 会一并清理，历史查询记录保留。该操作写入审计日志（intel.provider.batch_delete）。</p>
+      </ConfirmDialog>
       {!isAdmin && providersQuery.isSuccess && providers.length === 0 ? <Dash /> : null}
     </div>
   );

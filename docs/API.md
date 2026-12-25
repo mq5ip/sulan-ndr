@@ -319,6 +319,7 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 | DELETE | `/detection/ids-rules/{id}` | analyst+ | 仅自定义规则 → 204；内置 → 409（可 PATCH enabled=false）。 |
 | POST | `/detection/ids-rules/import` | analyst+ | `{rules:[{...字段同 POST，不含 sid 或 sid 可空}], mode:"skip"|"upsert" (默认 skip), dry_run? (默认 false)}` → 200 `{total, created, updated, skipped, failed, errors:[{index, field?, message}], dry_run}`。逐条校验，不因单条失败而整体失败；每批 ≤ 2000 条（超出 413/422 按 VALIDATION_ERROR）。导入规则 `is_builtin=false, source="custom"`。 |
 | GET | `/detection/ids-rules/export` | viewer+ | `format=json`（默认）→ `{items:[IdsRule...]}` 内容（`Content-Type: application/json`，不强制附件）。过滤同列表。 |
+| POST | `/detection/ids-rules/batch-delete` | analyst+ | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids, skipped}`；内置规则 `skipped`（`builtin_immutable`），仅删自定义规则，写审计。 |
 
 **`match` 作用域**（JSON 对象，可选）：`{app_protocol?: string[] (如 ["http"]), direction?:"request"|"response"|"both", methods?: string[], path?: string (子串), host?: string, status_codes?: int[], content_types?: string[], user_agents?: string[], headers?: {name: value}, dst_ports?: int[], src_ports?: int[], dns_qtypes?: string[], file_types?: string[], flow_direction?: "internal"|"inbound"|"outbound"|"lateral"}`。字段可省略；空对象/缺省表示适用于该 `protocol` 的全部解析内容。未知键 → 422。
 
@@ -337,6 +338,7 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 | DELETE | `/detection/av-signatures/{id}` | analyst+ | 仅自定义 → 204；内置 409。 |
 | POST | `/detection/av-signatures/import` | analyst+ | 同 IDS import 语义：`{rules:[...], mode, dry_run}` → `{total, created, updated, skipped, failed, errors, dry_run}`，≤2000 条。 |
 | GET | `/detection/av-signatures/export` | viewer+ | `format=json` → `{items:[...]}`。 |
+| POST | `/detection/av-signatures/batch-delete` | analyst+ | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids, skipped}`；内置特征跳过，写审计。 |
 | POST | `/detection/files/{file_id}/scan` | analyst+ | 对还原文件执行 AV 扫描（静态，不执行样本）。200 `{file_id, filename, sha256, verdict:"clean"|"malicious"|"suspicious"|"unknown", av_verdict, matched:[{signature_id, name, malware_family, severity, match_type, evidence}], alerts_created:[{id, alert_title?}]或 count?, scanned_at}`。命中则更新 `recovered_files.av_verdict/av_signature/malware_family`，生成/更新 Alert（`source="av", engine="av", av_signature_id, alert_type="malware", dedup_key="av:{signature_id}:{file_sha256}"`）。文件记录不存在 404；磁盘缺失 409 `FILE_UNAVAILABLE`。 |
 | POST | `/detection/rescan` | analyst+ | `{scope:"all"|"unscanned"|"since", since?, limit? (默认 500，最大 5000), file_ids?: int[]}` → 200 `{scanned, alerts_created, updated, skipped, failed, duration_ms}`。仅静态扫描。 |
 
@@ -355,6 +357,7 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 | DELETE | `/detection/app-signatures/{id}` | analyst+ | 自定义 → 204；内置 → 409 `details.reason=builtin_immutable`（可 PATCH `enabled=false`）；审计 `detection.app_signature.delete`。 |
 | POST | `/detection/app-signatures/import` | analyst+ | `{rules:[{AppSignature 可写字段...}], mode:"skip"|"upsert"（默认 skip）, dry_run?: bool}`，每批 ≤2000 条 → 200 `{total, created, updated, skipped, failed, errors:[{index, field?, message}], dry_run}`。逐条校验，不因单条失败中止整批；新 `app_id` 自动分配并创建自定义特征；已有自定义按 skip 跳过或 upsert 更新（内容变化 `version+1`）；命中已有内置 `app_id` → 该条失败，内置不允许通过导入覆盖；`dry_run=true` 不写库。非 dry-run 写审计 `detection.app_signature.import`。 |
 | GET | `/detection/app-signatures/export` | viewer+ | `format=json`（仅支持）→ `{items:[AppSignature...], total}`；过滤参数同列表；这是检测规则的 JSON 导出，离线特征包格式见 §5.3。 |
+| POST | `/detection/app-signatures/batch-delete` | analyst+ | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids, skipped}`；内置特征跳过，写审计。 |
 
 **`match` 条件**（对象，至少一个非端口条件）：`{protocols?: string[], http_hosts?: string[], http_host_suffixes?: string[], http_user_agent_contains?: string[], http_server_contains?: string[], tls_sni?: string[], tls_sni_suffixes?: string[], tls_ja3?: string[], dns_domains?: string[], dns_suffixes?: string[], dst_ports?: int[]}`。未知键 → 422。同一键的数组为 OR，不同键之间为 AND；所有条件针对**已采集的流量元数据**（不是包载荷）。
 
@@ -531,6 +534,7 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 | GET | `/intel/ioc-sources/{source_id}` | viewer+ | 详情；不存在 404。 |
 | PATCH | `/intel/ioc-sources/{source_id}` | admin | 请求体仅允许 `IocSource` 可写字段（未知字段 422）；空对象原样返回。**内置源**出现 `url/format/kind/builtin_key` 任一字段 → 409 `BUILTIN_SOURCE`（`details.reason="builtin_source", field`）；仅允许改 `enabled/auto_sync/interval_minutes/threat_*/confidence/tlp/tags/name/description/parser_config` 等运营字段。修改 `url/enabled/auto_sync/interval_minutes` 会重置 `next_due_at=null`，修改 `url` 同时清空 `etag/last_modified`。审计 `intel.ioc_source.update`。 |
 | DELETE | `/intel/ioc-sources/{source_id}` | admin | 自定义源 204（**不删除**已入库的 IOC）；内置源 → 409 `BUILTIN_SOURCE`。审计 `intel.ioc_source.delete`。 |
+| POST | `/intel/ioc-sources/batch-delete` | admin | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids, skipped}`；内置订阅源跳过，写审计。 |
 | POST | `/intel/ioc-sources/{source_id}/test` | admin | **只读探测**：真实 GET 并解析，不写 IOC、不修改源状态/时间/ETag，仅写审计 `intel.ioc_source.test`。→ 200 `{ok, status:"ok"|"failed", source_id, name, http_status, bytes, parsed, invalid_lines, banned_lines, comments, duplicates, duration_ms, checked_at, message, error_code?, details?}`；`ok=true` 仅当 HTTP 200 且解析 ≥1 条有效 IOC；网络/SSRF/解析失败返回 200 + `ok=false`，不抛 5xx。探测不带条件请求头，304 视为失败（`not_modified`）。 |
 | POST | `/intel/ioc-sources/{source_id}/sync` | admin | 立即同步指定源（不要求 enabled）。并发同源同步 → 409 `SYNC_IN_PROGRESS`（`details.reason="sync_in_progress", source_id`）。→ 200 同同步结果 `{ok, status:"success"|"failed", source_id, name, http_status, not_modified, bytes, parsed, created, updated, reactivated, deactivated, conflicts, invalid_lines, banned_lines, comments, duplicates, duration_ms, error_code?, error?, warning?}`；远程/解析/超限失败不抛 5xx，返回 `ok=false` 并记录 `last_sync_status="failed"`。审计 `intel.ioc_source.sync`（success/failure）。 |
 
@@ -794,7 +798,7 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 ### 12.1 告警
 
-**Alert 字段**：`{id, alert_uid, title, description, severity, confidence, status, source, engine, alert_type, rule_id, rule_sid, av_signature_id, mitre_tactic, mitre_technique, kill_chain_phase, src_ip, src_port, dst_ip, dst_port, protocol, app_protocol, asset_id, incident_id, flow_id, dns_record_id, tls_session_id, file_id, pcap_file_id, ioc_id, probe_id, dedup_key, hit_count, first_seen, last_seen, evidence, tags, false_positive, acknowledged_by, acknowledged_at, resolved_by, resolved_at, assignee_id, note, created_at, updated_at}`。`severity` ∈ `critical|high|medium|low|info`；`status` ∈ `new|acknowledged|investigating|resolved|closed|false_positive`（与 enums.AlertStatus 一致）。`alert_uid` 形如 `ALT-20261214-000123` 或 uuid 短码（全局唯一）。`rule_id` 是字符串（可为 IDS 数字 id 的十进制字符串或探针不透明 id；t31 起模型列为 String(64)）；`q` 对 `rule_id` 的 ILIKE 也按文本比较。
+**Alert 字段**：`{id, alert_uid, title, description, severity, confidence, status, source, engine, alert_type, rule_id, rule_sid, av_signature_id, mitre_tactic, mitre_technique, kill_chain_phase, src_ip, src_port, dst_ip, dst_port, protocol, app_protocol, asset_id, incident_id, flow_id, dns_record_id, tls_session_id, file_id, pcap_file_id, ioc_id, probe_id, dedup_key, hit_count, first_seen, last_seen, evidence, tags, false_positive, acknowledged_by, acknowledged_at, resolved_by, resolved_at, assignee_id, note, created_at, updated_at}`。`severity` ∈ `critical|high|medium|low|info`；`status` ∈ `new|acknowledged|investigating|resolved|closed|false_positive`（与 enums.AlertStatus 一致）。列表/详情项新增 `rule_name`（从告警 `evidence` 的 `rule_name/signature_name/...` 提取的触发规则名称，可空）。`alert_uid` 形如 `ALT-20261214-000123` 或 uuid 短码（全局唯一）。`rule_id` 是字符串（可为 IDS 数字 id 的十进制字符串或探针不透明 id；t31 起模型列为 String(64)）；`q` 对 `rule_id` 的 ILIKE 也按文本比较。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
@@ -806,8 +810,12 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 | POST | `/alerts/{id}/escalate` | analyst+ | `{title?, summary?, severity?, incident_id?, note?}` → 201（新建事件）或 200（加入已有事件）`{alert, incident, incident_created: bool}`。已有 `incident_id` 且无 `incident_id` 指定 → 409 `details.reason="already_escalated", existing_incident_id`；指定已有 `incident_id` → 关联该事件；未指定 → 新建 Incident（`title=alert.title` 或入参，`severity=alert.severity` 或入参，`src_ip/dst_ip/asset` 取自告警，`affected_asset_ids` 合并，`alert_count=1`，`first_seen=last_seen=alert.last_seen`，`timeline` 写一条 `event_type="alert"` 链接事件，告警 `incident_id` 更新，`incident_uid` 生成）；写审计；发布 `incident.created`（新）或 `incident.updated`。`incident_created` 区分。 |
 | POST | `/alerts/bulk-update` | analyst+ | `{ids:[int] (1–500), status?, assignee_id?, false_positive?, note?}` → 200 `{updated, errors:[{id, message}]}`。同 PATCH 校验逐条；不存在的 id 入 errors；返回排序后的 ids。 |
 | GET | `/alerts/stats` | viewer+ | 过滤 `start`/`end`（按 last_seen，默认最近 24h）→ `{total, by_severity:{...}, by_status:{...}, by_source:[{source, count}], by_engine:[{engine, count}], open, unassigned, escalated, false_positive, new_24h, resolved_24h, mttr_seconds?, timeline:[{bucket, count, by_severity?}]}`。 |
+| POST | `/alerts/batch-delete` | admin | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids}`；从事件中解除关联并重算事件统计，写审计 `alert.batch_delete`，发布 `alert.updated`/`incident.updated`。 |
+| GET | `/alerts/export` | viewer+ | 按 `/alerts` 同款过滤/排序条件导出明细：`format=csv`（默认，UTF-8 BOM，Excel 直接打开中文不乱码）或 `json`；CSV 列固定为「告警编号、标题、描述、告警类型、严重等级（中文）、告警置信度(%)、状态（中文）、触发规则（规则名·SID/ID/特征）、规则SID、规则ID、AV特征ID、来源、引擎、源地址、源端口、目的地址、目的端口、协议、应用协议、MITRE战术、MITRE技术、杀伤链阶段、命中次数、关联事件ID、关联资产ID、探针ID、首次发生、最近发生、是否误报、备注、标签、证据摘要」，上限 50000 行（超限 422），响应头 `X-Export-Rows`，写审计 `alert.export`。 |
 
 **性能说明（t3）**：`GET /alerts` 与 `GET /incidents` 的筛选、排序与分页在 SQL 侧完成（不使用 Python 全量排序切片），时间/状态/ID 过滤由复合索引支撑；响应键与过滤语义不变。
+
+**告警统计短缓存**：`GET /alerts/stats` 在默认最近 24h 视图（未传 start/end）下会缓存 15 秒结果，缓存键包含 `MAX(Alert.id)/MAX(Alert.updated_at)/COUNT(Alert.id)`，任意告警新增/更新/删除后立即失效；可用 `NDR_ALERT_STATS_CACHE_TTL`（秒，默认 15，`0` 关闭）调整。
 
 **状态枚举/展示**：`new`（新）、`acknowledged`（已确认）、`investigating`（调查中）、`resolved`（已解决）、`closed`（已关闭）、`false_positive`（误报）。
 
@@ -822,6 +830,7 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 | GET | `/incidents/{id}` | viewer+ | 详情 + `latest_attack_chain`（最新 AttackChain 的 `{id, chain_uid, algorithm, confidence, phases, generated_at, node_count, edge_count}` 或 null）+ `comments_count`。 |
 | PATCH | `/incidents/{id}` | analyst+ | `{title?, summary?, severity?, status?, priority?, attack_type?, attack_stage?, assignee_id?, tags?, affected_asset_ids?, risk_score?, extra?}` → 200；状态变更写 timeline（`event_type="status_change"`），`status=resolved` 置 `resolved_at`，`closed` 置 `closed_at`（closed 需从 resolved/contained 进入；非法 422）；改派写 timeline（`event_type="assignment"`）。发布 `incident.updated`。 |
 | DELETE | `/incidents/{id}` | admin | 204；告警 `incident_id=null`；级联删除评论/时间线/攻击链（节点/边级联）；写审计。 |
+| POST | `/incidents/batch-delete` | admin | `{ids:[int] (1–500)}` → 200 `{deleted, deleted_ids, missing_ids, deleted_entries}`；告警解除关联（保留告警），级联删除评论/时间线/攻击链；返回 `deleted_entries`=被解除关联的告警数；写审计 `incident.batch_delete`。 |
 | GET | `/incidents/{id}/timeline` | viewer+ | 按 `event_time` 升序（同时间按 id 升序）：`{items:[{id, event_time, event_type, title, description, actor, ref_type, ref_id, detail}], total}`；过滤 `event_type`；不分页（上限 500 条，若更多返回前 500 并 `truncated:true`）。 |
 | POST | `/incidents/{id}/timeline` | analyst+ | 手工备注（也允许? 用 `/{id}/comments` 更合适——**timeline POST 仅允许 event_type="note"**，正文 `{title?, description?, detail?}`）→ 201 `{...timeline_entry}`；写审计。发布 `incident.timeline`。 |
 | GET | `/incidents/{id}/comments` | viewer+ | `{items:[{id, incident_id, user_id, author, content, created_at}], total}`（升序）。 |
@@ -882,7 +891,7 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 域：dashboards（soc t10）｜前缀 `/dashboards`｜读 viewer+（全部 GET）｜大屏 `/screen/*` 为前端路由，数据经这些端点 + WS `stats.tick` 等。
 
-公共查询：`window` ∈ `1h|6h|24h|7d|30d|realtime`（**默认 `realtime`**，固定最近 60 秒；未传 `window` 且未传 `start`/`end` 时按 realtime），可选 `start`/`end`（同时提供时优先于 window；跨度 ≤ 90 天，违规 422）。兼容规则：未传 `window` 但显式传 `start` 和/或 `end` 时按 `custom` 处理（不触发 realtime_fixed_window；仅传 `end` 时 `start = end - 24h` 保持旧回退跨度）；显式 `window=1h|6h|24h|7d|30d` 行为不变；仅当显式 `window=realtime` 且同时传 start/end 时返回 422 `details={field:"window", reason:"realtime_fixed_window"}`。响应统一带 `window`（或 start/end）、`generated_at`、`realtime`、`refresh_after_ms`（realtime 为 3000，其余为 null）、`degraded?`。
+公共查询：`window` ∈ `5m|15m|30m|1h|6h|24h|7d|30d|realtime`（**默认 `realtime`**；新增 `5m`/`15m`/`30m` 短时窗口，桶步长分别为 15s/30s/60s；**默认 `realtime`**，固定最近 60 秒；未传 `window` 且未传 `start`/`end` 时按 realtime），可选 `start`/`end`（同时提供时优先于 window；跨度 ≤ 90 天，违规 422）。兼容规则：未传 `window` 但显式传 `start` 和/或 `end` 时按 `custom` 处理（不触发 realtime_fixed_window；仅传 `end` 时 `start = end - 24h` 保持旧回退跨度）；显式 `window=1h|6h|24h|7d|30d` 行为不变；仅当显式 `window=realtime` 且同时传 start/end 时返回 422 `details={field:"window", reason:"realtime_fixed_window"}`。响应统一带 `window`（或 start/end）、`generated_at`、`realtime`、`refresh_after_ms`（realtime 为 3000，其余为 null）、`degraded?`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -899,7 +908,7 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 **大屏刷新约定**：前端大屏每 15–30s 轮询对应端点 + WS 增量触发重拉（alerts/incidents 事件到达时 debounce 5s 重拉）；`stats.tick`（约 5s）只更新轻量 KPI（`alerts_last_hour, active_incidents, probes_online, flows_per_sec, generated_at`），不替代全量快照。realtime 模式建议按 `refresh_after_ms`（3000ms）轮询，并以 `GET /dashboards/realtime-status` 的 `status`/`degraded_reasons` 决定是否降级展示。
 
-**性能说明（t3）**：非 realtime 快照缓存 TTL 由 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 10，`0` 关闭）控制；相对窗口（1h/6h/24h/...）的 `start`/`end` 不进入缓存键，绝对时间窗保持独立键。数据版本戳由一条 UNION ALL 查询计算，realtime 请求始终绕过缓存；`GET /dashboards/realtime-status` 的流量/威胁聚合由 9 条语句合并为 3 条（流量 1 + 告警/事件各 1），其余健康/探针查询与响应字段不变。详见 [PERFORMANCE.md](PERFORMANCE.md)。
+**性能说明（t3）**：非 realtime 快照缓存 TTL 由 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 30，`0` 关闭）控制；相对窗口（1h/6h/24h/...）的 `start`/`end` 不进入缓存键，绝对时间窗保持独立键。数据版本戳由一条 UNION ALL 查询计算，realtime 请求始终绕过缓存；`GET /dashboards/realtime-status` 的流量/威胁聚合由 9 条语句合并为 3 条（流量 1 + 告警/事件各 1），其余健康/探针查询与响应字段不变。详见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 **性能与缓存补充（t6）**：`NDR_CACHE_BACKEND=redis` 可启用可选的共享快照 L2（Redis），与进程内 L1 组合；默认 `memory` 不引入新依赖。L2 只缓存非 realtime、TTL>0 的快照，值为 JSON，键带 `NDR_REDIS_KEY_PREFIX`（默认 `ndr:dash:`）；Redis 不可用、`redis` 包未安装、超时（默认 0.2s）或命令报错时 fail-open：进入 `NDR_REDIS_RETRY_SECONDS`（默认 30s）熔断，回退本地 L1 或重建，接口响应与错误语义不变。同一快照的并发重建等待上限由 `NDR_DASHBOARD_INFLIGHT_WAIT`（秒，默认 120，夹取 1–600）控制。响应键、分页与 facets 语义不变：`/search/facets` 每个字段的 top-10 及并列排序（count 降序，值文本升序）与旧实现逐项一致，flows 的 6 个分面字段由 6 条 GROUP BY 合并为 1 条语句；单 scope 检索的 `total` 改为不相关标量子查询计算，仍为过滤后全部匹配数，与分页无关。排序/分页语义不变；`q` 关键字仍对 flows 文本列做 LIKE 全表匹配，没有索引加速。详见 [PERFORMANCE.md](PERFORMANCE.md) §9、§12 与 [STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)。
 
@@ -1173,6 +1182,10 @@ POST /api/v1/ai/providers
 
 - **tls_cert_parse（cryptography）**：默认发布包不包含 `cryptography`。不可用时 TLS 证书解析降级为元数据兜底（仅 `sha256`、`der_length`，不提供 subject/issuer/SAN/validity，相关字段为空/省略）；安装 `cryptography` 后自动启用完整 X.509 解析。
 - **ssh_cli（paramiko）**：默认发布包不包含 `paramiko`。不可用时防火墙 `ssh_cli` 适配器标记不可用（测试/执行返回 422 或错误信息 `paramiko 不可用，无法使用 SSH CLI 适配器`），`rest`/`webhook`/`command_template`/`mock` 适配器不受影响；安装 `paramiko` 后自动可用。
+
+### 17.2.1 批量删除约定（新增）
+
+所有列表资源提供统一的 `POST <resource>/batch-delete`：请求体 `{ids:[int] (1–500，去重，必须为正整数)}`（`app/core/schemas.py::BatchDeleteIn`），响应 `{deleted, deleted_ids, missing_ids}`；带引用保护/内置保护的资源额外返回 `skipped:[{id, reason}]`（如采集任务运行中、PCAP/策略被引用、内置规则/特征/订阅源、最后一个管理员/当前登录用户）。权限与单条删除一致（多数为 admin 或 analyst；告警/事件/资产/用户/防火墙/策略/渠道/路由/日志源/GeoIP/路由表为 admin）。每个实现写审计 `<resource>.batch_delete`，部分实现同时逐条写单条删除审计。已覆盖：assets、ai/insights、ai/reports、ai/providers、alerts、incidents、capture/tasks、capture/pcaps、detection/ids-rules、detection/av-signatures、detection/app-signatures、intel/providers、intel/ioc-sources（以及既有 intel/iocs/batch）、logs/sources、notifications/channels、notifications/routes、response/firewalls、response/policies、network/routes、system/geoip/records、users（批量停用）。
 
 ### 17.3 设置
 

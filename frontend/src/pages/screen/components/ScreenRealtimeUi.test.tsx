@@ -48,7 +48,7 @@ describe('T61/T78 useScreenWindow（默认实时）', () => {
 
   it('非法 window 回落显式 fallback=30d；点击实时写回 URL，切回 fallback 删除参数', () => {
     render(
-      <MemoryRouter initialEntries={['/screen/attack-chain?window=15m']}>
+      <MemoryRouter initialEntries={['/screen/attack-chain?window=10m']}>
         <WindowProbe fallback="30d" />
       </MemoryRouter>,
     );
@@ -80,7 +80,7 @@ describe('T61/T78 useScreenWindow（默认实时）', () => {
     expect(new URLSearchParams(screen.getByTestId('search').textContent ?? '').get('window')).toBe('6h');
   });
 
-  it('显式 ?window=24h / 30d 优先于默认实时；非法 ?window=15m 回落实时', () => {
+  it('显式 ?window=24h / 30d 优先于默认实时；短时 15m 可识别；非法 ?window=10m 回落实时', () => {
     const { unmount } = render(
       <MemoryRouter initialEntries={['/screen/overview?window=24h&incident=3']}>
         <WindowProbe />
@@ -98,20 +98,33 @@ describe('T61/T78 useScreenWindow（默认实时）', () => {
     expect(new URLSearchParams(screen.getByTestId('search').textContent ?? '').get('window')).toBe('30d');
     cleanup();
     render(
-      <MemoryRouter initialEntries={['/screen/overview?window=15m']}>
+      <MemoryRouter initialEntries={['/screen/overview?window=10m']}>
         <WindowProbe />
       </MemoryRouter>,
     );
     expect(screen.getByTestId('win').textContent).toBe('realtime');
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/screen/overview?window=15m']}>
+        <WindowProbe />
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId('win').textContent).toBe('15m');
+    expect(new URLSearchParams(screen.getByTestId('search').textContent ?? '').get('window')).toBe('15m');
   });
 });
 
 describe('T61 ScreenWindowSwitch 实时选项', () => {
-  it('渲染 实时 + 5 个原有时间窗，实时置前并带说明 title', () => {
+  it('渲染 实时 + 5M/15M/30M + 5 个原有时间窗，实时置前并带说明 title', () => {
     render(<ScreenWindowSwitch value="24h" onChange={() => {}} />);
     const group = screen.getByRole('group', { name: '统计时间窗' });
     const buttons = Array.from(group.querySelectorAll('button'));
-    expect(buttons.map((b) => b.textContent)).toEqual(['实时', '1H', '6H', '24H', '7D', '30D']);
+    expect(buttons.map((b) => b.textContent)).toEqual(['实时', '5M', '15M', '30M', '1H', '6H', '24H', '7D', '30D']);
+    for (const [key, label] of [['5m', '最近 5 分钟'], ['15m', '最近 15 分钟'], ['30m', '最近 30 分钟']]) {
+      const btn = group.querySelector(`button[data-window="${key}"]`);
+      expect(btn?.textContent).toBe(label.replace('最近 ', '').replace(' 分钟', 'M'));
+      expect(btn?.getAttribute('title')).toBe(label);
+    }
     const rt = screen.getByTestId('screen-window-realtime');
     expect(rt.getAttribute('data-window')).toBe('realtime');
     expect(rt.getAttribute('title')).toBe('实时状态 · 最近60秒');
@@ -131,11 +144,13 @@ describe('T61 ScreenWindowSwitch 实时选项', () => {
     expect(onChange).toHaveBeenLastCalledWith('realtime');
     fireEvent.click(screen.getByRole('button', { name: '6H' }));
     expect(onChange).toHaveBeenLastCalledWith('6h');
+    fireEvent.click(screen.getByRole('button', { name: '15M' }));
+    expect(onChange).toHaveBeenLastCalledWith('15m');
     rerender(<ScreenWindowSwitch value="24h" onChange={onChange} disabled />);
     expect((screen.getByTestId('screen-window-realtime') as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole('button', { name: '30D' }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByTestId('screen-window-realtime'));
-    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenCalledTimes(3);
   });
 });
 

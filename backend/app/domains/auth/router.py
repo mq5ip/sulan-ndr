@@ -11,6 +11,7 @@ from app.core.db import get_db
 from app.core.deps import get_current_user, require_admin, require_role
 from app.core.errors import ForbiddenError
 from app.core.pagination import PageParams
+from app.core.schemas import BatchDeleteIn
 from app.core.time import to_iso
 from app.models.auth import User
 from app.models.enums import Role
@@ -270,6 +271,16 @@ def users_reset_2fa(
 ) -> dict[str, Any]:
     target = service.get_user(db, user_id)
     return service.reset_two_factor(db, target, actor, request)
+
+
+@users_router.post("/batch-delete", summary="批量停用用户")
+def users_batch_delete(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
+) -> dict[str, Any]:
+    return service.batch_delete_users(db, list(payload.ids), actor, request)
 
 
 @users_router.delete("/{user_id}", status_code=204, summary="停用用户")

@@ -10,6 +10,8 @@ import { PageHeader, SectionCard, StatCard } from '@/components/domain';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useListQuery } from '@/hooks/useListQuery';
 import { OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { aiApi, type Rec, type ReportDownloadFormat } from '@/api/ops/ai';
 import { incidentsApi } from '@/api/ops/incidents';
 import { errorMessage } from '@/api/client';
@@ -71,6 +73,15 @@ export default function ReportsPage() {
   const [previewId, setPreviewId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Rec | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => aiApi.batchDeleteReports(ids),
+    onDeleted: () => {
+      setDeleteTarget(null);
+      if (previewId !== null && batch.selected.has(String(previewId))) setPreviewId(null);
+      void qc.invalidateQueries({ queryKey: ['ops', 'reports'] });
+    },
+    entityLabel: '报告',
+  });
 
   const incidentsQuery = useQuery({
     queryKey: ['ops', 'reports', 'incident-options'],
@@ -209,8 +220,10 @@ export default function ReportsPage() {
           {list.activeCount > 0 ? <Button size="sm" variant="ghost" onClick={list.reset}>重置筛选 ({list.activeCount})</Button> : null}
           <span className="ml-auto text-caption text-ink-3">共 {total} 份报告</span>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="报告" minRole="analyst" busy={batch.busy} deniedTip="批量删除报告需要分析员及以上权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
           columns={columns} data={rows} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={reportsQuery.isLoading} error={reportsQuery.error ? errorMessage(reportsQuery.error, '加载失败') : null} onRetry={() => void reportsQuery.refetch()}
           emptyTitle="暂无报告" emptyDescription="点击「生成报告」创建第一份安全日报、周报或事件分析报告。"
           emptyAction={canWrite ? <Button size="sm" icon={<FilePlus2 size={14} />} onClick={openGenerate}>生成报告</Button> : undefined}
@@ -306,6 +319,15 @@ export default function ReportsPage() {
         footer={<><Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button><Button variant="danger" loading={deleteMut.isPending} onClick={() => deleteTarget && deleteMut.mutate(Number(deleteTarget.id))}>确认删除</Button></>}
       >
         {deleteTarget ? <p className="text-body text-ink-2">确定删除报告 <span className="font-medium text-ink-1">{deleteTarget.title}</span> 吗？</p> : null}
+      </Modal>
+
+      <Modal
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 份报告？`} description="删除后所选报告的正文与导出文件将不可访问，操作不可恢复。" size="sm"
+        footer={<><Button variant="ghost" onClick={batch.cancel} disabled={batch.busy}>取消</Button><Button variant="danger" loading={batch.busy} onClick={() => void batch.confirm()}>确认删除 {batch.count} 份</Button></>}
+      >
+        {batch.error ? <Banner tone="danger">{batch.error}</Banner> : null}
+        <p className="text-body text-ink-2">已选 <span className="font-mono font-medium text-ink-1">{batch.count}</span> 份报告，确认批量删除？</p>
       </Modal>
     </div>
   );

@@ -798,6 +798,52 @@ def delete_source(db: Session, source: LogSource, *, request=None, user=None) ->
         raise
 
 
+def batch_delete_sources(db: Session, source_ids: list[int], *, request=None, user=None) -> dict[str, Any]:
+    """Delete multiple log sources (and their entries) in one transaction."""
+    ids: list[int] = []
+    for raw in source_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {s.id: s for s in db.scalars(select(LogSource).where(LogSource.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    deleted_entries = 0
+    for sid in ids:
+        source = found.get(sid)
+        if source is None:
+            missing_ids.append(sid)
+            continue
+        try:
+            listeners.manager.stop(source.id)
+            _reset_file_state(source.id)
+            source_id = source.id
+            status_payload = {**_status_payload(source), "status": "deleted"}
+            entry_count = int(
+                db.scalar(select(func.count()).select_from(LogEntry).where(LogEntry.source_id == source_id)) or 0
+            )
+            db.execute(delete(LogEntry).where(LogEntry.source_id == source_id))
+            db.delete(source)
+            publish_after_commit(db, "log.source.status", status_payload)
+            deleted_entries += entry_count
+            deleted_ids.append(sid)
+        except Exception:
+            db.rollback()
+            raise
+    write_audit(
+        db, request=request, user=user, action="logs.source.batch_delete",
+        resource_type="log_source", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "deleted_entries": deleted_entries},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "deleted_entries": deleted_entries}
+
+
 # ---------------------------------------------------------------------------
 # ingestion
 # ---------------------------------------------------------------------------

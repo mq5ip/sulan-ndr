@@ -1,7 +1,14 @@
 """Alert / incident / attack-chain / correlation-rule service logic."""
 from __future__ import annotations
 
+import copy
+import csv
+import io
+import json
 import logging
+import os
+import threading
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +31,7 @@ from app.core.errors import (
     ValidationAppError,
 )
 from app.core.events import event_bus, publish_after_commit
+from app.core.outbound import safe_csv_cell
 from app.core.pagination import PageParams, page_response
 from app.core.scheduler import scheduler
 from app.core.time import ensure_utc, parse_datetime, to_iso, utcnow
@@ -55,6 +63,7 @@ from .mitre import (
 )
 from .schemas import (
     AlertCreate,
+    alert_rule_name,
     AlertUpdate,
     BulkUpdateRequest,
     ChainRebuildRequest,
@@ -330,6 +339,147 @@ def list_alerts(db: Session, params: PageParams, filters: dict[str, Any]) -> dic
     return page_response(items, total, params.page, params.page_size)
 
 
+ALERT_EXPORT_LIMIT = 50000
+SEVERITY_LABELS = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "info": "信息"}
+ALERT_STATUS_LABELS = {
+    "new": "新建", "acknowledged": "已确认", "investigating": "调查中",
+    "resolved": "已解决", "closed": "已关闭", "false_positive": "误报",
+}
+ALERT_EXPORT_COLUMNS = [
+    "告警编号", "标题", "描述", "告警类型", "严重等级", "告警置信度(%)", "状态",
+    "触发规则", "规则SID", "规则ID", "AV特征ID", "来源", "引擎",
+    "源地址", "源端口", "目的地址", "目的端口", "协议", "应用协议",
+    "MITRE战术", "MITRE技术", "杀伤链阶段", "命中次数", "关联事件ID", "关联资产ID",
+    "探针ID", "首次发生", "最近发生", "是否误报", "备注", "标签", "证据摘要",
+]
+
+
+def _alert_trigger_rule(alert: Any) -> str:
+    parts: list[str] = []
+    name = alert_rule_name(alert)
+    if name:
+        parts.append(name)
+    if alert.rule_sid:
+        parts.append(f"SID {alert.rule_sid}")
+    elif alert.rule_id:
+        parts.append(f"规则 #{alert.rule_id}")
+    if alert.av_signature_id:
+        parts.append(f"特征 {alert.av_signature_id}")
+    return " · ".join(parts)
+
+
+def _alert_evidence_summary(alert: Any) -> str:
+    raw = alert.evidence if isinstance(alert.evidence, dict) else {}
+    if not raw:
+        return ""
+    try:
+        text = json.dumps(raw, ensure_ascii=False, default=str)
+    except Exception:
+        text = str(raw)
+    return text[:2000]
+
+
+def export_alerts(
+    db: Session,
+    *,
+    filters: dict[str, Any],
+    fmt: str = "csv",
+    request: Any = None,
+    user: Any = None,
+) -> dict[str, Any]:
+    """Export alerts matching the list filters with the full detail columns."""
+    fmt_norm = (fmt or "csv").strip().lower()
+    if fmt_norm not in ("csv", "json"):
+        raise ValidationAppError("导出格式仅支持 csv 或 json", details=[{"field": "format", "message": "可选值: csv, json"}])
+    conds = _alert_conditions(filters)
+    stmt = (
+        select(Alert).where(*conds).order_by(*_alert_order(filters.get("sort")))
+        .limit(ALERT_EXPORT_LIMIT + 1)
+    )
+    rows = list(db.scalars(stmt).all())
+    if len(rows) > ALERT_EXPORT_LIMIT:
+        raise ValidationAppError(
+            f"导出数据量超过上限 {ALERT_EXPORT_LIMIT} 行，请缩小筛选范围",
+            details={"limit": ALERT_EXPORT_LIMIT, "reason": "export_too_large"},
+        )
+    now = utcnow()
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    if fmt_norm == "json":
+        items = []
+        for a in rows:
+            item = alert_to_dict(a, include_evidence=True)
+            item["severity_label"] = SEVERITY_LABELS.get(str(a.severity or "").lower(), a.severity)
+            item["status_label"] = ALERT_STATUS_LABELS.get(str(a.status or "").lower(), a.status)
+            item["trigger_rule"] = _alert_trigger_rule(a)
+            items.append(item)
+        content_bytes = json.dumps(items, ensure_ascii=False, indent=2).encode("utf-8")
+        media_type = "application/json; charset=utf-8"
+        ext = "json"
+    else:
+        out = io.StringIO()
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(ALERT_EXPORT_COLUMNS)
+        for a in rows:
+            severity = str(a.severity or "").lower()
+            status = str(a.status or "").lower()
+            writer.writerow([
+                safe_csv_cell(v)
+                for v in (
+                    a.alert_uid or "",
+                    a.title or "",
+                    a.description or "",
+                    a.alert_type or "",
+                    SEVERITY_LABELS.get(severity, a.severity or ""),
+                    "" if a.confidence is None else a.confidence,
+                    ALERT_STATUS_LABELS.get(status, a.status or ""),
+                    _alert_trigger_rule(a),
+                    a.rule_sid or "",
+                    a.rule_id or "",
+                    a.av_signature_id or "",
+                    a.source or "",
+                    a.engine or "",
+                    a.src_ip or "",
+                    "" if a.src_port is None else a.src_port,
+                    a.dst_ip or "",
+                    "" if a.dst_port is None else a.dst_port,
+                    a.protocol or "",
+                    a.app_protocol or "",
+                    a.mitre_tactic or "",
+                    a.mitre_technique or "",
+                    a.kill_chain_phase or "",
+                    "" if a.hit_count is None else a.hit_count,
+                    "" if a.incident_id is None else a.incident_id,
+                    "" if a.asset_id is None else a.asset_id,
+                    a.probe_id or "",
+                    to_iso(a.first_seen) if a.first_seen is not None else "",
+                    to_iso(a.last_seen) if a.last_seen is not None else "",
+                    "是" if a.false_positive else "否",
+                    a.note or "",
+                    "|".join(str(x) for x in (a.tags or [])),
+                    _alert_evidence_summary(a),
+                )
+            ])
+        content_bytes = ("\ufeff" + out.getvalue()).encode("utf-8")
+        media_type = "text/csv; charset=utf-8"
+        ext = "csv"
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="alert.export",
+        resource_type="alert",
+        resource_id=None,
+        detail={"format": fmt_norm, "rows": len(rows), "filters": {k: v for k, v in filters.items() if v not in (None, "", False)}},
+    )
+    db.commit()
+    return {
+        "content": content_bytes,
+        "media_type": media_type,
+        "filename": f"alerts_{stamp}.{ext}",
+        "rows": len(rows),
+    }
+
+
 def get_alert(db: Session, alert_id: int) -> dict[str, Any]:
     alert = _get_alert_or_404(db, alert_id)
     return alert_to_dict(alert, include_evidence=True)
@@ -595,6 +745,53 @@ def delete_alert(db: Session, alert_id: int, *, request: Any = None, user: Any =
     db.commit()
 
 
+def batch_delete_alerts(db: Session, alert_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    """Delete multiple alerts (admin) in one transaction; missing ids are reported."""
+    ids: list[int] = []
+    for raw in alert_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {a.id: a for a in db.scalars(select(Alert).where(Alert.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for alert_id in ids:
+        alert = found.get(alert_id)
+        if alert is None:
+            missing_ids.append(alert_id)
+            continue
+        incident_id = alert.incident_id
+        title = alert.title
+        uid = alert.alert_uid
+        if incident_id:
+            incident = db.get(Incident, incident_id)
+            alert.incident_id = None
+            db.flush()
+            if incident is not None:
+                _recompute_incident(db, incident)
+                _add_timeline(
+                    db, incident, event_type="note", title=f"告警已删除：{title}",
+                    description=f"告警 {uid} 已被删除并从事件中解除", actor=_username(user),
+                    ref_type="alert", ref_id=str(alert_id), detail={"alert_id": alert_id, "alert_uid": uid},
+                )
+                publish_after_commit(db, "incident.updated", _incident_event_payload(incident))
+        db.delete(alert)
+        db.flush()
+        publish_after_commit(db, "alert.updated", {"id": alert_id, "alert_uid": uid, "deleted": True})
+        deleted_ids.append(alert_id)
+    _audit(
+        db, request=request, user=user, action="alert.batch_delete", resource_type="alert",
+        resource_id=None, detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 def escalate_alert(db: Session, alert_id: int, payload: EscalateRequest, *, request: Any = None, user: Any = None) -> dict[str, Any]:
     alert = _get_alert_or_404(db, alert_id)
     if alert.incident_id and payload.incident_id is None:
@@ -717,6 +914,19 @@ def _bucket_start(dt: datetime, seconds: int) -> datetime:
     return ensure_utc(datetime.fromtimestamp(ts - (ts % seconds), tz=aware.tzinfo))
 
 
+_ALERT_STATS_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ALERT_STATS_LOCK = threading.Lock()
+_ALERT_STATS_TTL_SECONDS = 15.0
+_ALERT_STATS_MAX = 32
+
+
+def _alert_stats_stamp(db: Session) -> str:
+    row = db.execute(
+        select(func.max(Alert.id), func.max(Alert.updated_at), func.count(Alert.id))
+    ).one()
+    return f"{row[0]}:{row[1]}:{row[2]}"
+
+
 def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str, Any]:
     now = utcnow()
     start_dt = _opt_dt(start, "start")
@@ -731,6 +941,26 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
             start_dt = end_dt - timedelta(hours=24)
     if start_dt >= end_dt:
         raise ValidationAppError("时间范围非法", {"field": "start", "reason": "invalid_time_range"})
+    cache_key = ""
+    if not (start or end):
+        # Default last-24h view (the alert center's primary stats request): reuse
+        # the last aggregate for 15s. It is invalidated as soon as any alert row
+        # changes because the key includes MAX(Alert.id) and MAX(updated_at).
+        try:
+            cache_key = f"default|{_alert_stats_stamp(db)}"
+        except Exception:
+            cache_key = ""
+        if cache_key:
+            ttl = float(os.environ.get("NDR_ALERT_STATS_CACHE_TTL", _ALERT_STATS_TTL_SECONDS) or 0)
+            if ttl > 0:
+                now_mono = time.monotonic()
+                with _ALERT_STATS_LOCK:
+                    hit = _ALERT_STATS_CACHE.get(cache_key)
+                    if hit is not None and hit[0] > now_mono:
+                        cached = copy.deepcopy(hit[1])
+                        cached["start"] = to_iso(start_dt)
+                        cached["end"] = to_iso(end_dt)
+                        return cached
 
     # Project only the scalar columns needed for the aggregates. Loading full
     # ORM Alert rows pulled the large evidence/tags JSON blobs for every alert,
@@ -814,7 +1044,7 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
         bucket["by_severity"][severity] = bucket["by_severity"].get(severity, 0) + 1
     timeline = [buckets[k] for k in sorted(buckets.keys())]
 
-    return {
+    result = {
         "total": total,
         "by_severity": by_severity,
         "by_status": by_status,
@@ -831,6 +1061,19 @@ def alert_stats(db: Session, *, start: Any = None, end: Any = None) -> dict[str,
         "start": to_iso(start_dt),
         "end": to_iso(end_dt),
     }
+    if cache_key:
+        ttl = float(os.environ.get("NDR_ALERT_STATS_CACHE_TTL", _ALERT_STATS_TTL_SECONDS) or 0)
+        if ttl > 0:
+            with _ALERT_STATS_LOCK:
+                if len(_ALERT_STATS_CACHE) >= _ALERT_STATS_MAX:
+                    for key in [k for k, v in _ALERT_STATS_CACHE.items() if v[0] <= time.monotonic()]:
+                        _ALERT_STATS_CACHE.pop(key, None)
+                    if len(_ALERT_STATS_CACHE) >= _ALERT_STATS_MAX:
+                        oldest = sorted(_ALERT_STATS_CACHE.items(), key=lambda kv: kv[1][0])[: len(_ALERT_STATS_CACHE) - _ALERT_STATS_MAX + 1]
+                        for key, _ in oldest:
+                            _ALERT_STATS_CACHE.pop(key, None)
+                _ALERT_STATS_CACHE[cache_key] = (time.monotonic() + ttl, copy.deepcopy(result))
+    return result
 
 
 # ===========================================================================
@@ -1303,6 +1546,62 @@ def delete_incident(db: Session, incident_id: int, *, request: Any = None, user:
     db.delete(inc)
     db.flush()
     db.commit()
+
+
+def batch_delete_incidents(db: Session, incident_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    """Delete multiple incidents (admin) in one transaction; missing ids are reported."""
+    ids: list[int] = []
+    for raw in incident_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {i.id: i for i in db.scalars(select(Incident).where(Incident.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    released_alerts = 0
+    now = utcnow()
+    for incident_id in ids:
+        inc = found.get(incident_id)
+        if inc is None:
+            missing_ids.append(incident_id)
+            continue
+        uid = inc.incident_uid
+        alerts = list(db.execute(select(Alert).where(Alert.incident_id == inc.id)).scalars().all())
+        for a in alerts:
+            a.incident_id = None
+            a.updated_at = now
+        released_alerts += len(alerts)
+        db.flush()
+        for chain in list(inc.attack_chains or []):
+            db.delete(chain)
+        db.flush()
+        for comment in list(db.execute(select(IncidentComment).where(IncidentComment.incident_id == inc.id)).scalars().all()):
+            db.delete(comment)
+        for entry in list(db.execute(select(IncidentTimeline).where(IncidentTimeline.incident_id == inc.id)).scalars().all()):
+            db.delete(entry)
+        db.flush()
+        db.delete(inc)
+        db.flush()
+        publish_after_commit(db, "incident.updated", {"id": incident_id, "incident_uid": uid, "deleted": True})
+        deleted_ids.append(incident_id)
+    _audit(
+        db, request=request, user=user, action="incident.batch_delete", resource_type="incident",
+        resource_id=None,
+        detail={
+            "deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100],
+            "missing_ids": missing_ids[:100], "released_alerts": released_alerts,
+        },
+    )
+    db.commit()
+    return {
+        "deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids,
+        "deleted_entries": released_alerts,
+    }
 
 
 def _timeline_entries(db: Session, incident_id: int, event_type: str | None = None) -> tuple[list[IncidentTimeline], int]:

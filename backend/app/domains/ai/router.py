@@ -21,6 +21,7 @@ from app.core import (
     require_role,
     utcnow,
 )
+from app.core.schemas import BatchDeleteIn
 from app.models.ai import AiMessage
 from app.models.enums import Role
 
@@ -102,6 +103,36 @@ def create_provider(
     db.commit()
     db.refresh(p)
     return provider_service.serialize_provider(p)
+
+
+@router.post("/providers/batch-delete", summary="批量删除 AI 服务商")
+def batch_delete_providers(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_admin),
+) -> dict[str, Any]:
+    ids = list(payload.ids)
+    found = {p.id: p for p in db.scalars(select(provider_service.AiProvider).where(provider_service.AiProvider.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for pid in ids:
+        row = found.get(pid)
+        if row is None:
+            missing_ids.append(pid)
+            continue
+        provider_service.delete_provider(db, row, user=user, request=request)
+        db.flush()
+        deleted_ids.append(pid)
+    from app.core import write_audit
+
+    write_audit(
+        db, request=request, user=user, action="ai.provider.batch_delete",
+        resource_type="ai_provider", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
 
 
 @router.get("/providers/{provider_id}")
@@ -466,6 +497,26 @@ def delete_report(
     report_service.delete_report(db, rep, user=user, request=request)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/insights/batch-delete", summary="批量删除 AI 洞察")
+def batch_delete_insights(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_analyst),
+) -> dict[str, Any]:
+    return insight_service.batch_delete_insights(db, list(payload.ids), user=user, request=request)
+
+
+@router.post("/reports/batch-delete", summary="批量删除 AI 报告")
+def batch_delete_reports(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_analyst),
+) -> dict[str, Any]:
+    return report_service.batch_delete_reports(db, list(payload.ids), user=user, request=request)
 
 
 # ---------------------------------------------------------------------------

@@ -35,7 +35,11 @@ describe('dashboardOverviewRefetchInterval：实时 3s / 其他 30s', () => {
     expect(dashboardOverviewRefetchInterval('24h', { paused: true, hidden: false })).toBe(false);
   });
 
-  it('非实时窗口保持 30s 轮询（响应 refresh_after_ms 不生效）', () => {
+  it('5m/15m/30m 短时窗口 15s 轮询，其他非实时窗口保持 30s 轮询（响应 refresh_after_ms 不生效）', () => {
+    for (const w of ['5m', '15m', '30m'] as const) {
+      expect(dashboardOverviewRefetchInterval(w, { hidden: false, refreshAfterMs: 3000 })).toBe(15_000);
+      expect(dashboardOverviewRefetchInterval(w, { hidden: false, isError: true, errorUpdateCount: 1 })).toBe(30_000);
+    }
     for (const w of ['1h', '6h', '24h', '7d', '30d'] as const) {
       expect(dashboardOverviewRefetchInterval(w, { hidden: false, refreshAfterMs: 3000 })).toBe(30_000);
       expect(dashboardOverviewRefetchInterval(w, { hidden: false }, 12_000)).toBe(12_000);

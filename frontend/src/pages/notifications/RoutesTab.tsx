@@ -3,10 +3,12 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import {
-  Button, DataTable, Field, Input, Modal, Select, Tag, Textarea, type DataTableColumn,
+  Banner, Button, DataTable, Field, Input, Modal, Select, Tag, Textarea, type DataTableColumn,
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, OpsErrorBanner, RoleButton } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { notificationsApi } from '@/api/ops/notifications';
 import { errorMessage } from '@/api/client';
 import { toast } from '@/stores/toast';
@@ -77,6 +79,11 @@ export function RoutesTab() {
   const [form, setForm] = useState<RouteForm>(EMPTY);
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => notificationsApi.batchDeleteRoutes(ids),
+    onDeleted: () => { void qc.invalidateQueries({ queryKey: ['ops', 'notifications'] }); },
+    entityLabel: '通知路由',
+  });
   const setF = (patch: Partial<RouteForm>) => setForm((f) => ({ ...f, ...patch }));
 
   const openCreate = () => { setForm({ ...EMPTY, channel_id: channels.length ? String(channels[0].id) : '' }); setFormError(null); setModal({ mode: 'create' }); };
@@ -170,7 +177,9 @@ export function RoutesTab() {
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate} disabled={channels.length === 0 && !channelsQuery.isLoading} deniedTip="需要管理员权限管理通知路由">新建路由</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="通知路由" minRole="admin" busy={batch.busy} deniedTip="批量删除通知路由需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading} error={listQuery.error ? errorMessage(listQuery.error, '加载失败') : null} onRetry={() => void listQuery.refetch()}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           emptyTitle="尚未配置通知路由" emptyDescription={channels.length === 0 ? '请先在「通知渠道」中添加渠道，再创建路由把事件路由到渠道。' : '创建路由把告警/事件匹配到通知渠道，并按需配置静默时段、限流与去重。'}
           emptyAction={<RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate} disabled={channels.length === 0}>新建路由</RoleButton>}
           serverPagination={{ page, pageSize, total, onPageChange: setPage, onPageSizeChange: (s) => { setPageSize(s); setPage(1); } }}
@@ -259,6 +268,11 @@ export function RoutesTab() {
       <Modal open={deleteTarget !== null} onOpenChange={(o) => { if (!o) setDeleteTarget(null); }} title="删除通知路由" description="删除后命中该路由的事件将不再投递到对应渠道，历史投递记录保留。" size="sm"
         footer={<><Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button><Button variant="danger" loading={deleteMut.isPending} onClick={() => deleteTarget && deleteMut.mutate(deleteTarget)}>确认删除</Button></>}>
         {deleteTarget ? <p className="text-body text-ink-2">确定删除路由 <span className="font-medium text-ink-1">{String(deleteTarget.name)}</span> 吗？</p> : null}
+      </Modal>
+      <Modal open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }} title={`批量删除 ${batch.count} 条通知路由？`} description="删除后命中这些路由的事件将不再投递到对应渠道，历史投递记录保留。" size="sm"
+        footer={<><Button variant="ghost" onClick={batch.cancel} disabled={batch.busy}>取消</Button><Button variant="danger" loading={batch.busy} onClick={() => void batch.confirm()}>确认删除 {batch.count} 条</Button></>}>
+        {batch.error ? <Banner tone="danger">{batch.error}</Banner> : null}
+        <p className="text-body text-ink-2">已选 <span className="font-mono font-medium text-ink-1">{batch.count}</span> 条通知路由。</p>
       </Modal>
     </div>
   );

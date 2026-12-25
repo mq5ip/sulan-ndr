@@ -765,6 +765,64 @@ def delete_asset(db: Session, asset_id: int, *, request: Any = None, user: Any =
     db.commit()
 
 
+def batch_delete_assets(db: Session, asset_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    """Delete multiple assets in one transaction; missing ids are reported, not fatal.
+
+    Reuses the same reference cleanup as delete_asset but commits once and writes
+    a single bulk audit record (plus per-asset outcome summary).
+    """
+    ids: list[int] = []
+    for raw in asset_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {a.id: a for a in db.scalars(select(Asset).where(Asset.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for asset_id in ids:
+        asset = found.get(asset_id)
+        if asset is None:
+            missing_ids.append(asset_id)
+            continue
+        ip = asset.ip
+        db.execute(update(Alert).where(Alert.asset_id == asset_id).values(asset_id=None))
+        db.execute(update(Flow).where(Flow.src_asset_id == asset_id).values(src_asset_id=None))
+        db.execute(update(Flow).where(Flow.dst_asset_id == asset_id).values(dst_asset_id=None))
+        db.execute(update(DnsRecord).where(DnsRecord.asset_id == asset_id).values(asset_id=None))
+        db.execute(update(TlsSession).where(TlsSession.asset_id == asset_id).values(asset_id=None))
+        db.execute(update(LogEntry).where(LogEntry.src_asset_id == asset_id).values(src_asset_id=None))
+        db.execute(update(LogEntry).where(LogEntry.dst_asset_id == asset_id).values(dst_asset_id=None))
+        db.execute(
+            update(AssetDiscoveryCandidate)
+            .where(AssetDiscoveryCandidate.asset_id == asset_id)
+            .values(asset_id=None)
+        )
+        for inc in db.scalars(select(Incident)).all():
+            affected = list(inc.affected_asset_ids or [])
+            if asset_id in affected:
+                inc.affected_asset_ids = [x for x in affected if x != asset_id]
+                flag_modified(inc, "affected_asset_ids")
+        db.delete(asset)
+        deleted_ids.append(asset_id)
+    db.flush()
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="asset.batch_delete",
+        resource_type="asset",
+        resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 # ---------------------------------------------------------------------------
 # Merge
 # ---------------------------------------------------------------------------

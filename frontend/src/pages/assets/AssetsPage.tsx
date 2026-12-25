@@ -46,6 +46,8 @@ import { assetsApi } from '@/api/ops/assets';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
 import { AssetImportModal } from '@/components/ops/AssetImportModal';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import type { AssetRecord, AssetSubnetBatchResult, DiscoveryCandidate } from '@/types/ops';
 import { previewSubnet } from './subnet';
 
@@ -802,6 +804,11 @@ export default function AssetsPage() {
   const [deleteTarget, setDeleteTarget] = useState<AssetRecord | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => assetsApi.batchRemove(ids),
+    onDeleted: () => { if (deleteTarget) setDeleteTarget(null); void qc.invalidateQueries({ queryKey: ['ops', 'assets'] }); },
+    entityLabel: '资产',
+  });
 
   const apiParams = useMemo(() => {
     const p: Record<string, string | number | boolean | null | undefined> = { ...LQ.query };
@@ -1125,6 +1132,15 @@ export default function AssetsPage() {
               </span>
             </div>
 
+            <BatchDeleteBar
+              count={batch.count}
+              entityLabel="资产"
+              minRole="admin"
+              busy={batch.busy}
+              deniedTip="批量删除资产需要管理员权限"
+              onDelete={batch.ask}
+              onClear={batch.clear}
+            />
             {listQuery.isError ? (
               <div className="p-3">
                 <OpsErrorBanner error={listQuery.error} fallback="资产列表加载失败" onRetry={() => void listQuery.refetch()} />
@@ -1136,6 +1152,8 @@ export default function AssetsPage() {
                 rowKey={(r) => String(r.id)}
                 loading={listQuery.isLoading}
                 bare
+                selectedKeys={batch.selected}
+                onSelectionChange={batch.setSelected}
                 onRowClick={(r) => navigate(`/assets/${r.id}`)}
                 sorting={LQ.sorting}
                 onSortingChange={LQ.makeSortHandler(ASSET_SORT_MAP)}
@@ -1215,6 +1233,25 @@ export default function AssetsPage() {
       >
         <p className="text-body text-ink-2">若只是主机下线或临时使用，建议先忽略或保留资产并备注，而不是直接删除。</p>
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 个资产？`}
+        target={`已选 ${batch.count} 个资产`}
+        confirmLabel="批量删除资产"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+        impact={
+          <ul className="list-disc space-y-1 pl-4">
+            <li>所选资产台账记录将一并删除，历史流量、告警与事件本身不会删除。</li>
+            <li>这些资产的风险评分画像与归属信息将丢失，无法恢复。</li>
+            <li>仅管理员可批量删除资产，操作写入审计日志。</li>
+          </ul>
+        }
+      />
     </div>
   );
 }

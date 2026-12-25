@@ -20,6 +20,7 @@ from app.core import (
     utcnow,
     to_iso,
 )
+from app.core.schemas import BatchDeleteIn
 from app.core.time import ensure_utc
 from app.models.enums import Role
 from app.models.response import FirewallDevice, ResponseAction, ResponseActionLog, ResponsePolicy
@@ -149,6 +150,16 @@ def delete_firewall(
     return Response(status_code=204)
 
 
+@router.post("/firewalls/batch-delete", summary="批量删除响应设备")
+def batch_delete_firewalls(
+    body: BatchDeleteIn,
+    request: Request,
+    user: Any = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return service.batch_delete_devices(db, list(body.ids), request=request, user=user)
+
+
 @router.post("/firewalls/{device_id}/test", summary="测试设备连接")
 def test_firewall(
     device_id: int,
@@ -241,6 +252,16 @@ def delete_policy(
     service.delete_policy(db, policy, request=request, user=user)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/policies/batch-delete", summary="批量删除响应策略")
+def batch_delete_policies(
+    body: BatchDeleteIn,
+    request: Request,
+    user: Any = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return service.batch_delete_policies(db, list(body.ids), request=request, user=user)
 
 
 # ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import { api, apiFetch, API_BASE } from '@/api/client';
 import { tokenStore } from '@/api/session';
 import { downloadFile } from './download';
+import type { BatchDeleteResult } from '@/types/api';
 
 export type Rec = Record<string, any>;
 type Params = Record<string, string | number | boolean | null | undefined>;
@@ -77,6 +78,7 @@ export const aiApi = {
   createProvider(body: Rec): Promise<Rec> { return api.post('/ai/providers', body); },
   updateProvider(id: number, body: Rec): Promise<Rec> { return api.patch(`/ai/providers/${id}`, body); },
   deleteProvider(id: number): Promise<void> { return api.delete(`/ai/providers/${id}`); },
+  batchDeleteProviders(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/ai/providers/batch-delete', { ids }); },
   testProvider(id: number): Promise<Rec> { return api.post(`/ai/providers/${id}/test`, {}); },
   setDefaultProvider(id: number): Promise<Rec> { return api.post(`/ai/providers/${id}/set-default`, {}); },
 
@@ -93,11 +95,13 @@ export const aiApi = {
   createInsight(body: Rec): Promise<Rec> { return api.post('/ai/insights', body); },
   getInsight(id: number): Promise<Rec> { return api.get(`/ai/insights/${id}`); },
   deleteInsight(id: number): Promise<void> { return api.delete(`/ai/insights/${id}`); },
+  batchDeleteInsights(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/ai/insights/batch-delete', { ids }); },
 
   reports(params: Params = {}): Promise<Rec> { return api.get('/ai/reports', params); },
   createReport(body: Rec): Promise<Rec> { return api.post('/ai/reports', body); },
   getReport(id: number): Promise<Rec> { return api.get(`/ai/reports/${id}`); },
   deleteReport(id: number): Promise<void> { return api.delete(`/ai/reports/${id}`); },
+  batchDeleteReports(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/ai/reports/batch-delete', { ids }); },
   downloadReport(id: number, format: ReportDownloadFormat, fallbackName?: string): Promise<string> {
     return downloadFile(`/ai/reports/${id}/download`, { format }, fallbackName ?? `report-${id}.${format}`);
   },

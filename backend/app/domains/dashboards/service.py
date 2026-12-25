@@ -1,6 +1,6 @@
 """SOC dashboard aggregation service.
 
-All endpoints share a window resolver (window in 1h|6h|24h|7d|30d or explicit
+All endpoints share a window resolver (window in 5m|15m|30m|1h|6h|24h|7d|30d or explicit
 start/end up to 90 days), a short-TTL result cache keyed on a light DB stamp,
 and read-only aggregation over alerts / incidents / flows / assets / iocs /
 files / probes / attack chains.  Every function degrades gracefully on an
@@ -54,6 +54,9 @@ from app.domains.system import geoip
 logger = logging.getLogger(__name__)
 
 WINDOW_SECONDS: dict[str, int] = {
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
     "1h": 3600,
     "6h": 21600,
     "24h": 86400,
@@ -68,6 +71,9 @@ REALTIME_REFRESH_AFTER_MS = 3000
 MAX_RANGE_DAYS = 90
 WINDOW_SECONDS[REALTIME_WINDOW] = REALTIME_WINDOW_SECONDS
 WINDOW_BUCKET_SECONDS: dict[str, int] = {
+    "5m": 15,
+    "15m": 30,
+    "30m": 60,
     "1h": 300,
     "6h": 300,
     "24h": 3600,
@@ -261,11 +267,11 @@ _INFLIGHT: dict[str, dict[str, Any]] = {}
 def cache_ttl() -> float:
     raw = os.environ.get("NDR_DASHBOARD_CACHE_TTL")
     if raw is None:
-        return 10.0
+        return 30.0
     try:
         return max(0.0, float(raw))
     except (TypeError, ValueError):
-        return 10.0
+        return 30.0
 
 
 def _inflight_wait_seconds() -> float:

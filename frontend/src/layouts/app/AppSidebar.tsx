@@ -7,7 +7,7 @@ import { hasRole } from '@/lib/permissions';
 import { APP_NAME_EN } from '@/lib/version';
 import { RuntimeVersionLabel, useRuntimeVersion } from '@/components/RuntimeVersion';
 import { cn } from '@/lib/cn';
-import { navRoutesByGroup, resolveActiveNav, type RouteDef } from '@/app/routes';
+import { navRoutesByGroup, preloadRoutePage, resolveActiveNav, type RouteDef } from '@/app/routes';
 import { selectRole, useAuthStore } from '@/stores/auth';
 import { useUiStore } from '@/stores/ui';
 
@@ -31,6 +31,8 @@ function SidebarLinkInner({ route, icon: Icon, collapsed, active, locked, onNavi
     <NavLink
       to={route.path}
       onClick={onNavigate}
+      onMouseEnter={() => preloadRoutePage(route.path)}
+      onFocus={() => preloadRoutePage(route.path)}
       aria-current={active ? 'page' : undefined}
       aria-label={collapsed ? label : undefined}
       title={collapsed ? undefined : locked ? `${label} · 需要更高权限` : undefined}

@@ -32,6 +32,7 @@ from app.domains.signatures.validation import (
     normalize_av_signature,
     normalize_ids_rule,
 )
+from app.core.schemas import BatchDeleteIn
 from app.models.signature import AppSignature, AvSignature, IdsRule
 
 from . import orchestrator, service
@@ -622,6 +623,42 @@ def delete_ids_rule(
     return Response(status_code=204)
 
 
+@router.post("/ids-rules/batch-delete", summary="批量删除 IDS 规则（内置规则跳过）")
+def batch_delete_ids_rules(
+    payload: BatchDeleteIn,
+    request: Request,
+    db=Depends(get_db),
+    user=Depends(require_role("analyst")),
+) -> dict[str, Any]:
+    ids = list(payload.ids)
+    found = {r.id: r for r in db.scalars(select(IdsRule).where(IdsRule.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for rule_id in ids:
+        row = found.get(rule_id)
+        if row is None:
+            missing_ids.append(rule_id)
+            continue
+        if row.is_builtin:
+            skipped.append({"id": rule_id, "reason": "builtin_immutable"})
+            continue
+        sid = row.sid
+        db.delete(row)
+        write_audit(
+            db, request=request, user=user, action="detection.ids_rule.delete",
+            resource_type="ids_rule", resource_id=sid, detail={"sid": sid, "batch": True},
+        )
+        deleted_ids.append(rule_id)
+    write_audit(
+        db, request=request, user=user, action="detection.ids_rule.batch_delete",
+        resource_type="ids_rule", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": len(skipped)},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
+
+
 # ---------------------------------------------------------------------------
 # AV signatures
 # ---------------------------------------------------------------------------
@@ -910,6 +947,42 @@ def delete_av_signature(
     )
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/av-signatures/batch-delete", summary="批量删除 AV 特征（内置特征跳过）")
+def batch_delete_av_signatures(
+    payload: BatchDeleteIn,
+    request: Request,
+    db=Depends(get_db),
+    user=Depends(require_role("analyst")),
+) -> dict[str, Any]:
+    ids = list(payload.ids)
+    found = {r.id: r for r in db.scalars(select(AvSignature).where(AvSignature.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for sig_id in ids:
+        row = found.get(sig_id)
+        if row is None:
+            missing_ids.append(sig_id)
+            continue
+        if row.is_builtin:
+            skipped.append({"id": sig_id, "reason": "builtin_immutable"})
+            continue
+        sid = row.signature_id
+        db.delete(row)
+        write_audit(
+            db, request=request, user=user, action="detection.av_signature.delete",
+            resource_type="av_signature", resource_id=sid, detail={"signature_id": sid, "batch": True},
+        )
+        deleted_ids.append(sig_id)
+    write_audit(
+        db, request=request, user=user, action="detection.av_signature.batch_delete",
+        resource_type="av_signature", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": len(skipped)},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1292,42 @@ def delete_app_signature(
     )
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/app-signatures/batch-delete", summary="批量删除应用特征（内置特征跳过）")
+def batch_delete_app_signatures(
+    payload: BatchDeleteIn,
+    request: Request,
+    db=Depends(get_db),
+    user=Depends(require_role("analyst")),
+) -> dict[str, Any]:
+    ids = list(payload.ids)
+    found = {r.id: r for r in db.scalars(select(AppSignature).where(AppSignature.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for sig_id in ids:
+        row = found.get(sig_id)
+        if row is None:
+            missing_ids.append(sig_id)
+            continue
+        if row.is_builtin:
+            skipped.append({"id": sig_id, "reason": "builtin_immutable"})
+            continue
+        app_id = row.app_id
+        db.delete(row)
+        write_audit(
+            db, request=request, user=user, action="detection.app_signature.delete",
+            resource_type="app_signature", resource_id=app_id, detail={"app_id": app_id, "batch": True},
+        )
+        deleted_ids.append(sig_id)
+    write_audit(
+        db, request=request, user=user, action="detection.app_signature.batch_delete",
+        resource_type="app_signature", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": len(skipped)},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
 
 
 # ---------------------------------------------------------------------------

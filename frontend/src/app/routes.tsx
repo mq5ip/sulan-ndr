@@ -426,6 +426,50 @@ const detailRoutes: RouteDef[] = [
   },
 ];
 
+/** 路由页面 chunk 预取表（侧栏悬停/聚焦时调用，提前下载对应页面分包，降低切换等待）。 */
+const PAGE_IMPORTS: Record<string, () => Promise<unknown>> = {
+  '/screen/overview': () => import('@/pages/screen/OverviewPage'),
+  '/screen/topology': () => import('@/pages/screen/TopologyPage'),
+  '/screen/geo': () => import('@/pages/screen/GeoPage'),
+  '/screen/attack-chain': () => import('@/pages/screen/AttackChainPage'),
+  '/dashboard': () => import('@/pages/dashboard/DashboardPage'),
+  '/capture': () => import('@/pages/capture/CapturePage'),
+  '/detection': () => import('@/pages/detection/DetectionPage'),
+  '/events': () => import('@/pages/events/EventsPage'),
+  '/alerts': () => import('@/pages/alerts/AlertsPage'),
+  '/search': () => import('@/pages/search/SearchPage'),
+  '/assets': () => import('@/pages/assets/AssetsPage'),
+  '/intel': () => import('@/pages/intel/IntelPage'),
+  '/ai': () => import('@/pages/ai/AiPage'),
+  '/reports': () => import('@/pages/reports/ReportsPage'),
+  '/response': () => import('@/pages/response/ResponsePage'),
+  '/notifications': () => import('@/pages/notifications/NotificationsPage'),
+  '/logs': () => import('@/pages/logs/LogsPage'),
+  '/distributed': () => import('@/pages/distributed/DistributedPage'),
+  '/network': () => import('@/pages/network/NetworkPage'),
+  '/system': () => import('@/pages/system/SystemPage'),
+  '/system/upgrade': () => import('@/pages/system/UpgradePage'),
+  '/system/host': () => import('@/pages/system/HostMonitorPage'),
+  '/system/users': () => import('@/pages/system/UsersPage'),
+  '/system/audit': () => import('@/pages/system/AuditPage'),
+  '/about': () => import('@/pages/about/AboutPage'),
+  '/account/security': () => import('@/pages/account/AccountSecurityPage'),
+  '/account/appearance': () => import('@/pages/account/AccountAppearancePage'),
+};
+
+const preloadedPages = new Set<string>();
+
+/** 预取路由页面 chunk（幂等；失败静默忽略，真正导航时由 RouteChunkErrorBoundary 兜底）。 */
+export function preloadRoutePage(path: string): void {
+  if (preloadedPages.has(path)) return;
+  const loader = PAGE_IMPORTS[path];
+  if (!loader) return;
+  preloadedPages.add(path);
+  void loader().catch(() => {
+    preloadedPages.delete(path);
+  });
+}
+
 export const screenNavRoutes: RouteDef[] = screenRoutes;
 export const consoleNavRoutes: RouteDef[] = consoleRoutes.filter((r) => !r.hidden);
 export const navRoutes: RouteDef[] = [...screenRoutes, ...consoleRoutes].filter((r) => !r.hidden);

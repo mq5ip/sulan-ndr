@@ -6,6 +6,7 @@ import { Columns3, GitBranch, List, Plus, RefreshCw, ShieldAlert, Siren, Target,
 import {
   Banner,
   Button,
+  ConfirmDialog,
   DataTable,
   Field,
   FilterBar,
@@ -26,6 +27,8 @@ import { ApiError, errorMessage } from '@/api/client';
 import { incidentsApi } from '@/api/ops/incidents';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import type { IncidentCreatePayload, IncidentRecord } from '@/types/ops';
 
 const EVENT_DEFAULTS = { q: '', severity: '', status: '', priority: '', attack_type: '', range: '' };
@@ -115,6 +118,11 @@ export default function EventsPage() {
   const [createError, setCreateError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [creating, setCreating] = useState(false);
+  const batch = useBatchDelete({
+    remove: (ids) => incidentsApi.batchRemove(ids),
+    onDeleted: () => void qc.invalidateQueries({ queryKey: ['ops', 'incidents'] }),
+    entityLabel: '事件',
+  });
 
   const listParams = useMemo(() => {
     const base = buildEventParams(LQ.filters, qDebounced);
@@ -414,6 +422,18 @@ export default function EventsPage() {
           ) : null}
         </FilterBar>
 
+        {!isKanban ? (
+          <BatchDeleteBar
+            count={batch.count}
+            entityLabel="事件"
+            minRole="admin"
+            busy={batch.busy}
+            deniedTip="批量删除事件需要管理员权限"
+            onDelete={batch.ask}
+            onClear={batch.clear}
+          />
+        ) : null}
+
         {isKanban ? (
           <div className="space-y-3 p-3">
             {isKanban && total > 100 ? (
@@ -479,6 +499,8 @@ export default function EventsPage() {
             onRetry={() => void listQuery.refetch()}
             initialVisibleRows={10}
             bare
+            selectedKeys={batch.selected}
+            onSelectionChange={batch.setSelected}
             onRowClick={(r) => navigate(`/events/${r.id}`)}
             sorting={LQ.sorting}
             onSortingChange={LQ.makeSortHandler(EVENT_SORT_MAP)}
@@ -577,6 +599,24 @@ export default function EventsPage() {
           <p className="text-caption text-ink-3">事件创建后可在详情页通过「关联告警」合并已有告警，或从事件中移除误关联的告警（拆分）；所有变更写入事件时间线与审计日志。</p>
         </div>
       </Modal>
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除事件（${batch.count} 起）？`}
+        target={batch.ids.length > 0 ? `事件 ID：${batch.ids.slice(0, 12).join('、')}${batch.ids.length > 12 ? ` 等 ${batch.ids.length} 起` : ''}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">
+          删除后不可恢复；所选事件关联的告警会解除关联（告警本身保留），攻击链、评论与时间线会一并清理。该操作写入审计日志（incident.batch_delete），需要管理员权限。
+        </p>
+      </ConfirmDialog>
     </div>
   );
 }

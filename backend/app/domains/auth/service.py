@@ -1080,6 +1080,63 @@ def delete_user(db: Session, target: User, actor: User, request: Any = None) -> 
     db.commit()
 
 
+def batch_delete_users(db: Session, user_ids: list[int], actor: User, request: Any = None) -> dict[str, Any]:
+    """Disable multiple users (admin); self / last-admin candidates are skipped."""
+    ids: list[int] = []
+    for raw in user_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {u.id: u for u in db.scalars(select(User).where(User.id.in_(ids))).all()}
+    now = utcnow()
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    disabled_admin = 0
+    for uid in ids:
+        target = found.get(uid)
+        if target is None:
+            missing_ids.append(uid)
+            continue
+        if target.id == actor.id:
+            skipped.append({"id": uid, "reason": "self_delete"})
+            continue
+        if target.role == Role.ADMIN and target.is_active:
+            remaining = _active_admin_count(db, exclude_id=target.id) - disabled_admin
+            if remaining <= 0:
+                skipped.append({"id": uid, "reason": "last_admin"})
+                continue
+        was_active = bool(target.is_active)
+        if target.role == Role.ADMIN and was_active:
+            disabled_admin += 1
+        target.is_active = False
+        target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
+        _revoke_all_refresh(db, target.id, now)
+        _revoke_all_api_tokens(db, target.id, now)
+        target.updated_at = now
+        db.flush()
+        _audit(
+            db, request, "user.delete", "user", user=actor, resource_id=target.id,
+            outcome="success", status_code=204, detail={"username": target.username, "batch": True},
+        )
+        deleted_ids.append(uid)
+    _audit(
+        db, request, "user.batch_delete", "user", user=actor, resource_id=None,
+        outcome="success", status_code=200,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": len(skipped)},
+    )
+    db.commit()
+    return {
+        "deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids,
+        "skipped": skipped,
+    }
+
+
 # ---------------------------------------------------------------------------
 # API tokens
 # ---------------------------------------------------------------------------

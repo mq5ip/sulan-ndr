@@ -9,6 +9,8 @@ import {
 } from '@/components/ui';
 import { PageHeader, SectionCard, StatCard } from '@/components/domain';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { aiApi, type Rec } from '@/api/ops/ai';
 import { errorMessage } from '@/api/client';
 import { useListQuery } from '@/hooks/useListQuery';
@@ -59,6 +61,15 @@ export default function InsightsTab({ onOpenChat }: { onOpenChat?: () => void })
   const [prefillNotice, setPrefillNotice] = useState<string | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Rec | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => aiApi.batchDeleteInsights(ids),
+    onDeleted: () => {
+      if (deleteTarget) setDeleteTarget(null);
+      if (detailId != null && batch.selected.has(String(detailId))) setDetailId(null);
+      void qc.invalidateQueries({ queryKey: ['ops', 'ai', 'insights'] });
+    },
+    entityLabel: 'AI 洞察',
+  });
   const prefillHandledRef = useRef<string | null>(null);
 
   const detailQuery = useQuery({
@@ -156,8 +167,10 @@ export default function InsightsTab({ onOpenChat }: { onOpenChat?: () => void })
             <RoleButton minRole="analyst" size="sm" icon={<Plus size={14} />} onClick={openCreate}>生成洞察</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="AI 洞察" minRole="analyst" busy={batch.busy} deniedTip="批量删除 AI 洞察需要分析员及以上权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
           columns={columns} data={items} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={query.isLoading} error={query.error ? errorMessage(query.error, '加载失败') : null} onRetry={() => void query.refetch()}
           emptyTitle="暂无 AI 洞察" emptyDescription="选择告警、事件或样本生成研判结论，或从告警/事件详情页发起 AI 研判。"
           onRowClick={(r) => setDetailId(Number(r.id))}
@@ -210,6 +223,12 @@ export default function InsightsTab({ onOpenChat }: { onOpenChat?: () => void })
         {detail ? <InsightDetail data={detail} /> : null}
       </Drawer>
 
+      <ConfirmDialog
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }} tone="danger"
+        title={`批量删除 ${batch.count} 条 AI 洞察？`} target={`已选 ${batch.count} 条洞察`}
+        impact={<ul className="list-disc space-y-1 pl-4 text-small"><li>洞察结论与原始响应将被删除</li><li>不影响关联的告警、事件与证据</li></ul>}
+        confirmLabel="批量删除洞察" loading={batch.busy} error={batch.error} onConfirm={() => void batch.confirm()}
+      />
       <ConfirmDialog
         open={deleteTarget != null} onOpenChange={(o) => { if (!o) setDeleteTarget(null); }} tone="danger" title="确认删除该 AI 洞察？"
         target={deleteTarget ? `${KIND_LABEL[String(deleteTarget.kind)] ?? deleteTarget.kind} #${deleteTarget.id}` : undefined}

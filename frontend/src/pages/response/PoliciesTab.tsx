@@ -7,6 +7,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { Dash, OpsErrorBanner, RoleButton } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { useListQuery } from '@/hooks/useListQuery';
 import { responseApi } from '@/api/ops/response';
 import { errorMessage } from '@/api/client';
@@ -113,6 +115,11 @@ export function PoliciesTab() {
   const [formError, setFormError] = useState<string | null>(null);
   const [gateError, setGateError] = useState<EnvGateGuideState | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => responseApi.batchDeletePolicies(ids),
+    onDeleted: () => { setDeleteTarget(null); void qc.invalidateQueries({ queryKey: ['ops', 'response'] }); },
+    entityLabel: '响应策略',
+  });
 
   const isEdit = modal?.mode === 'edit';
   const setF = (patch: Partial<PolicyForm>) => setForm((f) => ({ ...f, ...patch }));
@@ -253,8 +260,9 @@ export function PoliciesTab() {
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新建策略</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="响应策略" minRole="admin" busy={batch.busy} deniedTip="批量删除响应策略需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
-          columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading}
+          columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading} selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           error={listQuery.error ? errorMessage(listQuery.error, '加载失败') : null} onRetry={() => void listQuery.refetch()}
           emptyTitle="尚未配置响应策略" emptyDescription="将告警条件与联动动作绑定：命中条件时按策略模式进入审批、自动执行或演练。"
           emptyAction={<RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新建策略</RoleButton>}
@@ -387,6 +395,12 @@ export function PoliciesTab() {
       >
         {deleteTarget ? <p className="text-body text-ink-2">确定删除策略 <span className="font-medium text-ink-1">{String(deleteTarget.name)}</span>（{ACTION_LABEL[String(deleteTarget.action_type)] ?? deleteTarget.action_type}）吗？</p> : null}
       </ConfirmDialog>
+      <ConfirmDialog
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 条响应策略？`} target={`已选 ${batch.count} 条策略`}
+        impact={<span>存在未终态响应动作的策略会被跳过并保留；其余策略删除后已结束动作与策略的关联会被解除，历史动作记录保留。</span>}
+        confirmLabel="批量删除策略" loading={batch.busy} error={batch.error} onConfirm={() => void batch.confirm()}
+      />
       {devices.length === 0 && !devicesQuery.isLoading ? <p className="flex items-center gap-1 text-caption text-ink-3"><Dash /> 尚未配置响应设备，新建策略前请先到「防火墙设备」页签新建设备。</p> : null}
     </div>
   );

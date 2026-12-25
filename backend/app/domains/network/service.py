@@ -1000,6 +1000,43 @@ def delete_route(db: Session, route_id: int, *, request: Any, user: Any) -> None
     db.commit()
 
 
+def batch_delete_routes(db: Session, route_ids: list[int], *, request: Any, user: Any) -> dict[str, Any]:
+    ids: list[int] = []
+    for raw in route_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {r.id: r for r in db.scalars(select(StaticRoute).where(StaticRoute.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for rid in ids:
+        row = found.get(rid)
+        if row is None:
+            missing_ids.append(rid)
+            continue
+        db.delete(row)
+        deleted_ids.append(rid)
+    db.flush()
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="network.route.batch_delete",
+        resource_type="network_route",
+        resource_id=None,
+        outcome="success",
+        status_code=200,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 def list_routes(
     db: Session,
     params: Any,

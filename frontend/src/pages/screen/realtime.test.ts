@@ -8,6 +8,7 @@ import {
   REALTIME_STALE_AFTER_MS,
   buildRealtimeBrief,
   buildRealtimeDetailRows,
+  dashboardOverviewRefetchInterval,
   deriveRealtimeStatus,
   describeFreshness,
   formatBps,
@@ -52,12 +53,14 @@ function sample(overrides: Partial<RealtimeStatusResponse> = {}): RealtimeStatus
 }
 
 describe('T61 时间窗定义', () => {
-  it('SCREEN_WINDOWS 以实时置前，并保留 1H/6H/24H/7D/30D', () => {
-    expect(SCREEN_WINDOWS.map((w) => w.key)).toEqual(['realtime', '1h', '6h', '24h', '7d', '30d']);
+  it('SCREEN_WINDOWS 以实时置前，紧跟 5M/15M/30M，并保留 1H/6H/24H/7D/30D', () => {
+    expect(SCREEN_WINDOWS.map((w) => w.key)).toEqual(['realtime', '5m', '15m', '30m', '1h', '6h', '24h', '7d', '30d']);
     const rt = SCREEN_WINDOWS[0];
     expect(rt.label).toBe('实时');
     expect(rt.long).toBe('实时状态 · 最近60秒');
-    expect(SCREEN_WINDOWS.map((w) => w.label)).toEqual(['实时', '1H', '6H', '24H', '7D', '30D']);
+    expect(SCREEN_WINDOWS.map((w) => w.label)).toEqual(['实时', '5M', '15M', '30M', '1H', '6H', '24H', '7D', '30D']);
+    const short = SCREEN_WINDOWS.filter((w) => ['5m', '15m', '30m'].includes(w.key));
+    expect(short.map((w) => w.long)).toEqual(['最近 5 分钟', '最近 15 分钟', '最近 30 分钟']);
   });
 
   it('resolveScreenWindow 接受 realtime、非法值/缺失回落默认实时；显式 fallback 仍生效', () => {
@@ -65,17 +68,22 @@ describe('T61 时间窗定义', () => {
     expect(resolveScreenWindow(undefined)).toBe('realtime');
     expect(resolveScreenWindow(null)).toBe('realtime');
     expect(resolveScreenWindow('')).toBe('realtime');
-    expect(resolveScreenWindow('15m')).toBe('realtime');
+    expect(resolveScreenWindow('15m')).toBe('15m');
+    expect(resolveScreenWindow('5m')).toBe('5m');
+    expect(resolveScreenWindow('30m')).toBe('30m');
+    expect(resolveScreenWindow('10m')).toBe('realtime');
     expect(resolveScreenWindow('24h')).toBe('24h');
     expect(resolveScreenWindow('30d')).toBe('30d');
     expect(resolveScreenWindow('REALTIME')).toBe('realtime');
     expect(resolveScreenWindow('30d', '24h')).toBe('30d');
-    expect(resolveScreenWindow('15m', '24h')).toBe('24h');
+    expect(resolveScreenWindow('10m', '24h')).toBe('24h');
+    expect(resolveScreenWindow('15m', '24h')).toBe('15m');
     expect(resolveScreenWindow(null, '30d')).toBe('30d');
     expect(resolveScreenWindow('', '30d')).toBe('30d');
     expect(resolveScreenWindow('REALTIME', '24h')).toBe('24h');
     expect(isScreenWindow('realtime')).toBe(true);
-    expect(isScreenWindow('15m')).toBe(false);
+    expect(isScreenWindow('15m')).toBe(true);
+    expect(isScreenWindow('10m')).toBe(false);
     expect(isScreenWindow(undefined)).toBe(false);
   });
 
@@ -89,6 +97,11 @@ describe('T61 时间窗定义', () => {
     expect(Date.parse(h1.end) - Date.parse(h1.start)).toBe(3_600_000);
     const d7 = screenWindowRange('7d', now)!;
     expect(Date.parse(d7.end) - Date.parse(d7.start)).toBe(7 * 86_400_000);
+    for (const [w, span] of [['5m', 5 * 60_000], ['15m', 15 * 60_000], ['30m', 30 * 60_000]] as const) {
+      const r = screenWindowRange(w, now)!;
+      expect(Date.parse(r.end) - Date.parse(r.start)).toBe(span);
+      expect(r.end).toBe('2026-12-15T08:00:00.000Z');
+    }
   });
 });
 
@@ -104,7 +117,11 @@ describe('T61 刷新间隔选择与退避', () => {
     expect(normalizeRefreshMs('5000')).toBe(5000);
   });
 
-  it('非 realtime 窗口不轮询；realtime 使用 refresh_after_ms', () => {
+  it('5m/15m/30m 短时窗口按 15s 轮询，页面隐藏/暂停时不轮询，其他历史窗口不轮询；realtime 使用 refresh_after_ms', () => {
+    for (const w of ['5m', '15m', '30m'] as const) {
+      expect(screenQueryRefetchInterval(w, { state: { status: 'success', data: {} } }, { paused: true })).toBe(false);
+      expect(dashboardOverviewRefetchInterval(w, { hidden: false, paused: false })).toBe(15_000);
+    }
     expect(realtimeRefetchInterval('24h')).toBe(false);
     expect(realtimeRefetchInterval('30d', { refreshAfterMs: 3000 })).toBe(false);
     expect(realtimeRefetchInterval('realtime')).toBe(3000);

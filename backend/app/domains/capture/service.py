@@ -29,6 +29,7 @@ from app.core import (
     session_scope,
     settings,
     utcnow,
+    write_audit,
 )
 from app.core.events import PENDING_EVENTS_KEY
 from app.core.settings_service import demo_setting_disabled
@@ -2216,6 +2217,50 @@ def delete_task(db: Session, task: CaptureTask, *, user: Any = None) -> None:
     db.commit()
 
 
+def batch_delete_tasks(db: Session, task_ids: list[int], *, user: Any = None) -> dict[str, Any]:
+    """Delete multiple capture tasks in one transaction; busy tasks are skipped with reasons."""
+    ids: list[int] = []
+    for raw in task_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {t.id: t for t in db.scalars(select(CaptureTask).where(CaptureTask.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for task_id in ids:
+        task = found.get(task_id)
+        if task is None:
+            missing_ids.append(task_id)
+            continue
+        if task.status in BUSY_DELETE_STATUSES:
+            skipped.append({"id": task_id, "reason": f"任务当前状态为 {task.status}，请先停止后再删除"})
+            continue
+        handle = _get_runner(task.id)
+        if handle is not None:
+            handle.stop_event.set()
+        _live_unregister(task.id)
+        db.execute(update(PcapFile).where(PcapFile.capture_task_id == task.id).values(capture_task_id=None))
+        db.execute(update(Flow).where(Flow.capture_task_id == task.id).values(capture_task_id=None))
+        db.delete(task)
+        deleted_ids.append(task_id)
+    db.flush()
+    write_audit(
+        db,
+        action="capture.task.batch_delete",
+        resource_type="capture_task",
+        resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": skipped[:50]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
+
+
 def update_task(db: Session, task: CaptureTask, data: Any, *, user: Any = None) -> CaptureTask:
     """Partial task update (E-02). While running/paused only restart_policy is editable."""
     fields = set(getattr(data, "model_fields_set", None) or set())
@@ -2392,6 +2437,57 @@ def delete_pcap(db: Session, pcap: PcapFile, *, user: Any = None) -> None:
             storage.delete_stored_file(storage_path)
         except Exception:
             logger.exception("failed to delete stored pcap %s", storage_path)
+
+
+def batch_delete_pcaps(db: Session, pcap_ids: list[int], *, user: Any = None) -> dict[str, Any]:
+    """Delete multiple PCAP files in one transaction; referenced files are skipped with reasons."""
+    ids: list[int] = []
+    for raw in pcap_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {p.id: p for p in db.scalars(select(PcapFile).where(PcapFile.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    stale_paths: list[str] = []
+    for pcap_id in ids:
+        pf = found.get(pcap_id)
+        if pf is None:
+            missing_ids.append(pcap_id)
+            continue
+        refs = pcap_references(db, pf.id)
+        if refs:
+            skipped.append({"id": pcap_id, "reason": "PCAP 文件仍被告警/攻击链证据引用，无法删除"})
+            continue
+        stale_paths.append(pf.storage_path)
+        db.delete(pf)
+        deleted_ids.append(pcap_id)
+    db.flush()
+    remaining_paths: set[str] = set()
+    if stale_paths:
+        remaining_paths = set(
+            db.scalars(select(PcapFile.storage_path).where(PcapFile.storage_path.in_(list(set(stale_paths))))).all()
+        )
+    write_audit(
+        db,
+        action="capture.pcap.batch_delete",
+        resource_type="pcap_file",
+        resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": skipped[:50]},
+    )
+    db.commit()
+    for path in dict.fromkeys(p for p in stale_paths if p and p not in remaining_paths):
+        try:
+            storage.delete_stored_file(path)
+        except Exception:
+            logger.exception("failed to delete stored pcap %s", path)
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
 
 
 def _flow_raw_packets(db: Session, flow: Flow) -> tuple[PcapFile | None, list[RawPacket]]:

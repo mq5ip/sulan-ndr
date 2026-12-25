@@ -28,6 +28,8 @@ import { saveBlob } from '@/api/ops/download';
 import { useListQuery } from '@/hooks/useListQuery';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, TagList, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { ImportTextModal, type ImportSummary } from '@/components/ops/ImportTextModal';
 import type { AvSignature } from '@/types/ops';
 
@@ -405,6 +407,11 @@ export function AvSignaturesTab() {
   const [editing, setEditing] = useState<AvSignature | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleting, setDeleting] = useState<AvSignature | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => detectionApi.batchDeleteAvSignatures(ids),
+    onDeleted: () => invalidate(),
+    entityLabel: 'AV 特征',
+  });
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -657,10 +664,21 @@ export function AvSignaturesTab() {
         </div>
       ) : null}
 
+      <BatchDeleteBar
+        count={batch.count}
+        entityLabel="AV 特征"
+        minRole="analyst"
+        busy={batch.busy}
+        deniedTip="批量删除 AV 特征需要分析员及以上权限"
+        onDelete={batch.ask}
+        onClear={batch.clear}
+      />
       <DataTable<AvSignature>
         columns={columns}
         data={rows}
         rowKey={(r) => String(r.id)}
+        selectedKeys={batch.selected}
+        onSelectionChange={batch.setSelected}
         loading={query.isLoading}
         error={query.isError ? errorMessage(query.error, 'AV 特征加载失败') : null}
         onRetry={() => void query.refetch()}
@@ -778,6 +796,21 @@ export function AvSignaturesTab() {
           invalidate();
         }}
       />
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除 AV 特征（${batch.count} 条）？`}
+        target={batch.ids.length > 0 ? `特征 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">内置特征会自动跳过，仅删除自定义特征；删除后不可恢复并写入审计日志。</p>
+      </ConfirmDialog>
     </div>
   );
 }

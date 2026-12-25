@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core import AppError, ValidationAppError, get_db
 from app.core.deps import require_admin, require_analyst, require_role
 from app.core.pagination import PageParams
+from app.core.schemas import BatchDeleteIn
 from app.models.auth import User
 from app.models.log import LogSource
 
@@ -134,6 +135,16 @@ def delete_source(
     source = service.get_source_or_404(db, source_id)
     service.delete_source(db, source, request=request, user=actor)
     return Response(status_code=204)
+
+
+@router.post("/sources/batch-delete", summary="批量删除日志源")
+def batch_delete_sources(
+    body: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_admin),
+) -> dict:
+    return service.batch_delete_sources(db, list(body.ids), request=request, user=actor)
 
 
 @router.post("/sources/{source_id}/start")

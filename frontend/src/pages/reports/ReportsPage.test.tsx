@@ -97,10 +97,14 @@ describe('ReportsPage 导出格式', () => {
     const jsonRow = await findRow('JSON 预览报告');
     const docxRow = await findRow('Word 专项报告');
     const pdfRow = await findRow('PDF 通报报告');
-    expect(within(mdRow).getAllByRole('cell')[2].textContent).toBe('Markdown');
-    expect(within(jsonRow).getAllByRole('cell')[2].textContent).toBe('JSON');
-    expect(within(docxRow).getAllByRole('cell')[2].textContent).toBe('Word (.docx)');
-    expect(within(pdfRow).getAllByRole('cell')[2].textContent).toBe('PDF (.pdf)');
+    // 批量删除接入后表格首列为多选列：按表头定位「格式」列，避免依赖固定下标。
+    const headers = screen.getAllByRole('columnheader').map((h) => h.textContent?.trim() ?? '');
+    const formatCol = headers.findIndex((h) => h === '格式');
+    expect(formatCol).toBeGreaterThanOrEqual(0);
+    expect(within(mdRow).getAllByRole('cell')[formatCol].textContent).toBe('Markdown');
+    expect(within(jsonRow).getAllByRole('cell')[formatCol].textContent).toBe('JSON');
+    expect(within(docxRow).getAllByRole('cell')[formatCol].textContent).toBe('Word (.docx)');
+    expect(within(pdfRow).getAllByRole('cell')[formatCol].textContent).toBe('PDF (.pdf)');
     // 每种格式的报告都可以按需导出为四种下载格式。
     expect(within(pdfRow).getAllByRole('button').map((b) => b.textContent?.trim())).toEqual(expect.arrayContaining(['MD', 'JSON', 'DOCX', 'PDF']));
   });

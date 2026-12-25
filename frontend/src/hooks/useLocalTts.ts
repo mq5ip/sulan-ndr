@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   DEFAULT_TTS_PREFS, applyTtsPrefs, clampTtsRate, clampTtsVolume, getTtsPrefsSnapshot, hasChineseVoice,
-  isChineseVoice, isSpeechSupported, listTtsVoices, sortVoicesForChinese, subscribeTtsPrefs, writeTtsPrefs,
+  isChineseVoice, isSpeechSupported, listTtsVoices, sanitizeSpeechText, sortVoicesForChinese, subscribeTtsPrefs, writeTtsPrefs,
   type TtsPrefs,
 } from '@/lib/tts';
 
@@ -104,7 +104,7 @@ export function useLocalTts(): UseLocalTtsResult {
   }, []);
 
   const speak = useCallback((text: string, options: SpeakOptions = {}): boolean => {
-    const content = String(text ?? '').trim();
+    const content = sanitizeSpeechText(String(text ?? ''));
     if (!content) return false;
     if (!isSpeechSupported()) {
       const msg = '当前浏览器不支持本地语音合成（speechSynthesis），请使用 Chrome / Edge 等现代浏览器';
@@ -164,7 +164,7 @@ export function useLocalTts(): UseLocalTtsResult {
 
 /** 不依赖 React 的快捷朗读（供屏幕大屏 hook 在非组件上下文中复用偏好） */
 export function speakWithLocalTts(text: string, options: SpeakOptions & { prefs?: TtsPrefs } = {}): boolean {
-  const content = String(text ?? '').trim();
+  const content = sanitizeSpeechText(String(text ?? ''));
   if (!content || !isSpeechSupported()) return false;
   try {
     const synth = window.speechSynthesis;

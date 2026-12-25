@@ -640,6 +640,84 @@ def delete_device(db: Session, device: FirewallDevice, *, request: Any = None, u
                 resource_type="firewall_device", resource_id=name, detail={"name": name})
 
 
+def batch_delete_devices(db: Session, device_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    ids = _dedupe_positive_ids(device_ids)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {d.id: d for d in db.scalars(select(FirewallDevice).where(FirewallDevice.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for did in ids:
+        device = found.get(did)
+        if device is None:
+            missing_ids.append(did)
+            continue
+        actions = db.scalar(select(func.count()).select_from(ResponseAction).where(ResponseAction.firewall_device_id == device.id)) or 0
+        policies = db.scalar(select(func.count()).select_from(ResponsePolicy).where(ResponsePolicy.device_id == device.id)) or 0
+        if actions or policies:
+            skipped.append({"id": did, "reason": "设备仍被响应动作或策略引用，无法删除"})
+            continue
+        db.delete(device)
+        deleted_ids.append(did)
+    db.flush()
+    write_audit(
+        db, request=request, user=user, action="response.firewall.batch_delete",
+        resource_type="firewall_device", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": skipped[:50]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
+
+
+def batch_delete_policies(db: Session, policy_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    ids = _dedupe_positive_ids(policy_ids)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {p.id: p for p in db.scalars(select(ResponsePolicy).where(ResponsePolicy.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for pid in ids:
+        policy = found.get(pid)
+        if policy is None:
+            missing_ids.append(pid)
+            continue
+        active = db.scalar(
+            select(func.count()).select_from(ResponseAction).where(
+                ResponseAction.policy_id == policy.id,
+                ResponseAction.status.in_(("pending_approval", "pending", "running")),
+            )
+        ) or 0
+        if active:
+            skipped.append({"id": pid, "reason": "策略存在未终态响应动作，无法删除"})
+            continue
+        for action in db.scalars(select(ResponseAction).where(ResponseAction.policy_id == policy.id)).all():
+            action.policy_id = None
+        db.delete(policy)
+        deleted_ids.append(pid)
+    db.flush()
+    write_audit(
+        db, request=request, user=user, action="response.policy.batch_delete",
+        resource_type="response_policy", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": skipped[:50]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
+
+
+def _dedupe_positive_ids(raw_ids: Any) -> list[int]:
+    ids: list[int] = []
+    for raw in raw_ids or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    return ids
+
+
 def test_device(db: Session, device: FirewallDevice, *, request: Any = None, user: Any = None) -> dict[str, Any]:
     simulated = bool(device.is_simulated or device.mode != "live")
     if not simulated and not live_runtime_enabled(db):

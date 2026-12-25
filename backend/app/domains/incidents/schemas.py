@@ -333,6 +333,18 @@ def _evidence_field(alert: Any, include: bool) -> Any:
     return {"_truncated": True, "text": text[:EVIDENCE_LIMIT]}
 
 
+def alert_rule_name(alert: Any) -> str | None:
+    """Best-effort trigger rule / signature name from the alert evidence blob."""
+    raw = getattr(alert, "evidence", None) if not isinstance(alert, dict) else alert.get("evidence")
+    if not isinstance(raw, dict):
+        return None
+    for key in ("rule_name", "signature_name", "app_name", "rule", "name", "category"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:160]
+    return None
+
+
 def alert_to_dict(alert: Any, *, include_evidence: bool = False) -> dict[str, Any]:
     mitre_tactic, mitre_technique = resolve_alert_mitre(alert)
     data: dict[str, Any] = {
@@ -349,6 +361,7 @@ def alert_to_dict(alert: Any, *, include_evidence: bool = False) -> dict[str, An
         "rule_id": alert.rule_id,
         "rule_sid": alert.rule_sid,
         "av_signature_id": alert.av_signature_id,
+        "rule_name": alert_rule_name(alert),
         "mitre_tactic": mitre_tactic,
         "mitre_technique": mitre_technique,
         "kill_chain_phase": alert.kill_chain_phase,

@@ -3,10 +3,13 @@
 import type { AlertOut, Severity } from '@/types/api';
 import type { AttackChain, AttackChainEdge, AttackChainNode } from '@/types/ops';
 
-export type ScreenWindow = 'realtime' | '1h' | '6h' | '24h' | '7d' | '30d';
+export type ScreenWindow = 'realtime' | '5m' | '15m' | '30m' | '1h' | '6h' | '24h' | '7d' | '30d';
 
 export const SCREEN_WINDOWS: { key: ScreenWindow; label: string; long: string }[] = [
   { key: 'realtime', label: '实时', long: '实时状态 · 最近60秒' },
+  { key: '5m', label: '5M', long: '最近 5 分钟' },
+  { key: '15m', label: '15M', long: '最近 15 分钟' },
+  { key: '30m', label: '30M', long: '最近 30 分钟' },
   { key: '1h', label: '1H', long: '最近 1 小时' },
   { key: '6h', label: '6H', long: '最近 6 小时' },
   { key: '24h', label: '24H', long: '最近 24 小时' },

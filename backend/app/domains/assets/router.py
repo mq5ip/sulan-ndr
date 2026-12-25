@@ -9,7 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.core import get_db
 from app.core.deps import require_role
+from app.core.errors import ValidationAppError
 from app.core.pagination import PageParams
+from app.core.schemas import BatchDeleteIn
 from app.models.auth import User
 
 from . import network, service
@@ -258,6 +260,17 @@ def create_asset(
 ) -> dict:
     asset = service.create_asset(db, payload, request=request, user=actor)
     return asset_to_dict(asset)
+
+
+@router.post("/batch-delete", summary="批量删除资产（管理员）")
+def batch_delete_assets(
+    request: Request,
+    payload: BatchDeleteIn,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_role("admin")),
+) -> dict:
+    """Delete multiple assets by id; returns deleted/missing ids (single transaction)."""
+    return service.batch_delete_assets(db, list(payload.ids), request=request, user=actor)
 
 
 @router.post("/batch-subnet", status_code=201)

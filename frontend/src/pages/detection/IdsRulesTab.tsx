@@ -30,6 +30,8 @@ import { saveBlob } from '@/api/ops/download';
 import { useListQuery } from '@/hooks/useListQuery';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, TagList, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { ImportTextModal, type ImportSummary } from '@/components/ops/ImportTextModal';
 import type { IdsRule } from '@/types/ops';
 
@@ -392,6 +394,11 @@ export function IdsRulesTab() {
   const [editing, setEditing] = useState<IdsRule | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleting, setDeleting] = useState<IdsRule | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => detectionApi.batchDeleteIdsRules(ids),
+    onDeleted: () => invalidate(),
+    entityLabel: 'IDS 规则',
+  });
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -662,10 +669,21 @@ export function IdsRulesTab() {
         </div>
       ) : null}
 
+      <BatchDeleteBar
+        count={batch.count}
+        entityLabel="IDS 规则"
+        minRole="analyst"
+        busy={batch.busy}
+        deniedTip="批量删除 IDS 规则需要分析员及以上权限"
+        onDelete={batch.ask}
+        onClear={batch.clear}
+      />
       <DataTable<IdsRule>
         columns={columns}
         data={rows}
         rowKey={(r) => String(r.id)}
+        selectedKeys={batch.selected}
+        onSelectionChange={batch.setSelected}
         loading={query.isLoading}
         error={query.isError ? errorMessage(query.error, 'IDS 规则加载失败') : null}
         onRetry={() => void query.refetch()}
@@ -816,6 +834,21 @@ export function IdsRulesTab() {
           invalidate();
         }}
       />
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除 IDS 规则（${batch.count} 条）？`}
+        target={batch.ids.length > 0 ? `规则 ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">内置规则会自动跳过，仅删除自定义规则；删除后不可恢复并写入审计日志。</p>
+      </ConfirmDialog>
     </div>
   );
 }

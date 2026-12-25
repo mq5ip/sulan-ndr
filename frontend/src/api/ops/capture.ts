@@ -1,5 +1,5 @@
 import { api } from '@/api/client';
-import type { Page } from '@/types/api';
+import type { BatchDeleteResult, Page } from '@/types/api';
 import type { FlowDetail, RecoveredFileItem } from '@/types/ops';
 import { downloadFile, fetchBlob, saveBlob } from './download';
 
@@ -280,6 +280,9 @@ export const captureApi = {
   deleteTask(id: number | string): Promise<void> {
     return api.delete<void>(`/capture/tasks/${id}`);
   },
+  batchDeleteTasks(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/capture/tasks/batch-delete', { ids });
+  },
   replay(body: ReplayBody): Promise<CaptureTask> {
     return api.post<CaptureTask>('/capture/replay', body);
   },
@@ -298,6 +301,9 @@ export const captureApi = {
   },
   deletePcap(id: number | string): Promise<void> {
     return api.delete<void>(`/capture/pcaps/${id}`);
+  },
+  batchDeletePcaps(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/capture/pcaps/batch-delete', { ids });
   },
   flows(params: Params = {}): Promise<Page<CaptureFlow>> {
     return api.get<Page<CaptureFlow>>('/capture/flows', { page: 1, page_size: 20, sort: '-start_time', ...params });

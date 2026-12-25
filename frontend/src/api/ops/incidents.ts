@@ -8,7 +8,7 @@ import {
   normalizeIncidentRecord,
   normalizeIncidentTimeline,
 } from '@/api/normalize';
-import type { Page } from '@/types/api';
+import type { BatchDeleteResult, Page } from '@/types/api';
 import type {
   AttackChainResponse,
   IncidentAlertsResponse,
@@ -38,6 +38,9 @@ export const incidentsApi = {
   },
   remove(id: number | string): Promise<void> {
     return api.delete<void>(`/incidents/${id}`);
+  },
+  batchRemove(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/incidents/batch-delete', { ids });
   },
 
   // ---- 时间线 ----

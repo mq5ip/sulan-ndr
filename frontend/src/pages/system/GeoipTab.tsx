@@ -8,6 +8,8 @@ import {
 } from '@/components/ui';
 import { SectionCard, StatCard } from '@/components/domain';
 import { FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { useListQuery } from '@/hooks/useListQuery';
 import { systemOpsApi } from '@/api/ops/system';
 import { errorMessage } from '@/api/client';
@@ -205,6 +207,11 @@ export default function GeoipTab() {
 
   // ---- 删除 ----
   const [deletingRow, setDeletingRow] = useState<GeoRow | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => systemOpsApi.batchDeleteGeoip(ids),
+    onDeleted: () => { setDeletingRow(null); invalidateGeo(); },
+    entityLabel: '归属地记录',
+  });
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const del = useMutation({
     mutationFn: (id: number) => systemOpsApi.deleteGeoip(id),
@@ -518,6 +525,7 @@ export default function GeoipTab() {
           </div>
         }
       >
+        <BatchDeleteBar count={batch.count} entityLabel="归属地记录" minRole="admin" busy={batch.busy} deniedTip="批量删除归属地记录需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <div className="flex flex-col gap-3 border-b border-line-1 px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
             <FilterSearchInput
@@ -567,6 +575,8 @@ export default function GeoipTab() {
             columns={columns}
             data={rows}
             rowKey={(row) => String(row.id)}
+            selectedKeys={batch.selected}
+            onSelectionChange={batch.setSelected}
             loading={listQ.isLoading}
             sorting={list.sorting}
             onSortingChange={(next) => { if (next.length === 0) { list.setSort('cidr'); return; } sortHandler(next); }}
@@ -662,6 +672,19 @@ export default function GeoipTab() {
         loading={del.isPending}
         error={deleteError}
         onConfirm={() => { if (deletingRow) del.mutate(deletingRow.id); }}
+      />
+
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 条归属地记录？`}
+        target={`已选 ${batch.count} 条记录`}
+        confirmLabel="批量删除记录"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+        impact="删除后这些网段的归属地查询将不再命中；若记录已被删除，重建索引后生效。"
       />
 
       <Modal

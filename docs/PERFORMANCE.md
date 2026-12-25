@@ -19,6 +19,16 @@
 
 ## 2. 已落地改动
 
+**2026-12-25 加载速度与交互体验优化（v2.0.7）**：
+
+- 仪表盘非 realtime 缓存 TTL 10s → 30s（`NDR_DASHBOARD_CACHE_TTL` 默认 30）；告警/事件/资产等变更仍通过 1 条 UNION ALL 的 `_db_stamp` 立即失效。
+- `GET /alerts/stats` 默认近 24h 视图新增 15s 短缓存（键含 `MAX(Alert.id)/MAX(updated_at)/COUNT`，告警变更立即失效；`NDR_ALERT_STATS_CACHE_TTL` 可调）。
+- 大屏新增 `window=5m|15m|30m` 短时窗口（桶 15s/30s/60s；前端 15s 轮询，隐藏/暂停停止轮询，失败指数退避；非大屏总览同样 15s 轮询）。
+- GeoPage 移除 25fps 的 `setInterval` React 重渲染（原每 40ms 整页重算弧线/落点），流光线与攻击脉冲环改由 CSS 动画驱动（`transform/opacity` 合成层），交互与实时刷新不再被高频 setState 抢占。
+- 侧栏导航悬停/聚焦预取路由页面 chunk（`preloadRoutePage`，幂等、失败静默），切换页面等待更短。
+- 新增告警明细导出 `GET /alerts/export`（CSV/JSON，完整列 + 中文等级/状态/触发规则，UTF-8 BOM）及告警列表新增列（告警类型/严重等级/置信度/触发规则/源地址/目的地址分列）。
+
+
 ### 2.1 索引与迁移（无新增表）
 
 - 模型与迁移共用同一组索引定义：`src/backend/app/core/db.py` 的 `_PERF_INDEXES`；新库由 `create_all` 创建，旧库由 `_ensure_schema_compat()` 调用 `_ensure_perf_indexes(insp, table_names, bind=engine)` 以 `CREATE INDEX IF NOT EXISTS` 补齐。
@@ -32,7 +42,7 @@
 
 - `_db_stamp` 由 8 次数据库往返改为 1 条 `UNION ALL`（8 个 `MAX(pk)+MAX(time)` 分支），异常时回退为固定 stamp。
 - `_cache_key` 对 `window ∈ {1h,6h,24h,7d,30d}` 剔除随 `now()` 变化的 `start/end`；自定义绝对时间窗仍以边界作为键的一部分，避免串窗。
-- `cache_ttl()` 读取 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 10；`0` 关闭缓存）；`_CACHE_MAX=256` 防止无界增长。
+- `cache_ttl()` 读取 `NDR_DASHBOARD_CACHE_TTL`（秒，默认 30；`0` 关闭缓存）；`_CACHE_MAX=256` 防止无界增长。
 - `_cached(..., realtime=True)` 绕过 TTL 缓存，但仍以 `rt:` + endpoint + 归一化参数 + `realtime` 为键做 singleflight 并发合并；等待方取 `deepcopy`，leader 抛错时等待方回退自行重建。相对/实时窗口剔除滚动的 `start/end`，但保留 `limit`、`include_probes` 等全部端点参数，避免不同选项串结果；顺序实时请求仍每次重建，新鲜度语义不变。
 - `realtime_status`：流量聚合 1 条语句；威胁聚合由 6 条降为 2 条（alerts 的 4 个计数 + `MAX(first_seen)`，incidents 的 2 个计数），总计流量/威胁 3 条。该接口是独立的实时状态接口，不经过上述快照缓存。
 
@@ -113,7 +123,7 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 
 ## 8. v1.0.12 真机长窗口修复（2026-12-18）
 
-- **数据戳排除 raw flows**：`_db_stamp` 不再纳入 `flows`，避免采集持续写入使 24h/7d TTL 快照永不命中；alert/incident/asset 变更即时失效，flow 类结果按 TTL（默认 10s）刷新。
+- **数据戳排除 raw flows**：`_db_stamp` 不再纳入 `flows`，避免采集持续写入使 24h/7d TTL 快照永不命中；alert/incident/asset 变更即时失效，flow 类结果按 TTL（默认 30s）刷新。
 - **覆盖索引**：`ix_flows_geo_cover(start_time,src_ip,dst_ip,bytes_total)` 与 `ix_flows_topology_cover(start_time,src_ip,dst_ip,protocol,app_protocol,direction,bytes_total,packets_total,alert_count)`，让 geo/topology 24h 聚合走覆盖索引、避免逐行回表；旧库启动自动 `CREATE INDEX IF NOT EXISTS`。
 - **告警统计只读标量列**：`/alerts/stats` 不再 `select(Alert)` 载入 evidence/tags 等大 JSON，仅投影聚合列；响应字段与语义不变。
 - **前端历史窗静默**：`ScreenLayout` 15s 软刷新跳过非 realtime 的 `screen` 查询，消除 24H overview 每 15s 重取；real-time 3s 轮询不变。

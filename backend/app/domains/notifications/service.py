@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -44,6 +45,36 @@ from .channels import mask_config, has_config_secret, merge_config, validate_con
 logger = logging.getLogger("ndr.notifications")
 
 SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+# 播报文本全中文：严重级英文枚举统一映射为中文称呼
+SEVERITY_ZH = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "info": "提示"}
+# 表情符号/图形符号/变体选择符/零宽连接符：朗读时一律剔除
+_SPEECH_SYMBOL_RE = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F1E6-\U0001F1FF"
+    "\u2190-\u21FF\u2300-\u23FF\u2B00-\u2BFF"
+    "\uFE0E\uFE0F\u200D\u20E3"
+    "]"
+)
+_SPEECH_TAG_RE = re.compile(r"^\s*(?:\[[^\]]{1,24}\]|【[^】]{1,24}】)\s*")
+_SPEECH_MARKUP_RE = re.compile(r"[`*_~#>|]")
+_SPEECH_SPACE_RE = re.compile(r"\s+")
+
+
+def sanitize_speech_text(text: Any) -> str:
+    """Normalize text for Chinese speech: drop emoji/symbols, leading [ENG] tags and markup."""
+    value = str(text or "")
+    value = _SPEECH_SYMBOL_RE.sub("", value)
+    value = _SPEECH_TAG_RE.sub("", value)
+    value = _SPEECH_MARKUP_RE.sub(" ", value)
+    value = _SPEECH_SPACE_RE.sub(" ", value).strip()
+    return value
+
+
+def _broadcast_speech(title: Any, default_title: str) -> str:
+    title_text = sanitize_speech_text(title or default_title) or default_title
+    return title_text[:200]
 PRIORITY_RANK = {"low": 0, "normal": 1, "high": 2, "urgent": 3}
 PRIORITY_TO_SEVERITY = {"low": "low", "normal": "medium", "high": "high", "urgent": "critical"}
 BROADCAST_TYPES = ("alert", "incident", "system", "manual")
@@ -433,6 +464,74 @@ def delete_channel(db: Session, ch: NotificationChannel, *, request: Any = None,
     db.flush()
     write_audit(db, request=request, user=user, action="notification.channel.delete",
                 resource_type="notification_channel", resource_id=cid, detail={"name": cname})
+
+
+def batch_delete_channels(db: Session, channel_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    ids = _dedupe_ids(channel_ids)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {c.id: c for c in db.scalars(select(NotificationChannel).where(NotificationChannel.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for cid in ids:
+        ch = found.get(cid)
+        if ch is None:
+            missing_ids.append(cid)
+            continue
+        for d in db.scalars(select(NotificationDelivery).where(NotificationDelivery.channel_id == ch.id)).all():
+            db.delete(d)
+        for r in db.scalars(select(NotificationRoute).where(NotificationRoute.channel_id == ch.id)).all():
+            db.delete(r)
+        db.flush()
+        db.delete(ch)
+        deleted_ids.append(cid)
+    db.flush()
+    write_audit(
+        db, request=request, user=user, action="notification.channel.batch_delete",
+        resource_type="notification_channel", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
+def batch_delete_routes(db: Session, route_ids: list[int], *, request: Any = None, user: Any = None) -> dict[str, Any]:
+    ids = _dedupe_ids(route_ids)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {r.id: r for r in db.scalars(select(NotificationRoute).where(NotificationRoute.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for rid in ids:
+        route = found.get(rid)
+        if route is None:
+            missing_ids.append(rid)
+            continue
+        for d in db.scalars(select(NotificationDelivery).where(NotificationDelivery.route_id == route.id)).all():
+            d.route_id = None
+        db.flush()
+        db.delete(route)
+        deleted_ids.append(rid)
+    db.flush()
+    write_audit(
+        db, request=request, user=user, action="notification.route.batch_delete",
+        resource_type="notification_route", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
+def _dedupe_ids(raw_ids: Any) -> list[int]:
+    ids: list[int] = []
+    for raw in raw_ids or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    return ids
 
 
 def _delivery_event_payload(d: NotificationDelivery) -> dict[str, Any]:
@@ -1479,8 +1578,11 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
         severity = str(alert.severity or "").lower()
         if severity not in ("critical", "high"):
             return None
-        title = (alert.title or "未命名告警")[:200]
-        text = f"发现{severity}级告警：{title}，源{alert.src_ip or '-'}，目的{alert.dst_ip or '-'}"[:1000]
+        sev_zh = SEVERITY_ZH.get(severity, "高危")
+        title = _broadcast_speech(alert.title, "未命名告警")
+        src = str(alert.src_ip or "未知").strip() or "未知"
+        dst = str(alert.dst_ip or "未知").strip() or "未知"
+        text = f"发现{sev_zh}告警：{title}，来源地址 {src}，目的地址 {dst}"[:1000]
         priority = "urgent" if severity == "critical" else "high"
         btype, ref_type, ref_id = "alert", "alert", str(alert.id)
     elif event_type == "incident.created":
@@ -1494,8 +1596,11 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
         severity = str(inc.severity or "").lower()
         if severity not in ("critical", "high"):
             return None
-        title = (inc.title or "未命名事件")[:200]
-        text = f"发现{severity}级安全事件：{title}，源{inc.src_ip or '-'}，目的{inc.dst_ip or '-'}"[:1000]
+        sev_zh = SEVERITY_ZH.get(severity, "高危")
+        title = _broadcast_speech(inc.title, "未命名事件")
+        src = str(inc.src_ip or "未知").strip() or "未知"
+        dst = str(inc.dst_ip or "未知").strip() or "未知"
+        text = f"发现{sev_zh}安全事件：{title}，来源地址 {src}，目的地址 {dst}"[:1000]
         priority = "urgent" if severity == "critical" else "high"
         btype, ref_type, ref_id = "incident", "incident", str(inc.id)
     else:
@@ -1517,9 +1622,10 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
     except Exception:
         tts_enabled = True
     mode = "tts" if tts_enabled else "text"
+    tts_text = sanitize_speech_text(text) if tts_enabled else None
     return create_broadcast(
         db,
-        {"text": text, "tts_text": text if tts_enabled else None, "priority": priority, "mode": mode,
+        {"text": text, "tts_text": tts_text, "priority": priority, "mode": mode,
          "broadcast_type": btype, "ref_type": ref_type, "ref_id": ref_id,
          "source": source, "template": "auto"},
         user=None, request=None, now=now,

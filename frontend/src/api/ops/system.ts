@@ -2,6 +2,7 @@ import { api } from '@/api/client';
 import { systemApi } from '@/api/system';
 import { downloadFile } from './download';
 import type { Rec } from './ai';
+import type { BatchDeleteResult } from '@/types/api';
 import type {
   GeoipConfig,
   GeoipRollbackResult,
@@ -35,6 +36,7 @@ export const systemOpsApi = {
   createGeoip(body: Rec): Promise<Rec> { return api.post('/system/geoip/records', body); },
   updateGeoip(id: number, body: Rec): Promise<Rec> { return api.patch(`/system/geoip/records/${id}`, body); },
   deleteGeoip(id: number): Promise<void> { return api.delete(`/system/geoip/records/${id}`); },
+  batchDeleteGeoip(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/system/geoip/records/batch-delete', { ids }); },
   importGeoip(body: { format: 'csv' | 'json'; content: string; mode: 'skip' | 'upsert' }): Promise<Rec> { return api.post('/system/geoip/import', body); },
   exportGeoip(format: 'csv' | 'json'): Promise<string> { return downloadFile('/system/geoip/export', { format }, `geoip.${format}`); },
   lookupGeoip(ip: string): Promise<Rec> { return api.get('/system/geoip/lookup', { ip }); },

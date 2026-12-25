@@ -22,6 +22,7 @@ from app.core import (
     write_audit,
 )
 from app.core.pagination import PageParams
+from app.core.schemas import BatchDeleteIn
 from app.models.enums import Role
 from app.models.notification import (
     Broadcast,
@@ -152,6 +153,16 @@ def delete_channel(
     return Response(status_code=204)
 
 
+@router_notifications.post("/channels/batch-delete", summary="批量删除通知渠道")
+def batch_delete_channels(
+    body: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_admin),
+):
+    return service.batch_delete_channels(db, list(body.ids), request=request, user=user)
+
+
 @router_notifications.post("/channels/{channel_id}/test")
 def test_channel(
     channel_id: int,
@@ -261,6 +272,16 @@ def delete_route(
     service.delete_route(db, route, request=request, user=user)
     db.commit()
     return Response(status_code=204)
+
+
+@router_notifications.post("/routes/batch-delete", summary="批量删除通知路由")
+def batch_delete_routes(
+    body: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_admin),
+):
+    return service.batch_delete_routes(db, list(body.ids), request=request, user=user)
 
 
 # ===========================================================================

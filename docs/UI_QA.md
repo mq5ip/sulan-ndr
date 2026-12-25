@@ -22,7 +22,7 @@
 ## 2. 本轮实现补全（原占位页）
 
 ### 2.1 控制台总览 `/dashboard`
-- `frontend/src/pages/dashboard/DashboardPage.tsx`：接入 `GET /api/v1/dashboards/overview?window=`（T78 起缺省为 `realtime` 实时窗口/最近 60 秒、约 3 秒轮询；`1h/6h/24h/7d/30d` 历史窗口按 30 秒轮询，详见 §14）与 `GET /api/v1/system/services`。
+- `frontend/src/pages/dashboard/DashboardPage.tsx`：接入 `GET /api/v1/dashboards/overview?window=`（T78 起缺省为 `realtime` 实时窗口/最近 60 秒、约 3 秒轮询；`5m/15m/30m` 短时窗口 15 秒轮询；`1h/6h/24h/7d/30d` 历史窗口按 30 秒轮询，详见 §14）与 `GET /api/v1/system/services`。
 - 6 张 KPI 卡：告警总数、活跃事件、采集流量、风险资产、在线探针、失陷文件；实时条展示 WS 连接状态及 `stats.tick` 的 near-1h 告警数/活跃事件/在线探针/流速率/推送时间。
 - 图表与列表：告警与事件趋势（柱+线）、严重级分布环形图（点击下钻 `/alerts?severity=`）、攻击来源 Top、告警类型 Top、系统健康（数据库/采集/调度器/实时通道/WS 连接数/后端服务及模拟标签）、最新告警、重点事件、Top 风险资产，行点击分别进入 `/alerts/:id`、`/events/:id`、`/assets/:id`。
 - 实时性：订阅 `stats.tick` 更新实时条；订阅 `alert.*` / `incident.*` / `attack_chain.updated` / `capture.status`，900ms 去抖后失效查询；接入失败时显示 `OpsErrorBanner` 并保留上一次成功快照。

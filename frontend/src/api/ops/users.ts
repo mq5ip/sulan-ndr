@@ -1,6 +1,7 @@
 import { api } from '@/api/client';
 import { downloadFile } from './download';
 import type { Rec } from './ai';
+import type { BatchDeleteResult } from '@/types/api';
 type Params = Record<string, string | number | boolean | null | undefined>;
 
 export const usersApi = {
@@ -10,6 +11,7 @@ export const usersApi = {
   unlock(id: number): Promise<Rec> { return api.post(`/users/${id}/unlock`, {}); },
   reset2fa(id: number): Promise<Rec> { return api.post(`/users/${id}/2fa/reset`, {}); },
   remove(id: number): Promise<void> { return api.delete(`/users/${id}`); },
+  batchRemove(ids: number[]): Promise<BatchDeleteResult> { return api.post<BatchDeleteResult>('/users/batch-delete', { ids }); },
   tokens(params: Params = {}): Promise<Rec> { return api.get('/api-tokens', params); },
   createToken(body: Rec): Promise<Rec> { return api.post('/api-tokens', body); },
   revokeToken(id: number): Promise<void> { return api.delete(`/api-tokens/${id}`); },

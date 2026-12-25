@@ -439,3 +439,12 @@ export interface ServiceListResponse {
   items: ServiceInfo[];
   platform: { is_linux: boolean; is_docker: boolean; systemd_available: boolean };
 }
+
+// ---------- 批量删除（各列表资源通用响应） ----------
+export interface BatchDeleteResult {
+  deleted: number;
+  deleted_ids: number[];
+  missing_ids: number[];
+  skipped?: { id: number; reason: string }[];
+  deleted_entries?: number;
+}

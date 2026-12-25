@@ -151,7 +151,7 @@ def test_empty_db_all_endpoints_200(client, viewer_headers):
 # ---------------------------------------------------------------------------
 def test_window_validation(client, viewer_headers):
     now = utcnow()
-    for w in ("1h", "6h", "24h", "7d", "30d"):
+    for w in ("5m", "15m", "30m", "1h", "6h", "24h", "7d", "30d"):
         r = client.get(f"{API}/overview", params={"window": w}, headers=viewer_headers)
         assert r.status_code == 200, r.text
         assert r.json()["window"] == w
@@ -600,3 +600,15 @@ def test_attack_chains_dashboard(client, db_session, admin_headers, analyst_head
     assert client.get(f"{API}/attack-chains", params={"limit": 21}, headers=viewer_headers).status_code == 422
     assert client.get(f"{API}/attack-chains", params={"min_confidence": 1.5}, headers=viewer_headers).status_code == 422
     assert client.get(f"{API}/attack-chains").status_code == 401
+
+
+def test_short_window_resolution_buckets():
+    from app.domains.dashboards import service as dash_source
+
+    w5 = dash_source.resolve_window("5m")
+    assert w5["window"] == "5m" and w5["step"] == 15 and len(dash_source._buckets(w5)) == 20
+    w15 = dash_source.resolve_window("15m")
+    assert w15["window"] == "15m" and w15["step"] == 30 and len(dash_source._buckets(w15)) == 30
+    w30 = dash_source.resolve_window("30m")
+    assert w30["window"] == "30m" and w30["step"] == 60 and len(dash_source._buckets(w30)) == 30
+    assert dash_source._snapshot_eligible.__name__ == "_snapshot_eligible"

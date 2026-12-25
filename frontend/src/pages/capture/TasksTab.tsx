@@ -8,6 +8,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, Dash, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { captureApi, type CaptureInterface, type CaptureTask, type PcapFile, type RestartPolicy, type TaskCreateBody, type TaskUpdateBody } from '@/api/ops/capture';
 import { errorMessage } from '@/api/client';
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/lib/format';
@@ -79,6 +81,15 @@ export function TasksTab({ onGoInterfaces, onGoPcaps, createSignal, onCreateSign
   const [saving, setSaving] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CaptureTask | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => captureApi.batchDeleteTasks(ids),
+    onDeleted: () => {
+      if (deleteTarget) setDeleteTarget(null);
+      if (detailId !== null && batch.selected.has(String(detailId))) setDetailId(null);
+      refreshAll();
+    },
+    entityLabel: '采集任务',
+  });
   const [detailId, setDetailId] = useState<number | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<CaptureTask | null>(null);
@@ -386,8 +397,10 @@ export function TasksTab({ onGoInterfaces, onGoPcaps, createSignal, onCreateSign
             </div>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="采集任务" minRole="analyst" busy={batch.busy} deniedTip="批量删除采集任务需要分析员及以上权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
           columns={columns} data={rows} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={tasksQuery.isLoading} error={tasksQuery.error ? errorMessage(tasksQuery.error, '加载失败') : null} onRetry={() => void tasksQuery.refetch()}
           emptyTitle={filterCount > 0 ? '没有符合条件的采集任务' : '尚未创建采集任务'}
           emptyDescription={filterCount > 0 ? '尝试放宽筛选条件。' : (isReleaseEdition ? '新建采集任务（旁路实时 / PCAP 回放），或前往「PCAP 库」上传样本后快速回放。' : '新建采集任务（旁路实时 / PCAP 回放 / 演示模式），或前往「PCAP 库」上传样本后快速回放。')}
@@ -588,6 +601,13 @@ export function TasksTab({ onGoInterfaces, onGoPcaps, createSignal, onCreateSign
         confirmLabel="删除任务" loading={Boolean(busyKey?.startsWith('del:'))} onConfirm={() => void submitDelete()}
       />
       <Dash />
-    </div>
+    
+      <ConfirmDialog
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 个采集任务？`} target={`已选 ${batch.count} 个采集任务`}
+        impact={<ul className="list-disc space-y-1 pl-4"><li>已完成的采集任务记录将被删除；运行中/暂停中的任务会被跳过，需先停止。</li><li>任务产生的 PCAP 与流量记录不会删除，仅解除任务关联。</li></ul>}
+        confirmLabel="批量删除任务" loading={batch.busy} error={batch.error} onConfirm={() => void batch.confirm()}
+      />
+</div>
   );
 }

@@ -1,5 +1,5 @@
 import { api } from '@/api/client';
-import type { Page } from '@/types/api';
+import type { BatchDeleteResult, Page } from '@/types/api';
 import type {
   AppSignature,
   AvSignature,
@@ -47,6 +47,9 @@ export const detectionApi = {
   deleteIdsRule(id: number): Promise<void> {
     return api.delete<void>(`/detection/ids-rules/${id}`);
   },
+  batchDeleteIdsRules(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/detection/ids-rules/batch-delete', { ids });
+  },
   importIdsRules(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
     return api.post<RuleImportResult>('/detection/ids-rules/import', body);
   },
@@ -70,6 +73,9 @@ export const detectionApi = {
   deleteAvSignature(id: number): Promise<void> {
     return api.delete<void>(`/detection/av-signatures/${id}`);
   },
+  batchDeleteAvSignatures(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/detection/av-signatures/batch-delete', { ids });
+  },
   importAvSignatures(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
     return api.post<RuleImportResult>('/detection/av-signatures/import', body);
   },
@@ -92,6 +98,9 @@ export const detectionApi = {
   },
   deleteAppSignature(id: number): Promise<void> {
     return api.delete<void>(`/detection/app-signatures/${id}`);
+  },
+  batchDeleteAppSignatures(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/detection/app-signatures/batch-delete', { ids });
   },
   importAppSignatures(body: { rules: Record<string, unknown>[]; mode: 'skip' | 'upsert'; dry_run?: boolean }): Promise<RuleImportResult> {
     return api.post<RuleImportResult>('/detection/app-signatures/import', body);

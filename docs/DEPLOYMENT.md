@@ -168,7 +168,8 @@ systemd 单元模板要点：`User=ndr`、`Group=ndr`、Systemd 服务名 `sulan
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `NDR_DASHBOARD_CACHE_TTL` | `10` | 非 realtime 仪表盘快照的进程内 TTL（秒），`0` 关闭缓存。 |
+| `NDR_DASHBOARD_CACHE_TTL` | `30` | 非 realtime 仪表盘快照的进程内 TTL（秒），`0` 关闭缓存。 |
+| `NDR_ALERT_STATS_CACHE_TTL` | `15` | `GET /alerts/stats` 默认近 24h 统计的进程内短缓存（秒），告警变更即失效，`0` 关闭。 |
 | `NDR_DASHBOARD_INFLIGHT_WAIT` | `120` | 同一快照并发重建时等待 leader 的上限（秒，夹取 1–600，非法值回默认）。应不小于该部署最慢的长窗构建耗时；旧版本固定 30s。 |
 | `NDR_CACHE_BACKEND` | `memory` | `memory`（默认，进程内字典）或 `redis`（启用可选共享 L2）。默认路径不导入 `redis` 包。 |
 | `NDR_REDIS_URL` | `redis://127.0.0.1:6379/0` | 仅 `NDR_CACHE_BACKEND=redis` 时使用；可含口令，**不要**写入日志/工单/截图。诊断用 `cache_store.stats()` 对 userinfo 与错误文本做脱敏（`***@`）。 |

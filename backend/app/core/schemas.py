@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, PlainSerializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, field_validator
 
 from .time import to_iso
 
@@ -35,3 +35,24 @@ class ORMModel(APIModel):
 class MessageOut(APIModel):
     ok: bool = True
     message: str | None = None
+
+
+class BatchDeleteIn(BaseModel):
+    """Shared request body for batch-delete endpoints: 1–500 unique positive ids."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+    @field_validator("ids")
+    @classmethod
+    def _v_ids(cls, value: list[int]) -> list[int]:
+        out: list[int] = []
+        for item in value:
+            if item < 1:
+                raise ValueError("ids 必须为正整数")
+            if item not in out:
+                out.append(item)
+        if not out:
+            raise ValueError("ids 不能为空")
+        return out

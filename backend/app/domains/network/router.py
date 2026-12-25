@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.db import get_db
 from app.core.deps import require_admin, require_role
 from app.core.pagination import PageParams
+from app.core.schemas import BatchDeleteIn
 from app.models.auth import User
 
 from . import service
@@ -186,6 +187,16 @@ def route_delete(
 ) -> Response:
     service.delete_route(db, route_id, request=request, user=user)
     return Response(status_code=http_status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/routes/batch-delete", summary="批量删除静态路由（不自动应用）")
+def routes_batch_delete(
+    body: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    return service.batch_delete_routes(db, list(body.ids), request=request, user=user)
 
 
 # ---------------------------------------------------------------------------

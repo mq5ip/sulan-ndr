@@ -306,6 +306,33 @@ def delete_record(db: Session, row: GeoIpRecord) -> None:
     invalidate_index()
 
 
+def batch_delete_records(db: Session, record_ids: list[int]) -> dict[str, Any]:
+    ids: list[int] = []
+    for raw in record_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    found = {r.id: r for r in db.scalars(select(GeoIpRecord).where(GeoIpRecord.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for rid in ids:
+        row = found.get(rid)
+        if row is None:
+            missing_ids.append(rid)
+            continue
+        db.delete(row)
+        deleted_ids.append(rid)
+    db.flush()
+    if deleted_ids:
+        invalidate_index()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 def get_record_or_404(db: Session, record_id: int) -> GeoIpRecord:
     row = db.get(GeoIpRecord, record_id)
     if row is None:

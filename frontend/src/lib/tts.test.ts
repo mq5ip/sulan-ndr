@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_TTS_PREFS, TTS_PREF_KEY, TTS_PREFS_EVENT, TTS_RATE_MAX, TTS_RATE_MIN, applyTtsPrefs, clampTtsRate,
   clampTtsVolume, getTtsPrefsSnapshot, hasChineseVoice, isSpeechSupported, normalizeTtsPrefs, pickTtsVoice,
-  readTtsPrefs, resetTtsPrefs, sortVoicesForChinese, subscribeTtsPrefs, syncTtsPrefsFromStorage, voiceLabel, writeTtsPrefs,
+  readTtsPrefs, resetTtsPrefs, sanitizeSpeechText, sortVoicesForChinese, subscribeTtsPrefs, syncTtsPrefsFromStorage, voiceLabel, writeTtsPrefs,
 } from './tts';
 
 function voice(name: string, lang: string, voiceURI = name, isDefault = false): SpeechSynthesisVoice {
@@ -84,6 +84,22 @@ describe('浏览器语音能力与音色选择', () => {
     expect(pickTtsVoice({ voiceURI: '' }, [enUS])?.voiceURI).toBe('david');
     expect(pickTtsVoice({ voiceURI: 'david' }, [enUS, zhCN])?.voiceURI).toBe('david');
     expect(pickTtsVoice({ voiceURI: 'missing' }, [enUS, zhCN])?.voiceURI).toBe('xiaoxiao');
+  });
+  it('自动模式优先自然拟人中文音色（Natural/Online 优先于机械音色）', () => {
+    const natural = voice('Microsoft Xiaoxiao Online (Natural) - Chinese (Mainland)', 'zh-CN', 'natural-xiaoxiao');
+    const robotic = voice('Microsoft Huihui - Chinese (Simplified)', 'zh-CN', 'huihui');
+    const espeak = voice('Chinese (Mandarin) espeak', 'zh-CN', 'espeak');
+    expect(pickTtsVoice({ voiceURI: '' }, [espeak, robotic, natural])?.voiceURI).toBe('natural-xiaoxiao');
+    expect(sortVoicesForChinese([espeak, robotic, natural]).map((v) => v.voiceURI)).toEqual(['natural-xiaoxiao', 'huihui', 'espeak']);
+    const yunxi = voice('Microsoft Yunxi Online (Natural) - Chinese (Mainland)', 'zh-CN', 'natural-yunxi');
+    expect(pickTtsVoice({ voiceURI: '' }, [robotic, yunxi])?.voiceURI).toBe('natural-yunxi');
+  });
+  it('sanitizeSpeechText 去除表情符号、前置英文标签与 Markdown 标记', () => {
+    expect(sanitizeSpeechText('⚠️ 发现高危告警 🔥')).toBe('发现高危告警');
+    expect(sanitizeSpeechText('[IDS] 🚨 SSH 暴力破解')).toBe('SSH 暴力破解');
+    expect(sanitizeSpeechText('【AV】**恶意文件** ✅')).toBe('恶意文件');
+    expect(sanitizeSpeechText('发现严重告警：勒索软件外联，来源地址 1.2.3.4')).toBe('发现严重告警：勒索软件外联，来源地址 1.2.3.4');
+    expect(sanitizeSpeechText('   ')).toBe('');
   });
   it('中文音色识别/排序/标签', () => {
     expect(hasChineseVoice([enUS])).toBe(false);

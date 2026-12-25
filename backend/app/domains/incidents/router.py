@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.core import PageParams, get_db, require_role
+from app.core.schemas import BatchDeleteIn
 from app.models.enums import Role
 
 from . import service
@@ -176,6 +177,22 @@ def alert_stats(
     return service.alert_stats(db, start=start, end=end)
 
 
+@alerts_router.get("/export", summary="导出告警明细（csv/json）")
+def export_alerts(
+    request: Request,
+    format: str = Query(default="csv", max_length=8),
+    flt: AlertFilterParams = Depends(),
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_role(Role.VIEWER)),
+) -> Response:
+    result = service.export_alerts(db, filters=flt.to_filters(), fmt=format, request=request, user=user)
+    headers = {
+        "Content-Disposition": f'attachment; filename="{result["filename"]}"',
+        "X-Export-Rows": str(result["rows"]),
+    }
+    return Response(content=result["content"], media_type=result["media_type"], headers=headers)
+
+
 @alerts_router.post("/bulk-update", summary="批量更新告警")
 def bulk_update_alerts(
     payload: BulkUpdateRequest,
@@ -184,6 +201,16 @@ def bulk_update_alerts(
     user: Any = Depends(require_role(Role.ANALYST)),
 ) -> dict[str, Any]:
     return service.bulk_update_alerts(db, payload, request=request, user=user)
+
+
+@alerts_router.post("/batch-delete", summary="批量删除告警")
+def batch_delete_alerts(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    return service.batch_delete_alerts(db, list(payload.ids), request=request, user=user)
 
 
 @alerts_router.get("", summary="告警列表")
@@ -275,6 +302,16 @@ def create_incident(
     user: Any = Depends(require_role(Role.ANALYST)),
 ) -> dict[str, Any]:
     return service.create_incident(db, payload, request=request, user=user)
+
+
+@incidents_router.post("/batch-delete", summary="批量删除事件")
+def batch_delete_incidents(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: Any = Depends(require_role(Role.ADMIN)),
+) -> dict[str, Any]:
+    return service.batch_delete_incidents(db, list(payload.ids), request=request, user=user)
 
 
 @incidents_router.get("/{incident_id}", summary="事件详情")

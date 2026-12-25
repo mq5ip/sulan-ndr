@@ -1043,3 +1043,55 @@ def delete_report(db: Session, rep: AiReport, *, user: Any, request: Any = None)
         resource_id=rid,
         detail={"report_uid": report_uid},
     )
+
+
+def batch_delete_reports(db: Session, report_ids: list[int], *, user: Any, request: Any = None) -> dict[str, Any]:
+    """Delete multiple AI reports and their exported files in one transaction."""
+    ids: list[int] = []
+    for raw in report_ids:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValidationAppError("ids 不能为空", details=[{"field": "ids", "message": "至少包含一项"}])
+    rows = {r.id: r for r in db.scalars(select(AiReport).where(AiReport.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    reports_dir = Path(settings.data_dir) / "reports"
+    for rid in ids:
+        rep = rows.get(rid)
+        if rep is None:
+            missing_ids.append(rid)
+            continue
+        report_uid = rep.report_uid
+        for suffix in _REPORT_FILE_SUFFIXES:
+            p = reports_dir / (report_uid + suffix)
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+        if rep.file_path:
+            try:
+                fp = Path(rep.file_path)
+                if fp.exists():
+                    fp.unlink()
+            except OSError:
+                pass
+        db.delete(rep)
+        deleted_ids.append(rid)
+    db.flush()
+    write_audit(
+        db,
+        request=request,
+        user=user,
+        action="ai.report.batch_delete",
+        resource_type="ai_report",
+        resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}

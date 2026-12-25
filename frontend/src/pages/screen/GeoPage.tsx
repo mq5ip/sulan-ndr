@@ -144,7 +144,6 @@ export default function GeoPage() {
   // 3D 地球自动旋转：默认开启，交互/聚焦/查看详情时自动暂停，空闲后恢复；减少动效或平面视角下不旋转。
   const [autoRotate, setAutoRotate] = useState(true);
   const [hoveringMap, setHoveringMap] = useState(false);
-  const [fxTick, setFxTick] = useState(0);
   const interactionLockUntilRef = useRef(0);
   const spinGateRef = useRef(false);
   const markInteraction = useCallback((ms = 8000) => {
@@ -313,13 +312,6 @@ export default function GeoPage() {
       else setCamera((c) => focusGlobeLocation(c, midLon, midLat));
     }
   }, [arcs, isFlat, markInteraction]);
-  // 动态攻击特效心跳：非减少动效时以约 25fps 推进飞线/脉冲，用于实时显示动态攻击流；减少动效时完全静态。
-  useEffect(() => {
-    if (reduced) return undefined;
-    const timer = window.setInterval(() => setFxTick((n) => (n + 1) % 60000), 40);
-    return () => window.clearInterval(timer);
-  }, [reduced]);
-  const fxSeconds = fxTick / 25;
 
   const stopAutoCycle = useCallback(() => setAutoCycle(false), []);
 
@@ -624,14 +616,13 @@ export default function GeoPage() {
                               strokeWidth={focused ? weight + 1.4 : weight + 0.5}
                               strokeLinecap="round"
                               strokeDasharray={focused ? '10 46' : '6 54'}
-                              strokeDashoffset={-(fxSeconds * (focused ? 72 : 48) + (arc.flows % 9) * 6)}
                               opacity={focused ? 0.95 : 0.7}
                               pointerEvents="none"
                             />
                           ) : null}
                           {focused ? <circle cx={geometry.endX} cy={geometry.endY} r={5} fill={color} fillOpacity={0.2} className="tj-geo-ping" pointerEvents="none" /> : null}
                           {!reduced && tone === 'malicious' ? (
-                            <circle cx={geometry.endX} cy={geometry.endY} r={5 + ((fxSeconds * 22 + arc.flows) % 26)} fill="none" stroke={color} strokeWidth={1.1} opacity={Math.max(0, 0.55 - (((fxSeconds * 22 + arc.flows) % 26) / 26) * 0.55)} className="tj-geo-attack-ring" pointerEvents="none" />
+                            <circle cx={geometry.endX} cy={geometry.endY} r={9} fill="none" stroke={color} strokeWidth={1.1} opacity={0.5} className="tj-geo-attack-ring" style={{ transformBox: 'fill-box', transformOrigin: 'center', animationDelay: `${(arc.flows % 9) * 0.16}s` }} pointerEvents="none" />
                           ) : null}
                           <circle cx={geometry.endX} cy={geometry.endY} r={12} fill="transparent" stroke="transparent" /> {/* 命中区，不吞整颗地球的手势 */}
                         </g>

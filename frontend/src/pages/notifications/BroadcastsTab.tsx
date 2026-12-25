@@ -15,7 +15,7 @@ import { systemOpsApi } from '@/api/ops/system';
 import { errorMessage } from '@/api/client';
 import { formatDateTime } from '@/lib/format';
 import { normalizeQuietHours, type QuietHoursValues } from '@/lib/quietHours';
-import { DEFAULT_TTS_PREFS, TTS_RATE_MAX, TTS_RATE_MIN, TTS_VOLUME_MAX, TTS_VOLUME_MIN, getTtsPrefsSnapshot, hasChineseVoice, listTtsVoices, resetTtsPrefs, voiceLabel } from '@/lib/tts';
+import { DEFAULT_TTS_PREFS, TTS_RATE_MAX, TTS_RATE_MIN, TTS_VOLUME_MAX, TTS_VOLUME_MIN, getTtsPrefsSnapshot, hasChineseVoice, listTtsVoices, resetTtsPrefs, sanitizeSpeechText, voiceLabel } from '@/lib/tts';
 import { TtsOutput } from '@/lib/ttsOutput';
 import { ttsReasonText } from '@/lib/ttsService';
 import { TTS_PREVIEW_TEXT, useLocalTts } from '@/hooks/useLocalTts';
@@ -172,7 +172,7 @@ export function BroadcastsTab() {
       void playChime().then(() => finish());
       return;
     }
-    const text = String(item.tts_text || item.text || '').trim();
+    const text = sanitizeSpeechText(String(item.tts_text || item.text || ''));
     if (!text) { toast.warning('播报内容为空，无法朗读'); return; }
     const prefs = getTtsPrefsSnapshot();
     const voices = listTtsVoices();

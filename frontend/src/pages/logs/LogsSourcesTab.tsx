@@ -7,6 +7,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, OpsErrorBanner, RoleButton, Dash } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { logsApi } from '@/api/ops/logs';
 import { errorMessage } from '@/api/client';
 import { formatDateTime, formatRelativeTime } from '@/lib/format';
@@ -53,6 +55,11 @@ export function LogsSourcesTab({ onViewEntries }: { onViewEntries: (sourceId: nu
   const [form, setForm] = useState<FormState>(EMPTY_FORM);
   const [formError, setFormError] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<LogSourceRow | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => logsApi.batchDeleteSources(ids),
+    onDeleted: () => { setDeleteTarget(null); void qc.invalidateQueries({ queryKey: ['ops', 'logs'] }); },
+    entityLabel: '日志源',
+  });
   const [detailId, setDetailId] = useState<number | null>(null);
   const [ingestTarget, setIngestTarget] = useState<LogSourceRow | null>(null);
   const [ingestText, setIngestText] = useState('');
@@ -189,8 +196,10 @@ export function LogsSourcesTab({ onViewEntries }: { onViewEntries: (sourceId: nu
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={openCreate}>新建日志源</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="日志源" minRole="admin" busy={batch.busy} deniedTip="批量删除日志源需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
           columns={columns} data={rows} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={sourcesQuery.isLoading} error={sourcesQuery.error ? errorMessage(sourcesQuery.error, '加载失败') : null} onRetry={() => void sourcesQuery.refetch()}
           emptyTitle="尚未配置日志源" emptyDescription="接入 syslog、HTTP 推送或日志文件，把边界设备与主机日志纳入融合分析。"
           serverPagination={{ page, pageSize, total, onPageChange: setPage, onPageSizeChange: (s) => { setPageSize(s); setPage(1); } }}
@@ -271,6 +280,14 @@ export function LogsSourcesTab({ onViewEntries }: { onViewEntries: (sourceId: nu
         footer={<><Button variant="ghost" onClick={() => setDeleteTarget(null)}>取消</Button><Button variant="danger" loading={deleteMut.isPending} onClick={() => deleteTarget && deleteMut.mutate(deleteTarget)}>确认删除</Button></>}
       >
         {deleteTarget ? <p className="text-body text-ink-2">确定删除日志源 <span className="font-medium text-ink-1">{deleteTarget.name}</span> 吗？其已收录的日志条目将一并删除。</p> : null}
+      </Modal>
+      <Modal
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 个日志源？`} description="删除日志源将级联删除其全部已入库日志，且不可恢复。" size="sm"
+        footer={<><Button variant="ghost" onClick={batch.cancel} disabled={batch.busy}>取消</Button><Button variant="danger" loading={batch.busy} onClick={() => void batch.confirm()}>确认删除 {batch.count} 个</Button></>}
+      >
+        {batch.error ? <Banner tone="danger">{batch.error}</Banner> : null}
+        <p className="text-body text-ink-2">已选 <span className="font-mono font-medium text-ink-1">{batch.count}</span> 个日志源，其已收录的日志条目将一并删除。</p>
       </Modal>
 
       {/* 日志源详情 */}

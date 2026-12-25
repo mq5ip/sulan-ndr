@@ -8,6 +8,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { FilterSearchInput, Dash, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { captureApi, type PcapFile } from '@/api/ops/capture';
 import { errorMessage } from '@/api/client';
 import { formatBytes, formatDateTime, formatRelativeTime } from '@/lib/format';
@@ -30,6 +32,15 @@ export function PcapsTab({ onGoTasks }: { onGoTasks: () => void }) {
   const [sort, setSort] = useState('-created_at');
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PcapFile | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => captureApi.batchDeletePcaps(ids),
+    onDeleted: () => {
+      if (deleteTarget) setDeleteTarget(null);
+      if (detailId !== null && batch.selected.has(String(detailId))) setDetailId(null);
+      refresh();
+    },
+    entityLabel: 'PCAP 文件',
+  });
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadDesc, setUploadDesc] = useState('');
@@ -151,8 +162,10 @@ export function PcapsTab({ onGoTasks }: { onGoTasks: () => void }) {
             </div>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="PCAP 文件" minRole="analyst" busy={batch.busy} deniedTip="批量删除 PCAP 需要分析员及以上权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
           columns={columns} data={rows} rowKey={(r) => String(r.id)}
+          selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           loading={pcapsQuery.isLoading} error={pcapsQuery.error ? errorMessage(pcapsQuery.error, '加载失败') : null} onRetry={() => void pcapsQuery.refetch()}
           emptyTitle={filterCount > 0 ? '没有符合条件的 PCAP 文件' : 'PCAP 库为空'}
           emptyDescription={filterCount > 0 ? '尝试放宽搜索关键词或来源筛选。' : (isReleaseEdition ? '上传 .pcap / .pcapng 文件，或通过采集任务与 PCAP 回放生成 PCAP。' : '上传 .pcap / .pcapng 文件，或通过采集任务与演示种子回放生成 PCAP。')}
@@ -216,6 +229,9 @@ export function PcapsTab({ onGoTasks }: { onGoTasks: () => void }) {
 
       <ConfirmDialog open={deleteTarget !== null} onOpenChange={(o) => { if (!o && !busyId?.startsWith('del:')) setDeleteTarget(null); }} title="确认删除 PCAP 文件？" target={deleteTarget ? <span>#{deleteTarget.id} {deleteTarget.filename}</span> : undefined}
         impact={<p>删除后该 PCAP 文件及其存储内容将被移除，相关任务或事件中的引用将无法再下载；此操作不可恢复。</p>} confirmLabel="删除 PCAP" loading={Boolean(busyId?.startsWith('del:'))} onConfirm={() => void submitDelete()} />
+      <ConfirmDialog open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }} title={`批量删除 ${batch.count} 个 PCAP 文件？`} target={`已选 ${batch.count} 个 PCAP`}
+        impact={<p>未被引用的 PCAP 文件及其存储内容将被移除；仍被告警或攻击链引用的文件会被跳过并保留；此操作不可恢复。</p>}
+        confirmLabel="批量删除 PCAP" loading={batch.busy} error={batch.error} onConfirm={() => void batch.confirm()} />
       <Dash />
     </div>
   );

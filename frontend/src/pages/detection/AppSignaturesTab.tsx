@@ -28,6 +28,8 @@ import { saveBlob } from '@/api/ops/download';
 import { useListQuery } from '@/hooks/useListQuery';
 import { toast } from '@/stores/toast';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, TagList, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { ImportTextModal, type ImportSummary } from '@/components/ops/ImportTextModal';
 import type { AppSignature } from '@/types/ops';
 
@@ -345,6 +347,11 @@ export function AppSignaturesTab() {
   const [editing, setEditing] = useState<AppSignature | null>(null);
   const [detailId, setDetailId] = useState<number | null>(null);
   const [deleting, setDeleting] = useState<AppSignature | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => detectionApi.batchDeleteAppSignatures(ids),
+    onDeleted: () => invalidate(),
+    entityLabel: '应用特征',
+  });
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [togglingId, setTogglingId] = useState<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -516,10 +523,21 @@ export function AppSignaturesTab() {
           {canWrite ? '提示：内置应用特征仅可调整启用状态、严重级与置信度；删除自定义特征需要管理员权限。' : '当前为只读角色：可查看、筛选与导出特征，编辑/导入/删除需分析员或管理员权限。'}
         </div>
       ) : null}
+      <BatchDeleteBar
+        count={batch.count}
+        entityLabel="应用特征"
+        minRole="analyst"
+        busy={batch.busy}
+        deniedTip="批量删除应用特征需要分析员及以上权限"
+        onDelete={batch.ask}
+        onClear={batch.clear}
+      />
       <DataTable<AppSignature>
         columns={columns}
         data={rows}
         rowKey={(r) => String(r.id)}
+        selectedKeys={batch.selected}
+        onSelectionChange={batch.setSelected}
         loading={query.isLoading}
         error={query.isError ? errorMessage(query.error, '应用特征加载失败') : null}
         onRetry={() => void query.refetch()}
@@ -591,6 +609,21 @@ export function AppSignaturesTab() {
           invalidate();
         }}
       />
+      <ConfirmDialog
+        open={batch.open}
+        onOpenChange={(o) => {
+          if (!o) batch.cancel();
+        }}
+        title={`批量删除应用特征（${batch.count} 条）？`}
+        target={batch.ids.length > 0 ? `ID：${batch.ids.join('、')}` : undefined}
+        confirmLabel="确认删除"
+        tone="danger"
+        loading={batch.busy}
+        error={batch.error}
+        onConfirm={() => void batch.confirm()}
+      >
+        <p className="text-body text-ink-2">内置项会自动跳过，仅删除自定义项；删除后不可恢复并写入审计日志。</p>
+      </ConfirmDialog>
     </div>
   );
 }

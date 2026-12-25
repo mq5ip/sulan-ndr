@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy import String, Text, and_, cast, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.schemas import BatchDeleteIn
 from app.core import (
     AppError,
     ConflictError,
@@ -276,6 +277,19 @@ def delete_task(
     return Response(status_code=204)
 
 
+@router.post("/tasks/batch-delete", summary="批量删除抓包任务")
+def batch_delete_tasks(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_analyst),
+) -> dict[str, Any]:
+    result = service.batch_delete_tasks(db, list(payload.ids), user=user)
+    _audit(db, request, user, "capture.task.batch_delete", "capture_task", None, {"deleted": result["deleted"]})
+    db.commit()
+    return result
+
+
 @router.patch("/tasks/{task_id}", summary="更新抓包任务（运行/暂停中仅允许修改 restart_policy）")
 def patch_task(
     task_id: int,
@@ -486,6 +500,19 @@ def delete_pcap(
     _audit(db, request, user, "capture.pcap.delete", "pcap_file", pcap_id, info)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/pcaps/batch-delete", summary="批量删除 PCAP 文件")
+def batch_delete_pcaps(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_analyst),
+) -> dict[str, Any]:
+    result = service.batch_delete_pcaps(db, list(payload.ids), user=user)
+    _audit(db, request, user, "capture.pcap.batch_delete", "pcap_file", None, {"deleted": result["deleted"]})
+    db.commit()
+    return result
 
 
 # ===========================================================================

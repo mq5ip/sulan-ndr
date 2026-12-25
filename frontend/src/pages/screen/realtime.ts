@@ -117,12 +117,25 @@ export function withAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): P
   });
 }
 
-const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 const DAY_MS = 24 * HOUR_MS;
+
+/** 短时窗口（最近 5/15/30 分钟）：仍会定时刷新，便于持续观察近期数据。 */
+export const SHORT_SCREEN_WINDOWS: readonly ScreenWindow[] = ['5m', '15m', '30m'];
+/** 短时窗口轮询间隔（毫秒） */
+export const SHORT_WINDOW_POLL_MS = 15_000;
+
+export function isShortScreenWindow(win: ScreenWindow): boolean {
+  return SHORT_SCREEN_WINDOWS.includes(win);
+}
 
 /** 各非实时窗口的跨度（毫秒）；realtime 固定 60 秒。 */
 export const SCREEN_WINDOW_SPAN_MS: Record<ScreenWindow, number> = {
   realtime: 60_000,
+  '5m': 5 * MINUTE_MS,
+  '15m': 15 * MINUTE_MS,
+  '30m': 30 * MINUTE_MS,
   '1h': HOUR_MS,
   '6h': 6 * HOUR_MS,
   '24h': 24 * HOUR_MS,
@@ -165,13 +178,19 @@ export function screenQueryRefetchInterval(
   query: PollableQuery,
   opts: { paused?: boolean } = {},
 ): number | false {
-  return realtimeRefetchInterval(win, {
+  const pollOpts: RealtimePollOptions = {
     refreshAfterMs: refreshAfterMsOf(query.state.data),
     isError: query.state.status === 'error',
     errorUpdateCount: query.state.errorUpdateCount ?? 0,
     hidden: isDocumentHidden(),
     paused: opts.paused,
-  });
+  };
+  if (isShortScreenWindow(win)) {
+    if (pollOpts.paused || pollOpts.hidden) return false;
+    if (pollOpts.isError) return realtimeBackoffMs(SHORT_WINDOW_POLL_MS, pollOpts.errorUpdateCount ?? 0);
+    return SHORT_WINDOW_POLL_MS;
+  }
+  return realtimeRefetchInterval(win, pollOpts);
 }
 
 /** 控制台总览非实时窗口的既有轮询间隔（实时窗口改走 3s 实时轮询） */
@@ -190,6 +209,10 @@ export function dashboardOverviewRefetchInterval(
   if (win === REALTIME_WINDOW) return realtimeRefetchInterval(win, opts);
   if (opts.paused) return false;
   if (opts.hidden) return false;
+  if (isShortScreenWindow(win)) {
+    if (opts.isError) return realtimeBackoffMs(SHORT_WINDOW_POLL_MS, opts.errorUpdateCount ?? 0);
+    return SHORT_WINDOW_POLL_MS;
+  }
   return baseMs;
 }
 

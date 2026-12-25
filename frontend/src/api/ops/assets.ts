@@ -7,7 +7,7 @@ import {
   normalizeAssetStats,
   normalizePage,
 } from '@/api/normalize';
-import type { Page } from '@/types/api';
+import type { BatchDeleteResult, Page } from '@/types/api';
 import type {
   AssetImportResult,
   AssetMergeResult,
@@ -45,6 +45,9 @@ export const assetsApi = {
   },
   remove(id: number): Promise<void> {
     return api.delete<void>(`/assets/${id}`);
+  },
+  batchRemove(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/assets/batch-delete', { ids });
   },
   profile(id: number | string): Promise<AssetProfile> {
     return api.get<AssetProfile>(`/assets/${id}/profile`).then(normalizeAssetProfile);

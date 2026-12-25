@@ -7,7 +7,7 @@ const timeline = [
   { bucket: '2026-12-15T10:05:00Z', bytes: 2_500_000, flows: 30, packets: 2400 },
 ];
 
-const windows: ScreenWindow[] = ['realtime', '1h', '6h', '24h', '7d', '30d'];
+const windows: ScreenWindow[] = ['realtime', '5m', '15m', '30m', '1h', '6h', '24h', '7d', '30d'];
 
 describe('buildTrafficTrendOption', () => {
   it('双轴不再设置 name，避免“会话”与图例“会话数”在右上角重叠', () => {

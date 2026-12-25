@@ -7,6 +7,8 @@ import {
 } from '@/components/ui';
 import { SectionCard } from '@/components/domain';
 import { Dash, FilterSearchInput, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
+import { BatchDeleteBar } from '@/components/ops/BatchDeleteBar';
+import { useBatchDelete } from '@/hooks/useBatchDelete';
 import { useListQuery } from '@/hooks/useListQuery';
 import { responseApi } from '@/api/ops/response';
 import { errorMessage } from '@/api/client';
@@ -94,6 +96,11 @@ export function FirewallsTab({ presetVendor, onPresetConsumed }: { presetVendor?
   const [formError, setFormError] = useState<string | null>(null);
   const [initialJson, setInitialJson] = useState<{ mapping: string; templates: string }>({ mapping: '', templates: '' });
   const [deleteTarget, setDeleteTarget] = useState<Record<string, any> | null>(null);
+  const batch = useBatchDelete({
+    remove: (ids) => responseApi.batchDeleteFirewalls(ids),
+    onDeleted: () => { setDeleteTarget(null); void qc.invalidateQueries({ queryKey: ['ops', 'response'] }); },
+    entityLabel: '响应设备',
+  });
   const [testResult, setTestResult] = useState<{ name: string; data: Record<string, any> } | null>(null);
   const [gateError, setGateError] = useState<EnvGateGuideState | null>(null);
 
@@ -299,8 +306,9 @@ export function FirewallsTab({ presetVendor, onPresetConsumed }: { presetVendor?
             <RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={() => openCreate()}>新建设备</RoleButton>
           </div>
         </div>
+        <BatchDeleteBar count={batch.count} entityLabel="响应设备" minRole="admin" busy={batch.busy} deniedTip="批量删除响应设备需要管理员权限" onDelete={batch.ask} onClear={batch.clear} />
         <DataTable
-          columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading}
+          columns={columns} data={rows} rowKey={(r) => String(r.id)} loading={listQuery.isLoading} selectedKeys={batch.selected} onSelectionChange={batch.setSelected}
           error={listQuery.error ? errorMessage(listQuery.error, '加载失败') : null} onRetry={() => void listQuery.refetch()}
           emptyTitle="尚未配置响应设备" emptyDescription="添加国产防火墙或通用联动设备（默认模拟模式，不连接真实设备）。"
           emptyAction={<RoleButton minRole="admin" size="sm" icon={<Plus size={14} />} onClick={() => openCreate()}>新建设备</RoleButton>}
@@ -496,7 +504,13 @@ export function FirewallsTab({ presetVendor, onPresetConsumed }: { presetVendor?
       >
         {deleteTarget ? <p className="text-body text-ink-2">确定删除响应设备 <span className="font-medium text-ink-1">{String(deleteTarget.name)}</span>（{vendorName[String(deleteTarget.vendor)] ?? deleteTarget.vendor} · {deleteTarget.mode === 'live' ? '实时' : '模拟'}）吗？</p> : null}
       </ConfirmDialog>
-      {!isAdmin ? <p className="flex items-center gap-1 text-caption text-ink-3"><Dash /> 仅管理员可新建设备、修改配置、测试或删除设备；查看对所有角色开放。</p> : null}
+      {!isAdmin ? <p className="flex items-center gap-1 text-caption text-ink-3"><Dash />
+      <ConfirmDialog
+        open={batch.open} onOpenChange={(o) => { if (!o) batch.cancel(); }}
+        title={`批量删除 ${batch.count} 台响应设备？`} target={`已选 ${batch.count} 台设备`}
+        impact={<span>仍被响应动作或策略引用的设备会被跳过并保留；未被引用的设备将被删除。</span>}
+        confirmLabel="批量删除设备" loading={batch.busy} error={batch.error} onConfirm={() => void batch.confirm()}
+      /> 仅管理员可新建设备、修改配置、测试或删除设备；查看对所有角色开放。</p> : null}
     </div>
   );
 }

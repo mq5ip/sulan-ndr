@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core import (
@@ -19,6 +20,7 @@ from app.core import (
     require_analyst,
     require_role,
 )
+from app.core.schemas import BatchDeleteIn
 from app.models.auth import User
 
 from . import feed, ioc_service, lookup, matcher, providers as provider_service, sandbox
@@ -414,6 +416,39 @@ def intel_providers_create(
     return provider_service.provider_to_dict(provider)
 
 
+@router.post("/providers/batch-delete", summary="批量删除情报提供方")
+def intel_providers_batch_delete(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    from sqlalchemy import delete as sa_delete
+    from app.core import write_audit
+    from app.models.intel import IntelCache, IntelProvider
+
+    ids = list(payload.ids)
+    found = {p.id: p for p in db.scalars(select(IntelProvider).where(IntelProvider.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    for pid in ids:
+        row = found.get(pid)
+        if row is None:
+            missing_ids.append(pid)
+            continue
+        db.execute(sa_delete(IntelCache).where(IntelCache.provider == row.name))
+        db.delete(row)
+        db.flush()
+        deleted_ids.append(pid)
+    write_audit(
+        db, request=request, user=user, action="intel.provider.batch_delete",
+        resource_type="intel_provider", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100]},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids}
+
+
 @router.get("/providers/{provider_id}", summary="情报提供方详情")
 def intel_providers_detail(
     provider_id: int,
@@ -572,6 +607,41 @@ def intel_ioc_sources_sync_all(
     user: User = Depends(require_admin),
 ) -> dict[str, Any]:
     return feed.sync_all_sources(db, due_only=due_only, user=user, request=request)
+
+
+@router.post("/ioc-sources/batch-delete", summary="批量删除 IOC 订阅源（内置源跳过）")
+def intel_ioc_sources_batch_delete(
+    payload: BatchDeleteIn,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_admin),
+) -> dict[str, Any]:
+    from app.core import write_audit
+    from app.models.intel import IocSource
+
+    ids = list(payload.ids)
+    found = {s.id: s for s in db.scalars(select(IocSource).where(IocSource.id.in_(ids))).all()}
+    deleted_ids: list[int] = []
+    missing_ids: list[int] = []
+    skipped: list[dict[str, Any]] = []
+    for sid in ids:
+        row = found.get(sid)
+        if row is None:
+            missing_ids.append(sid)
+            continue
+        if row.kind == "builtin":
+            skipped.append({"id": sid, "reason": "builtin_source"})
+            continue
+        db.delete(row)
+        db.flush()
+        deleted_ids.append(sid)
+    write_audit(
+        db, request=request, user=user, action="intel.ioc_source.batch_delete",
+        resource_type="ioc_source", resource_id=None,
+        detail={"deleted": len(deleted_ids), "deleted_ids": deleted_ids[:100], "missing_ids": missing_ids[:100], "skipped": len(skipped)},
+    )
+    db.commit()
+    return {"deleted": len(deleted_ids), "deleted_ids": deleted_ids, "missing_ids": missing_ids, "skipped": skipped}
 
 
 @router.get("/ioc-sources/{source_id}", summary="IOC 订阅源详情")

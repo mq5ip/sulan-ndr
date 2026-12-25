@@ -613,9 +613,10 @@ export interface SandboxReport {
 
 // ---------- 告警 / 事件 ----------
 export interface AlertRecord extends AlertOut {
-  rule_id?: number | null;
+  rule_id?: number | string | null;
   rule_sid?: string | null;
-  av_signature_id?: number | null;
+  rule_name?: string | null;
+  av_signature_id?: number | string | null;
   flow_id?: number | null;
   dns_record_id?: number | null;
   tls_session_id?: number | null;

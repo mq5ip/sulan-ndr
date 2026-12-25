@@ -1,5 +1,5 @@
 import { api } from '@/api/client';
-import type { Page } from '@/types/api';
+import type { BatchDeleteResult, Page } from '@/types/api';
 import type {
   BulkResult,
   IntelLookupResult,
@@ -71,6 +71,9 @@ export const intelApi = {
   deleteProvider(id: number): Promise<void> {
     return api.delete<void>(`/intel/providers/${id}`);
   },
+  batchDeleteProviders(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/intel/providers/batch-delete', { ids });
+  },
   testProvider(id: number): Promise<ProviderTestResult> {
     return api.post<ProviderTestResult>(`/intel/providers/${id}/test`, {});
   },
@@ -87,6 +90,9 @@ export const intelApi = {
   },
   deleteIocSource(id: number): Promise<void> {
     return api.delete<void>(`/intel/ioc-sources/${id}`);
+  },
+  batchDeleteIocSources(ids: number[]): Promise<BatchDeleteResult> {
+    return api.post<BatchDeleteResult>('/intel/ioc-sources/batch-delete', { ids });
   },
   testIocSource(id: number): Promise<IocSourceTestResult> {
     return api.post<IocSourceTestResult>(`/intel/ioc-sources/${id}/test`, {});
