@@ -750,11 +750,11 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 
 **性能说明（t-search-perf，2026-12-30）**：大表关键字检索不再对全时间窗做无界 `ILIKE`/`COUNT(*)`：
 - **IP / CIDR 快速路径（flows）**：`q` 中完整的 IPv4 地址（`10.1.1.9`）、`ip:` 修饰（含 `ip:10.1.1` 前缀展开为 256 个地址）与 IPv4 CIDR（如 `192.168.1.0/24`，≤1024 个地址）走索引友好的等值/IN 条件，按 `src` / `dst` 拆成两条互斥索引分支（`ix_flows_src_dst`、`ix_flows_dst_ip`），命中稀少时取两分支并集排序，命中密集时先有界计数（上限 1000，超过即 `total_is_lower_bound=true`）再按 `(start_time, id)` 索引取最新一页；`count(*)` 被 `LIMIT cap+1` 截断，不再做全表精确计数。非 IP 文本（如 `10.1.1`）保持原 LIKE 子串语义（匹配全部关键字列）；地址数超过 1024 的宽网段（如 `10.0.0.0/8`、`/16`）不走 IN 展开，改按下面的最近窗口扫描并标注截断。
-- **最近窗口扫描（flows 10 万行 / alerts 5 万行）**：含关键字 token 的 flows/alerts 查询先按 `(时间 DESC, id DESC)` 物化最近 `N+1` 行一次（`MATERIALIZED` CTE，带 `row_number()`），`total` 与明细页都只在该窗口内计算，另返回 `scanned_rows`（实际纳入计算的行数）与 `window_truncated`（时间窗内行数超过上限时为 true）。小数据量（测试/演示库）全量覆盖，结果与旧实现逐项一致；生产 7700 万行/24h 的 flows 上单次请求在秒级返回，且提示「已按新到旧限制检索范围」。
+- **最近窗口扫描（窄列物化，全 scope）**：含关键字 token 的查询先按 `(时间 DESC, id DESC)` 物化最近 `N+1` 行的窄列（`MATERIALIZED` CTE，仅 `id`、时间列与过滤/排序/分面实际引用的列，不携带 `http`/`metadata` 等大 JSON；带 `row_number()`），窗口上限 flows 5 万 / alerts 3 万 / dns·tls·files·logs 3 万 / iocs 5 万。匹配过滤只扫描一次（`matched_scope` CTE 一次算出行号与 `count(*) OVER ()` 总数），再按 id 回表取当前页完整实体；另返回 `scanned_rows`（实际纳入计算的行数）与 `window_truncated`（时间窗内行数超过上限时为 true）。小数据量（测试/演示库）全量覆盖，结果与旧实现逐项一致；生产 7700 万行/24h 的 flows 上单次请求在秒级返回，且提示「已按新到旧限制检索范围」。
 - **有界总数**：所有 scope 的 `total` 通过 `LIMIT count_cap+1` 的子查询计数（flows/alerts 1 万、dns/tls/files/logs 2 万、iocs 5 万）；超过上限时返回 `count_cap+1` 并置 `total_is_lower_bound=true`。小库仍为精确值。
-- **超时与降级**：每个 scope 在保存点内设置 `SET LOCAL statement_timeout`（默认 6 秒；`scope=all` 总预算 12 秒，剩余时间不足的后续组直接标记降级）；单 scope 超时返回 503 `SERVICE_UNAVAILABLE`（`details.reason="search_timeout"`），`all`/facets 模式该组为 `{error}` 且 `degraded=true`，整体仍 200。超时后会话保持可用，可继续处理后续分组/请求。
-- **facets**：flows/alerts 在最近 10 万/5 万行窗口内计算（单条 CTE + UNION ALL 语句，同窗口内 6 个分面一次完成），响应新增 `truncated_scopes`（被截断的 scope 列表）与 `scanned_rows`（`{scope: 行数}`）；其他 scope 仍为单语句全窗计算。单组仍只发 1 条 SQL。
-- **导出**：导出计数同样有界（上限 +1 判断），flows/alerts 关键字导出只导出最近窗口内的匹配（最多 5 万行）；超过上限返回 422 `export_too_large`（`details.total=50001, total_is_lower_bound=true`）；每个导出请求受 15 秒语句超时保护。
+- **超时与降级**：每个 scope 在保存点内设置 `SET LOCAL statement_timeout`（默认 5 秒；`scope=all` 总预算 10 秒，剩余时间不足的后续组直接标记降级）；单 scope 超时返回 503 `SERVICE_UNAVAILABLE`（`details.reason="search_timeout"`），`all`/facets 模式该组为 `{error}` 且 `degraded=true`，整体仍 200。超时后会话保持可用，可继续处理后续分组/请求。
+- **facets**：所有 scope 在最近窗口内（flows 5 万 / alerts 3 万 / dns·tls·files·logs 3 万 / iocs 5 万行；窄列 CTE + UNION ALL 单条语句，同窗口内各分面一次完成）计算，响应新增 `truncated_scopes`（被截断的 scope 列表）与 `scanned_rows`（`{scope: 行数}`）。单组仍只发 1 条 SQL。
+- **导出**：导出计数同样有界（上限 +1 判断），关键字导出只导出最近窗口内的匹配（最多 5 万行）；超过上限返回 422 `export_too_large`（`details.total=50001, total_is_lower_bound=true`）；每个导出请求受 15 秒语句超时保护。
 - 时间过滤仍使用 `(时间字段, id)` 复合索引；单 scope 响应新增加性字段 `total_is_lower_bound`、`scanned_rows`（仅窗口模式有值）、`window_truncated`；`scope=all` 响应新增 `total_is_lower_bound`，每组新增同名字段。
 
 **响应单 scope**（`scope=flows` 等）：

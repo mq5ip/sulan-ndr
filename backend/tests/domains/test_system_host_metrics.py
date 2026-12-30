@@ -921,6 +921,44 @@ def test_sample_tick_never_raises(fake_env):
     assert hm.sample_tick() is None
 
 
+def test_stale_snapshot_background_refresh_initialized_and_bounded(fake_env):
+    """A stale snapshot must trigger the single-flight refresh without the
+    missing ``_bg_refresh_running`` attribute crash (real-host 500), and a slow
+    collector must not block the HTTP request beyond the bounded wait."""
+    import time as _time
+
+    # The sampler must always expose the single-flight flag from __init__.
+    assert fake_env.sampler._bg_refresh_running is False
+
+    first = fake_env.sampler.snapshot(window_seconds=60, top_n=5)
+    assert first["collected_at"] == iso_at(BASE_TS)
+
+    # Slow collector: stale snapshot must return promptly even though the
+    # background refresh is still blocked inside collect().
+    class SlowCollector(FakeCollector):
+        def collect(self, top_n=20, include_processes=True):
+            _time.sleep(1.0)
+            return super().collect(top_n=top_n, include_processes=include_processes)
+
+    slow_sampler = hm.HostMetricsSampler(
+        collector=SlowCollector(default_raw()), clock=FakeClock(BASE_TS)
+    )
+    first = slow_sampler.snapshot(window_seconds=60, top_n=5)
+    assert first["collected_at"] == iso_at(BASE_TS)
+    slow_sampler._clock.advance(2.0)
+    started = _time.monotonic()
+    stale = slow_sampler.snapshot(window_seconds=60, top_n=5)
+    elapsed = _time.monotonic() - started
+    assert elapsed < 0.9, elapsed
+    assert stale["collected_at"] == iso_at(BASE_TS)
+    # Flag is reset once the background refresh settles.
+    deadline = _time.monotonic() + 3.0
+    while slow_sampler._bg_refresh_running and _time.monotonic() < deadline:
+        _time.sleep(0.05)
+    assert slow_sampler._bg_refresh_running is False
+    assert slow_sampler.sample_count == 2
+
+
 # ---------------------------------------------------------------------------
 # Real psutil smoke test
 # ---------------------------------------------------------------------------

@@ -75,11 +75,11 @@ FACET_LIMIT = 10
 # statement_timeout, keyword scans on the two huge tables only inspect the most
 # recent N rows (materialised once), and totals are capped so the API can still
 # answer quickly and flag a lower-bound/truncated result.
-SEARCH_SCOPE_TIMEOUT_MS = 6000
-SEARCH_ALL_BUDGET_MS = 12000
+SEARCH_SCOPE_TIMEOUT_MS = 5000
+SEARCH_ALL_BUDGET_MS = 10000
 SEARCH_EXPORT_TIMEOUT_MS = 15000
-FLOW_KEYWORD_WINDOW = 100000
-ALERT_KEYWORD_WINDOW = 50000
+FLOW_KEYWORD_WINDOW = 50000
+ALERT_KEYWORD_WINDOW = 30000
 DEFAULT_COUNT_CAP = 10000
 SMALL_SCOPE_COUNT_CAP = 20000
 IOC_COUNT_CAP = 50000
@@ -347,7 +347,9 @@ def _rcode_value(value: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _structured_conditions(scope: str, f: SearchFilters, *, skip_ip: bool = False) -> list[Any]:
+def _structured_conditions(
+    scope: str, f: SearchFilters, *, skip_ip: bool = False, skip_like: bool = False
+) -> list[Any]:
     conds: list[Any] = []
     if scope == "flows":
         if f.src_ip:
@@ -370,7 +372,7 @@ def _structured_conditions(scope: str, f: SearchFilters, *, skip_ip: bool = Fals
             conds.append(_ci_eq(Flow.direction, f.direction))
         if f.asset_id is not None:
             conds.append(or_(Flow.src_asset_id == f.asset_id, Flow.dst_asset_id == f.asset_id))
-        if f.sni:
+        if f.sni and not skip_like:
             conds.append(_like_any([Flow.meta], f.sni))
         if f.has_file is not None:
             has_sub = select(RecoveredFile.id).where(RecoveredFile.flow_id == Flow.id).exists()
@@ -417,9 +419,9 @@ def _structured_conditions(scope: str, f: SearchFilters, *, skip_ip: bool = Fals
             conds.append(or_(TlsSession.src_port == f.port, TlsSession.dst_port == f.port))
         if f.asset_id is not None:
             conds.append(TlsSession.asset_id == f.asset_id)
-        if f.sni:
+        if f.sni and not skip_like:
             conds.append(_like_any([TlsSession.sni], f.sni))
-        if f.ja3:
+        if f.ja3 and not skip_like:
             conds.append(_like_any([TlsSession.ja3], f.ja3))
         if f.min_bytes is not None:
             conds.append((TlsSession.client_bytes + TlsSession.server_bytes) >= f.min_bytes)
@@ -436,9 +438,9 @@ def _structured_conditions(scope: str, f: SearchFilters, *, skip_ip: bool = Fals
             conds.append(_ci_eq(RecoveredFile.direction, f.direction))
         if f.file_type:
             conds.append(_ci_eq(RecoveredFile.file_type, f.file_type))
-        if f.mime_type:
+        if f.mime_type and not skip_like:
             conds.append(_like_any([RecoveredFile.mime_type], f.mime_type))
-        if f.filename:
+        if f.filename and not skip_like:
             conds.append(_like_any([RecoveredFile.filename], f.filename))
         if f.severity:
             conds.append(_ci_eq(RecoveredFile.av_verdict, f.severity))
@@ -469,9 +471,9 @@ def _structured_conditions(scope: str, f: SearchFilters, *, skip_ip: bool = Fals
             if src_text.isdigit():
                 src_cond = or_(src_cond, LogEntry.source_id == int(src_text))
             conds.append(src_cond)
-        if f.host:
+        if f.host and not skip_like:
             conds.append(_like_any([LogEntry.host], f.host))
-        if f.user_name:
+        if f.user_name and not skip_like:
             conds.append(_like_any([LogEntry.user_name], f.user_name))
         if f.log_type:
             conds.append(_ci_eq(LogEntry.log_type, f.log_type))
@@ -690,6 +692,7 @@ class _ScopeQueryPlan:
     order: list[Any]
     count_cap: int
     window_cap: int
+    time_desc: bool = True
     spec: _IpSpec | None = None
 
 
@@ -697,11 +700,11 @@ _HEAVY_SCOPES = ("flows", "alerts")
 _WINDOW_CAPS: dict[str, int] = {
     "flows": FLOW_KEYWORD_WINDOW,
     "alerts": ALERT_KEYWORD_WINDOW,
-    "dns": 250000,
-    "tls": 250000,
-    "files": 250000,
-    "logs": 250000,
-    "iocs": 100000,
+    "dns": 30000,
+    "tls": 30000,
+    "files": 30000,
+    "logs": 30000,
+    "iocs": 50000,
 }
 _COUNT_CAPS: dict[str, int] = {
     "flows": DEFAULT_COUNT_CAP,
@@ -713,7 +716,15 @@ _COUNT_CAPS: dict[str, int] = {
     "iocs": IOC_COUNT_CAP,
 }
 _IP_COUNT_CAPS: dict[str, int] = {"flows": 1000}
-_FACET_WINDOW_CAPS: dict[str, int] = {"flows": 100000, "alerts": 50000}
+_FACET_WINDOW_CAPS: dict[str, int] = {
+    "flows": FLOW_KEYWORD_WINDOW,
+    "alerts": ALERT_KEYWORD_WINDOW,
+    "dns": 30000,
+    "tls": 30000,
+    "files": 30000,
+    "logs": 30000,
+    "iocs": 50000,
+}
 # Only flows get the IP/CIDR fast path: for alerts the keyword semantics also
 # cover title/description/rule_id, and the bounded 50k window is already fast.
 _IP_COLUMNS: dict[str, tuple[Any, Any]] = {
@@ -822,6 +833,24 @@ def _remap_expr(expr: Any, model: Any, source: Any) -> Any:
 
 def _remap_exprs(exprs: Sequence[Any], model: Any, source: Any) -> list[Any]:
     return [_remap_expr(expr, model, source) for expr in exprs]
+
+
+def _collect_model_keys(exprs: Sequence[Any], model: Any) -> set[str]:
+    """Return column keys of ``model`` referenced by the given ORM expressions."""
+    table_name = model.__tablename__
+    keys: set[str] = set()
+    for expr in exprs:
+        for elem in visitors.iterate(expr):
+            clause = _as_clause(elem)
+            if clause is None:
+                continue
+            elem_table = getattr(clause, "table", None)
+            if elem_table is None or getattr(elem_table, "name", None) != table_name:
+                continue
+            key = getattr(clause, "key", None) or getattr(clause, "name", None)
+            if key:
+                keys.add(key)
+    return keys
 
 
 def _remap_expr_to_alias(expr: Any, model: Any, entity: Any) -> Any:
@@ -1003,12 +1032,12 @@ def _build_plan(
         )
     # Keyword scans (and wide /8 /16 CIDR prefix filters that cannot use an
     # IN-list) never run unbounded ILIKE over an arbitrary window: the most
-    # recent N rows are materialised once and queried for both total and page.
-    # Small datasets are fully covered (exact); huge windows are flagged via
-    # window_truncated/total_is_lower_bound. The smaller tables keep the direct
-    # path (their whole 24h window is bounded and fast enough in practice).
+    # recent N rows are materialised once (narrow columns only, no JSON blobs)
+    # and queried for both total and page in one pass. Small datasets are fully
+    # covered (exact); huge windows are flagged via
+    # window_truncated/total_is_lower_bound.
     has_wide_prefix = any(spec.prefix is not None for spec in ip_specs)
-    if scope in _HEAVY_SCOPES and (keyword_tokens or len(ip_specs) > 1 or has_wide_prefix):
+    if keyword_tokens or len(ip_specs) > 1 or has_wide_prefix:
         return _ScopeQueryPlan(
             scope=scope,
             model=model,
@@ -1176,8 +1205,19 @@ def _execute_ip_union(db: Session, plan: _ScopeQueryPlan, limit: int, offset: in
     return ScopeSearchResult(rows=rows, total=total, total_is_lower_bound=False)
 
 
-def _window_cte(plan: _ScopeQueryPlan, *, cap: int | None = None) -> Any:
-    """Materialise the most recent ``cap + 1`` rows once for a heavy keyword query.
+def _window_cte(
+    plan: _ScopeQueryPlan,
+    *,
+    cap: int | None = None,
+    extra_keys: Sequence[str] = (),
+) -> Any:
+    """Materialise the most recent ``cap + 1`` rows once as narrow columns.
+
+    Only the primary key, the window time column, and columns referenced by the
+    outer conditions / sort / facet fields are carried into the CTE.  The
+    previous shape materialised whole ORM rows (including large JSON ``http`` /
+    ``metadata`` blobs) which on the 77M-row flows hypertable needed seconds per
+    request and pushed keyword searches into statement timeouts under host load.
 
     ``__rn`` (1-based, time DESC / id DESC) lets outer queries hard-cap the
     visible window at exactly ``cap`` rows while a single ``count(*)`` over the
@@ -1186,8 +1226,21 @@ def _window_cte(plan: _ScopeQueryPlan, *, cap: int | None = None) -> Any:
     model = plan.model
     limit_rows = int(cap if cap is not None else plan.window_cap)
     order = order_by_for(plan.scope, "-time")
+    time_key = getattr(_time_col(plan.scope), "key", None) or "id"
+    needed = set(extra_keys) | {"id", time_key}
+    needed |= _collect_model_keys([*plan.outer_conds, *plan.order], model)
+    columns: list[Any] = []
+    for key in sorted(needed):
+        if key == "metadata":
+            attr = model.__table__.c.get("metadata")
+            if attr is not None:
+                columns.append(attr.label("metadata"))
+            continue
+        attr = getattr(model, key, None)
+        if attr is not None and hasattr(attr, "label"):
+            columns.append(attr.label(key))
     rn = func.row_number().over(order_by=order).label("__rn")
-    base = select(model, rn).where(*plan.base_conds)
+    base = select(*columns, rn).where(*plan.base_conds)
     return (
         base.order_by(*order)
         .limit(limit_rows + 1)
@@ -1196,26 +1249,45 @@ def _window_cte(plan: _ScopeQueryPlan, *, cap: int | None = None) -> Any:
     )
 
 
+def _matched_ids_cte(recent: Any, model: Any, outer_conds: Sequence[Any], order: Sequence[Any]) -> Any:
+    """Filter the narrow recent-window CTE once, ranking + counting in one pass."""
+    remapped_conds = _remap_exprs(outer_conds, model, recent)
+    remapped_order = _remap_exprs(order, model, recent)
+    return (
+        select(
+            recent.c.id.label("id"),
+            func.row_number().over(order_by=remapped_order).label("__page_rn"),
+            func.count().over().label("__matched_total"),
+        )
+        .select_from(recent)
+        .where(*remapped_conds)
+        .cte("matched_scope")
+        .prefix_with("MATERIALIZED")
+    )
+
+
 def _execute_window(db: Session, plan: _ScopeQueryPlan, limit: int, offset: int) -> ScopeSearchResult:
     model = plan.model
     recent = _window_cte(plan)
     in_window = recent.c.__rn <= plan.window_cap
-    outer_conds = [in_window, *_remap_exprs(plan.outer_conds, model, recent)]
-    outer_order = _remap_exprs(plan.order, model, recent)
-    total_sq = (
-        select(func.count())
-        .select_from(
-            select(recent.c.id).where(*outer_conds).limit(plan.count_cap + 1).subquery()
-        )
-        .scalar_subquery()
-    )
+    outer_conds = [in_window, *plan.outer_conds]
+    matched = _matched_ids_cte(recent, model, outer_conds, plan.order)
+    total_sq = select(
+        func.least(func.coalesce(func.max(matched.c.__matched_total), 0), plan.count_cap + 1)
+    ).scalar_subquery()
     scanned_sq = select(func.count()).select_from(recent).scalar_subquery()
+    page_ids = (
+        select(matched.c.id.label("id"), matched.c.__page_rn.label("__page_rn"))
+        .where(
+            matched.c.__page_rn > offset,
+            matched.c.__page_rn <= offset + limit,
+        )
+        .subquery("page_ids")
+    )
     page_sq = (
-        select(aliased(model, recent))
-        .where(*outer_conds)
-        .order_by(*outer_order)
-        .limit(limit)
-        .offset(offset)
+        select(model)
+        .join(page_ids, page_ids.c.id == model.id)
+        .order_by(page_ids.c.__page_rn)
         .subquery("scope_page")
     )
     stmt = _page_and_stats(
@@ -1634,21 +1706,21 @@ def _facet_top_rows_windowed(
     facet result.
     """
     columns = [col for _, col in fields]
+    facet_plan = _ScopeQueryPlan(
+        scope=scope,
+        model=model,
+        mode="window",
+        base_conds=list(base_conds),
+        branch_base_conds=list(base_conds),
+        outer_conds=list(outer_conds),
+        ip_specs=[],
+        keyword_tokens=[],
+        order=order_by_for(scope, "-time"),
+        count_cap=cap,
+        window_cap=cap,
+    )
     recent = _window_cte(
-        _ScopeQueryPlan(
-            scope=scope,
-            model=model,
-            mode="window",
-            base_conds=list(base_conds),
-            branch_base_conds=list(base_conds),
-            outer_conds=[],
-            ip_specs=[],
-            keyword_tokens=[],
-            order=order_by_for(scope, "-time"),
-            count_cap=cap,
-            window_cap=cap,
-        ),
-        cap=cap,
+        facet_plan, cap=cap, extra_keys=[getattr(col, "key", "") for _, col in fields]
     )
     remapped_cols = _remap_exprs(columns, model, recent)
     remapped = [recent.c.__rn <= cap, *_remap_exprs(outer_conds, model, recent)]
@@ -1703,23 +1775,19 @@ def search_facets(
             model = _MODELS[scope]
             plan = _build_plan(scope, filters, start, end, tokens, "-time")
             with _statement_timeout(db, min(SEARCH_SCOPE_TIMEOUT_MS, remaining_ms)):
-                if scope in _HEAVY_SCOPES:
-                    cap = _FACET_WINDOW_CAPS.get(scope, 100000)
-                    result, scanned, truncated = _facet_top_rows_windowed(
-                        db,
-                        model,
-                        scope,
-                        _facet_fields(scope),
-                        plan.base_conds,
-                        plan.outer_conds,
-                        cap=cap,
-                    )
-                    scanned_rows[scope] = scanned
-                    if truncated:
-                        truncated_scopes.append(scope)
-                else:
-                    conds = [*plan.base_conds, *plan.outer_conds]
-                    result = _facet_top_rows(db, model, _facet_fields(scope), conds)
+                cap = _FACET_WINDOW_CAPS.get(scope, 30000)
+                result, scanned, truncated = _facet_top_rows_windowed(
+                    db,
+                    model,
+                    scope,
+                    _facet_fields(scope),
+                    plan.base_conds,
+                    plan.outer_conds,
+                    cap=cap,
+                )
+                scanned_rows[scope] = scanned
+                if truncated:
+                    truncated_scopes.append(scope)
             facets[scope] = result
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, ScopeTimeoutError):
@@ -1847,24 +1915,21 @@ def export_search(
             if plan.mode == "window":
                 recent = _window_cte(plan)
                 in_window = recent.c.__rn <= plan.window_cap
-                outer_conds = [in_window, *_remap_exprs(plan.outer_conds, model, recent)]
-                outer_order = _remap_exprs(plan.order, model, recent)
-                count_sq = (
-                    select(func.count())
-                    .select_from(
-                        select(recent.c.id)
-                        .where(*outer_conds)
-                        .limit(MAX_EXPORT_ROWS + 1)
-                        .subquery()
-                    )
-                    .scalar_subquery()
+                matched = _matched_ids_cte(
+                    recent, model, [in_window, *plan.outer_conds], plan.order
                 )
-                if int(db.execute(select(count_sq)).scalar_one() or 0) > MAX_EXPORT_ROWS:
+                total_sq = select(
+                    func.least(
+                        func.coalesce(func.max(matched.c.__matched_total), 0),
+                        MAX_EXPORT_ROWS + 1,
+                    )
+                ).scalar_subquery()
+                if int(db.execute(select(total_sq)).scalar_one() or 0) > MAX_EXPORT_ROWS:
                     raise _export_too_large()
                 stmt = (
-                    select(aliased(model, recent))
-                    .where(*outer_conds)
-                    .order_by(*outer_order)
+                    select(model)
+                    .join(matched, matched.c.id == model.id)
+                    .order_by(*_remap_exprs(plan.order, model, matched))
                     .limit(MAX_EXPORT_ROWS)
                 )
             else:

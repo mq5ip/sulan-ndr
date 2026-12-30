@@ -48,6 +48,11 @@ else:
 
 SAMPLE_INTERVAL_SECONDS = 2.0
 BUFFER_MAX_POINTS = 1024
+# When a snapshot is stale, snapshot() triggers one single-flight background
+# refresh and waits at most this long for it. Fast collectors answer with the
+# fresh sample; slow process enumeration on a loaded host falls back to the
+# recent cached snapshot instead of blocking the HTTP request.
+BG_REFRESH_WAIT_SECONDS = 0.25
 DEFAULT_WINDOW_SECONDS = 300
 WINDOW_MIN_SECONDS = 60
 WINDOW_MAX_SECONDS = 1800
@@ -700,6 +705,9 @@ class HostMetricsSampler:
         self._latest_ts: float | None = None
         self._sample_count = 0
         self._last_error: str | None = None
+        # Single-flight flag for the snapshot() background refresh path; must
+        # exist before the first snapshot() call.
+        self._bg_refresh_running = False
 
     # -- introspection -----------------------------------------------------
     @property
@@ -1236,6 +1244,10 @@ class HostMetricsSampler:
             raise ValueError(f"window_seconds 必须在 {WINDOW_MIN_SECONDS}-{WINDOW_MAX_SECONDS} 之间")
         if top_n < TOP_N_MIN or top_n > TOP_N_MAX:
             raise ValueError(f"top_n 必须在 {TOP_N_MIN}-{TOP_N_MAX} 之间")
+        refresh_thread: threading.Thread | None = None
+        stale_core: dict[str, Any] | None = None
+        stale_anchor: float | None = None
+        stale_history: list[dict[str, Any]] = []
         with self._lock:
             now = self._now()
             if (
@@ -1247,20 +1259,41 @@ class HostMetricsSampler:
             elif (now - self._latest_ts) >= self.interval_seconds:
                 # The scheduler samples every 2s; on a loaded host a process
                 # enumeration can take seconds.  Never block an HTTP request
-                # on a synchronous re-sample while a recent snapshot exists:
-                # trigger one single-flight background refresh and serve the
-                # latest data immediately.
+                # indefinitely on a synchronous re-sample while a recent
+                # snapshot exists: trigger one single-flight background refresh
+                # and wait only a bounded amount for it.
                 if not self._bg_refresh_running:
+                    stale_core = copy.deepcopy(self._latest_core)
+                    stale_anchor = self._latest_ts
+                    stale_history = self._history_slice(stale_anchor, window_seconds)
                     try:
                         self._bg_refresh_running = True
-                        threading.Thread(
+                        refresh_thread = threading.Thread(
                             target=self._sample_background, name="ndr-hostmetrics-refresh", daemon=True
-                        ).start()
+                        )
+                        refresh_thread.start()
                     except Exception:
                         self._bg_refresh_running = False
-            core = copy.deepcopy(self._latest_core)
-            anchor = self._latest_ts if self._latest_ts is not None else now
-            history_slice = self._history_slice(anchor, window_seconds)
+                        refresh_thread = None
+        if refresh_thread is not None:
+            refresh_thread.join(BG_REFRESH_WAIT_SECONDS)
+            if refresh_thread.is_alive() and stale_core is not None:
+                # The collector is slow (loaded host): serve the cached
+                # snapshot immediately; the background refresh will swap in
+                # fresh data when it finishes.
+                core = stale_core
+                anchor = stale_anchor if stale_anchor is not None else now
+                history_slice = stale_history
+            else:
+                with self._lock:
+                    core = copy.deepcopy(self._latest_core)
+                    anchor = self._latest_ts if self._latest_ts is not None else now
+                    history_slice = self._history_slice(anchor, window_seconds)
+        else:
+            with self._lock:
+                core = copy.deepcopy(self._latest_core)
+                anchor = self._latest_ts if self._latest_ts is not None else now
+                history_slice = self._history_slice(anchor, window_seconds)
         processes = core.get("processes")
         if isinstance(processes, dict):
             top_items = list(processes.get("top") or [])

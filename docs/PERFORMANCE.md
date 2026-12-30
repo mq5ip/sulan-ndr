@@ -530,3 +530,19 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 | 稀有 IP 两分支并集（无分支内排序） | — | 47 ms（通用 IP 596 ms） |
 
 **边界与残余风险**：关键字子串匹配仍无全文/trigram 索引，只能靠最近时间窗口保证延迟——更早时间段内的关键字匹配不会出现在结果中（已通过 `window_truncated`/`total_is_lower_bound` 明示，前端有提示）；若需要全时间窗精确关键字检索，应缩小时间范围（窗口按时间从新到旧覆盖）或引入 pg_trgm 索引（本轮未改表/索引，避免大表 DDL 风险）。`scope=all` 在 7 组都慢的极端情况下最坏约 12 s 总预算后剩余组降级。上述候选 SQL 为 psql 直测（`SET statement_timeout='20s'`），接口层（ORM 拼装 + 序列化）的升级后真机耗时须在 v2.0.13 升级后用只读令牌复验。
+
+## 19. v2.0.14：v2.0.13 真机升级后观察与二次收紧（2026-12-30）
+
+v2.0.13 发布并升级真机后（18:20 CST 完成，RC=0，`/version` 2.0.13，`/health` ok），18:23–18:24 的真实用户 `/api/v1/search` 请求仍出现单组 6s 超时降级（flows/dns/alerts/tls/files，接口 12–13.7s）；18:24:40 起降至 4.1s。当时主机刚重启、负载 8–9、事件队列积压（event_bus queued=20000、dropped≈90 万）。分析原因：
+1. v2.0.13 的 `recent_scope` CTE 物化了整行宽表（含 `http`/`metadata` JSON），且匹配条件在 CTE 上先被 `total` 子查询扫描一次、再被分页扫描一次（两次 `ILIKE`）。
+2. 只有 flows/alerts 走窗口路径，dns/tls/files 等仍对 24h 全窗做无界 `ILIKE`；主机负载高时这些分组也会超过 6s。
+3. 另发现 `HostMetricsSampler.__init__` 未初始化 `_bg_refresh_running`，负载高触发后台刷新时 `/api/v1/system/host/metrics` 报 `AttributeError` 500；且 v2.0.13 的 snapshot 在过期时只起后台线程立即返回旧缓存，破坏了「过期同步重采样」语义（单测 `test_second_sample_computes_rates_from_deltas` 失败）。
+
+**v2.0.14 变更（`search/service.py`、`system/hostmetrics.py`）**：
+- **窄列窗口 CTE**：`_window_cte` 只物化 `id`、时间列和过滤/排序/分面实际引用的列（`_collect_model_keys` 从 ORM 表达式收集），不再带 `http`/`metadata` 大 JSON；窗口上限收紧为 flows 5 万、alerts 3 万、dns/tls/files/logs 3 万、iocs 5 万，并扩展到所有 scope 的关键字查询。
+- **单次匹配扫描**：`_matched_ids_cte` 在窄 CTE 上只过滤一次，同一 pass 算出 `row_number()` 页内序号与 `count(*) OVER ()` 总数（`total` 由 `LEAST(count, cap+1)` 有界化）；再按 id 回表取当前页完整 ORM 实体（`page_ids JOIN`），整个请求仍为 1 条 SQL。分页沿用 `__page_rn > offset AND <= offset+limit`，越界页返回 0 行但 total/scanned 仍正确（`anchor LEFT JOIN`）。
+- **超时收紧**：单 scope 5s，`scope=all`/facets 总预算 10s；`export` 仍 15s。
+- **facets/导出**：全部 scope 走窄列窗口单语句 facets（`truncated_scopes`/`scanned_rows`），导出匹配复用 `_matched_ids_cte`。
+- **host metrics 修复**：`HostMetricsSampler.__init__` 初始化 `_bg_refresh_running=False`；`snapshot()` 过期时触发 single-flight 后台刷新，最多等待 `BG_REFRESH_WAIT_SECONDS=0.25s`：快采集器直接返回新样本（保持原同步语义，单测通过），慢采集器立即返回旧缓存并在后台完成刷新（不阻塞 HTTP）。新增回归 `test_stale_snapshot_background_refresh_initialized_and_bounded`。
+
+**本地验证**：`tests/search` 31 项 + `tests/domains/test_system_host_metrics.py` 14 项 + `tests/core/test_audit.py` + `tests/logs/test_ingest_search.py` 共 62 passed；200k 本地 flows 上窄列窗口关键字查询 115ms（原宽表形状在 100k 行上 1.2s 量级），CIDR 快路径 51ms；`EXPLAIN` 显示窗口走 `ix_flows_start_time_id` Index Scan + Limit，无全表排序。
