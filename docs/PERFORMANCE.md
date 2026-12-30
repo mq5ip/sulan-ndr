@@ -546,3 +546,12 @@ v2.0.13 发布并升级真机后（18:20 CST 完成，RC=0，`/version` 2.0.13�
 - **host metrics 修复**：`HostMetricsSampler.__init__` 初始化 `_bg_refresh_running=False`；`snapshot()` 过期时触发 single-flight 后台刷新，最多等待 `BG_REFRESH_WAIT_SECONDS=0.25s`：快采集器直接返回新样本（保持原同步语义，单测通过），慢采集器立即返回旧缓存并在后台完成刷新（不阻塞 HTTP）。新增回归 `test_stale_snapshot_background_refresh_initialized_and_bounded`。
 
 **本地验证**：`tests/search` 31 项 + `tests/domains/test_system_host_metrics.py` 14 项 + `tests/core/test_audit.py` + `tests/logs/test_ingest_search.py` 共 62 passed；200k 本地 flows 上窄列窗口关键字查询 115ms（原宽表形状在 100k 行上 1.2s 量级），CIDR 快路径 51ms；`EXPLAIN` 显示窗口走 `ix_flows_start_time_id` Index Scan + Limit，无全表排序。
+
+## 20. v2.0.15：真机 v2.0.14 验证与 CIDR 分支阈值收紧（2026-12-30）
+
+v2.0.14 已发布并升级真机（20:07 CST 完成，`RC=0`，`/version` 2.0.14，`/health` ok，`/system/host/metrics` 不再 500）。用临时只读令牌（token id 23，测后立即吊销、临时用户停用）实测 `/api/v1/search`：
+- 单 scope 关键字（窄列窗口）：flows `q=192.168.1` 741 ms（`total=47, scanned=50000, window_truncated=true`）、`q=evil` 901 ms；alerts 968 ms；dns 1086 ms；facets flows 554 ms——均不再超时。
+- `scope=all&q=192.168.1`：12.05s，7 组全部成功（无降级），flows/dns/tls/files/alerts 返回截断窗口结果（`total_is_lower_bound=true`）。
+- **发现的问题**：`q=192.168.1.0/24` 与 `ip:192.168.1.0/24` 仍走 256 地址的索引分支并集（512 个 IN 分支，有界计数 `LIMIT 1001` 在 24h 全窗上 >5s 超时）：单 scope 返回 503 `search_timeout`，`scope=all` 中 flows 降级。原因是 CIDR 展开的地址数仍大于索引分支的合理规模。
+
+**v2.0.15 修复（`search/service.py`）**：新增 `MAX_IP_UNION_VALUES = 8`；仅当 IP 列表 ≤8 个地址且无其它关键字时才走 `ip_union` 索引分支路径；更大 CIDR（如 /24 的 256 地址）与宽网段走有界最近窗口扫描（窄列 CTE + 单次匹配 pass），与关键字路径一致并带 `window_truncated`/`total_is_lower_bound` 标注。同步更新 `tests/search/test_search_bounded_perf.py`（CIDR 断言 `window` 模式、`ip:10.9.9.9` 密集场景验证 cap+1 与分页）。

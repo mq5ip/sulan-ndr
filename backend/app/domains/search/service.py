@@ -84,6 +84,9 @@ DEFAULT_COUNT_CAP = 10000
 SMALL_SCOPE_COUNT_CAP = 20000
 IOC_COUNT_CAP = 50000
 MAX_IP_EXPANSION = 1024
+# Index-branch union is only worth it for a handful of addresses; larger CIDRs
+# (e.g. /24 = 256 addresses) use the bounded recent-window scan instead.
+MAX_IP_UNION_VALUES = 8
 
 _IPV4_FULL_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 _IPV4_PREFIX3_RE = re.compile(r"^(?:\d{1,3}\.){2}\d{1,3}$")
@@ -1015,6 +1018,7 @@ def _build_plan(
         and not keyword_tokens
         and len(ip_specs) == 1
         and ip_specs[0].values is not None
+        and len(ip_specs[0].values) <= MAX_IP_UNION_VALUES
     ):
         return _ScopeQueryPlan(
             scope=scope,
@@ -1037,7 +1041,10 @@ def _build_plan(
     # covered (exact); huge windows are flagged via
     # window_truncated/total_is_lower_bound.
     has_wide_prefix = any(spec.prefix is not None for spec in ip_specs)
-    if keyword_tokens or len(ip_specs) > 1 or has_wide_prefix:
+    has_large_ip_list = any(
+        spec.values is not None and len(spec.values) > MAX_IP_UNION_VALUES for spec in ip_specs
+    )
+    if keyword_tokens or len(ip_specs) > 1 or has_wide_prefix or has_large_ip_list:
         return _ScopeQueryPlan(
             scope=scope,
             model=model,

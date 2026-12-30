@@ -131,6 +131,19 @@ def test_cidr_and_ip_text_use_fast_paths(client, db_session, viewer_headers):
 
 def test_ip_union_caps_total_and_flags_lower_bound(db_session, monkeypatch):
     start, end = _seed_flows(db_session, 40)
+    # Add a popular address across both directions so the cap is actually hit.
+    now = utcnow()
+    db_session.add_all(
+        [
+            _flow(
+                src="10.9.9.9" if i % 2 == 0 else "10.8.8.8",
+                dst="198.51.100.1" if i % 2 == 0 else "10.9.9.9",
+                start_time=now - timedelta(seconds=i + 1),
+            )
+            for i in range(20)
+        ]
+    )
+    db_session.commit()
     monkeypatch.setitem(search._IP_COUNT_CAPS, "flows", 5)
     meta = _run_scope_meta(
         db_session,
@@ -138,7 +151,7 @@ def test_ip_union_caps_total_and_flags_lower_bound(db_session, monkeypatch):
         SearchFilters(),
         start,
         end,
-        parse_query("10.1.1.0/24"),
+        parse_query("ip:10.9.9.9"),
         limit=5,
         offset=0,
         sort="-time",
@@ -154,7 +167,7 @@ def test_ip_union_caps_total_and_flags_lower_bound(db_session, monkeypatch):
         SearchFilters(),
         start,
         end,
-        parse_query("10.1.1.0/24"),
+        parse_query("ip:10.9.9.9"),
         limit=5,
         offset=5,
         sort="-time",
@@ -203,7 +216,9 @@ def test_window_mode_used_for_flows_keyword_only(db_session):
     assert alert_plan.window_cap == search.ALERT_KEYWORD_WINDOW
     # a narrow IPv4 address/CIDR uses the index-friendly union fast path
     assert _build_plan("flows", SearchFilters(), start, end, parse_query("10.1.1.9"), "-time").mode == "ip_union"
-    assert _build_plan("flows", SearchFilters(), start, end, parse_query("192.168.1.0/24"), "-time").mode == "ip_union"
+    # A /24 expands to 256 addresses: use the bounded window scan, not 512 index branches.
+    cidr_plan = _build_plan("flows", SearchFilters(), start, end, parse_query("192.168.1.0/24"), "-time")
+    assert cidr_plan.mode == "window"
     # a wide CIDR prefix cannot use an IN list; it falls back to the bounded window
     wide = _build_plan("flows", SearchFilters(), start, end, parse_query("10.0.0.0/8"), "-time")
     assert wide.mode == "window"
