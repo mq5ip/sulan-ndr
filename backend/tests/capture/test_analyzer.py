@@ -431,3 +431,35 @@ def test_build_pcap_bytes_from_slice_preserves_timestamps(demo_result):
     reparsed = read_pcap_bytes(storage.build_slice_bytes(sliced))
     assert [p.ts for p in reparsed] == [p.ts for p in sliced]
     assert [p.data for p in reparsed] == [p.data for p in sliced]
+
+def test_flow_result_carries_ethernet_src_dst_mac(demo_result):
+    """Ethernet captures record the forward-direction src/dst MAC on each flow."""
+    _packets, result = demo_result
+    flows = {f.flow_key: f for f in result.flows}
+    sample = next(f for f in flows.values() if f.app_protocol == "HTTP")
+    assert sample.src_mac and sample.dst_mac
+    assert len(sample.src_mac.split(":")) == 6 and len(sample.dst_mac.split(":")) == 6
+    assert sample.src_mac != sample.dst_mac
+    # every demo flow comes from an Ethernet frame so all carry MACs
+    assert all(f.src_mac and f.dst_mac for f in result.flows)
+
+
+def test_non_ethernet_link_type_leaves_mac_null():
+    """Raw-IP link types have no L2 header, so MAC fields stay None."""
+    import struct
+    from datetime import datetime, timezone
+
+    from app.domains.capture.analyzer import FlowAnalyzer
+    from app.domains.capture.packet import parse_frame
+
+    src_ip = bytes([10, 10, 0, 1])
+    dst_ip = bytes([10, 10, 0, 2])
+    tcp = struct.pack("!HHIIHHHH", 40000, 80, 1, 0, (5 << 12) | 0x02, 65535, 0, 0)
+    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0x4000, 64, 6, 0, src_ip, dst_ip) + tcp
+    pkt = parse_frame(ip, datetime(2025, 1, 1, tzinfo=timezone.utc), link_type=101)
+    assert pkt.src_mac is None and pkt.dst_mac is None
+    an = FlowAnalyzer()
+    an.feed(pkt)
+    flow = an.finish().flows[0]
+    assert flow.src_mac is None and flow.dst_mac is None
+

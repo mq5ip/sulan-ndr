@@ -37,6 +37,10 @@ EXPLICIT_ADD_COLUMNS = {
     "capture_tasks": {
         "restart_policy": "VARCHAR(16) NOT NULL DEFAULT 'none'",
     },
+    "flows": {
+        "src_mac": "VARCHAR(17)",
+        "dst_mac": "VARCHAR(17)",
+    },
     "tls_sessions": {
         "decrypt_status": "VARCHAR(32) NOT NULL DEFAULT 'not_attempted'",
         "decrypted_protocol": "VARCHAR(16)",

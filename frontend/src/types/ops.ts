@@ -994,6 +994,8 @@ export interface FlowSummary {
   src_port?: number | null;
   dst_ip?: string | null;
   dst_port?: number | null;
+  src_mac?: string | null;
+  dst_mac?: string | null;
   protocol?: string | null;
   app_protocol?: string | null;
   direction?: string | null;

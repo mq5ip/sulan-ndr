@@ -748,6 +748,8 @@ def _flow_event_payload(flow: Flow) -> dict[str, Any]:
         "src_port": flow.src_port,
         "dst_ip": flow.dst_ip,
         "dst_port": flow.dst_port,
+        "src_mac": flow.src_mac,
+        "dst_mac": flow.dst_mac,
         "protocol": flow.protocol,
         "app_protocol": flow.app_protocol,
         "direction": flow.direction,
@@ -807,6 +809,8 @@ def _apply_flow(db: Session, node_id: str, rec: dict[str, Any], now: datetime) -
         "src_port": _i(rec.get("src_port"), 0) or 0,
         "dst_ip": _s(rec.get("dst_ip"), 64),
         "dst_port": _i(rec.get("dst_port"), 0) or 0,
+        "src_mac": _s(rec.get("src_mac"), 17),
+        "dst_mac": _s(rec.get("dst_mac"), 17),
         "protocol": (_s(rec.get("protocol"), 16) or "TCP").upper(),
         "app_protocol": _s(rec.get("app_protocol"), 32) or "Unknown",
         "direction": _s(rec.get("direction"), 16) or "unknown",
@@ -866,6 +870,10 @@ def _merge_flow(db: Session, existing: Flow, values: dict[str, Any]) -> None:
             continue
     if values.get("tcp_state"):
         existing.tcp_state = values["tcp_state"]
+    if existing.src_mac in (None, "") and values.get("src_mac"):
+        existing.src_mac = values["src_mac"]
+    if existing.dst_mac in (None, "") and values.get("dst_mac"):
+        existing.dst_mac = values["dst_mac"]
     if existing.direction in (None, "", "unknown") and values.get("direction"):
         existing.direction = values["direction"]
     if values.get("app_protocol") not in (None, "", "Unknown"):

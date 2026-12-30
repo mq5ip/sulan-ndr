@@ -153,6 +153,8 @@ export function FlowsTab({ onGoPcaps }: { onGoPcaps: () => void }) {
               { label: 'flow_key', value: detail.flow_key || '—', mono: true, span: 2 },
               { label: '源地址', value: `${detail.src_ip || '—'}${detail.src_port != null ? `:${detail.src_port}` : ''}`, mono: true },
               { label: '目的地址', value: `${detail.dst_ip || '—'}${detail.dst_port != null ? `:${detail.dst_port}` : ''}`, mono: true },
+              { label: '源 MAC', value: detail.src_mac || '—', mono: true },
+              { label: '目的 MAC', value: detail.dst_mac || '—', mono: true },
               { label: '开始时间', value: formatDateTime(detail.start_time) },
               { label: '结束时间', value: formatDateTime(detail.end_time) },
               { label: '持续时长', value: formatDuration(detail.duration_ms) },

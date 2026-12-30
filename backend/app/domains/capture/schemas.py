@@ -83,6 +83,15 @@ class FlowCreate(APIModel):
     src_port: int = Field(default=0, ge=0, le=65535)
     dst_ip: str = Field(min_length=1, max_length=64)
     dst_port: int = Field(default=0, ge=0, le=65535)
+    src_mac: str | None = Field(default=None, max_length=17)
+    dst_mac: str | None = Field(default=None, max_length=17)
+
+    @field_validator("src_mac", "dst_mac")
+    @classmethod
+    def _v_mac(cls, value: str | None) -> str | None:
+        from app.domains.assets.schemas import clean_mac
+
+        return clean_mac(value)
     protocol: str = Field(default="TCP", max_length=16)
     app_protocol: str = Field(default="Unknown", max_length=32)
     direction: str = Field(default="unknown", max_length=16)
@@ -183,6 +192,8 @@ def flow_to_dict(flow: Any, *, include_meta: bool = True) -> dict[str, Any]:
         "src_port": flow.src_port,
         "dst_ip": flow.dst_ip,
         "dst_port": flow.dst_port,
+        "src_mac": getattr(flow, "src_mac", None),
+        "dst_mac": getattr(flow, "dst_mac", None),
         "protocol": flow.protocol,
         "app_protocol": flow.app_protocol,
         "direction": flow.direction,

@@ -83,6 +83,8 @@ export function FlowDetailDrawer({ flowId, open, onOpenChange }: FlowDetailDrawe
             items={[
               { label: '源端点', value: endpoint(flow.src_ip, flow.src_port), mono: true },
               { label: '目的端点', value: endpoint(flow.dst_ip, flow.dst_port), mono: true },
+              { label: '源 MAC', value: flow.src_mac || <Dash />, mono: true, copyable: Boolean(flow.src_mac) },
+              { label: '目的 MAC', value: flow.dst_mac || <Dash />, mono: true, copyable: Boolean(flow.dst_mac) },
               { label: '协议 / 应用协议', value: `${flow.protocol ?? '—'}${flow.app_protocol ? ` / ${flow.app_protocol}` : ''}` },
               { label: '方向', value: flow.direction ? <Tag tone="neutral">{flow.direction}</Tag> : <Dash /> },
               { label: '开始时间', value: formatDateTime(flow.start_time) },

@@ -123,6 +123,10 @@ class Flow(TimestampMixin, Base):
     src_port: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     dst_ip: Mapped[str] = mapped_column(String(64), nullable=False)
     dst_port: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # L2 addresses of the flow's forward direction (src -> dst). Nullable: only
+    # Ethernet captures carry MACs (raw IP / tunnel link types leave them NULL).
+    src_mac: Mapped[str | None] = mapped_column(String(17), nullable=True)
+    dst_mac: Mapped[str | None] = mapped_column(String(17), nullable=True)
     protocol: Mapped[str] = mapped_column(String(16), default="TCP", nullable=False)
     app_protocol: Mapped[str] = mapped_column(String(32), default="Unknown", nullable=False)
     # internal | inbound | outbound | lateral | unknown

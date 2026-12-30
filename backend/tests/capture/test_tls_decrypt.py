@@ -632,3 +632,27 @@ def test_system_info_features_exposes_tls_decrypt(client, viewer_headers, monkey
     resp2 = client.get("/api/v1/system/info", headers=viewer_headers)
     assert resp2.status_code == 200
     assert resp2.json()["features"]["tls_decrypt"] is False
+
+def test_ensure_schema_compat_adds_flows_mac_columns(pg_database_url, monkeypatch):
+    from app.core import db as db_module
+
+    engine = create_engine(pg_database_url, future=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE flows (id SERIAL PRIMARY KEY, src_ip VARCHAR(64) NOT NULL, dst_ip VARCHAR(64) NOT NULL)"
+        )
+        conn.exec_driver_sql("INSERT INTO flows (src_ip, dst_ip) VALUES ('10.0.0.1', '10.0.0.2')")
+    monkeypatch.setattr(db_module, "engine", engine)
+    try:
+        db_module._ensure_schema_compat()
+        insp = sa_inspect(engine)
+        cols = {c["name"]: c for c in insp.get_columns("flows")}
+        assert {"src_mac", "dst_mac"} <= set(cols)
+        assert cols["src_mac"]["nullable"] is True and cols["dst_mac"]["nullable"] is True
+        with engine.connect() as conn:
+            row = conn.exec_driver_sql("SELECT src_mac, dst_mac FROM flows").one()
+        assert tuple(row) == (None, None)
+        db_module._ensure_schema_compat()  # idempotent
+    finally:
+        engine.dispose()
+

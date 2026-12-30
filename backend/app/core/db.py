@@ -591,6 +591,20 @@ def _ensure_schema_compat() -> None:
                     logger.exception(
                         "schema migration: capture_tasks counter widening skipped"
                     )
+        if "flows" in table_names:
+            flow_cols = {c["name"] for c in insp.get_columns("flows")}
+            flow_additions = {
+                "src_mac": "VARCHAR(17)",
+                "dst_mac": "VARCHAR(17)",
+            }
+            missing_flow = [name for name in flow_additions if name not in flow_cols]
+            if missing_flow:
+                with engine.begin() as conn:
+                    for name in missing_flow:
+                        conn.execute(text(
+                            f"ALTER TABLE flows ADD COLUMN {name} {flow_additions[name]}"
+                        ))
+                        logger.info("schema migration: added flows.%s", name)
         if "tls_sessions" in table_names:
             tls_cols = {c["name"] for c in insp.get_columns("tls_sessions")}
             tls_additions = {

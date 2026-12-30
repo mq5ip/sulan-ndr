@@ -216,6 +216,7 @@ def test_flows_api_filters_detail_and_slice(client, analyst_headers, viewer_head
     first = page["items"][0]
     for key in (
         "id", "flow_key", "capture_task_id", "probe_id", "src_ip", "src_port", "dst_ip", "dst_port",
+        "src_mac", "dst_mac",
         "protocol", "app_protocol", "direction", "start_time", "end_time", "duration_ms",
         "packets_fwd", "packets_rev", "bytes_fwd", "bytes_rev", "packets_total", "bytes_total",
         "tcp_state", "pcap_file_id", "alert_count", "risk_score", "http", "metadata", "created_at",
@@ -713,6 +714,7 @@ def test_manual_flow_import_trimming_and_ordering(client, analyst_headers, viewe
     t_new = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     base = {
         "src_ip": "192.0.2.10", "dst_ip": "192.0.2.20", "src_port": 4444, "dst_port": 5555,
+        "src_mac": "aa:bb:cc:dd:ee:01", "dst_mac": "aa:bb:cc:dd:ee:02",
         "protocol": "TCP", "app_protocol": "Custom", "direction": "outbound",
         "packets_fwd": 3, "packets_rev": 2, "bytes_fwd": 300, "bytes_rev": 200,
     }
@@ -724,7 +726,10 @@ def test_manual_flow_import_trimming_and_ordering(client, analyst_headers, viewe
     assert f1["flow_key"] == "TCP:192.0.2.10:4444-192.0.2.20:5555"
     assert f1["packets_total"] == 5 and f1["bytes_total"] == 500
     assert f1["capture_task_id"] is None
+    assert f1["src_mac"] == "aa:bb:cc:dd:ee:01" and f1["dst_mac"] == "aa:bb:cc:dd:ee:02"
 
+    bad_mac = client.post(f"{PREFIX}/flows", json={**base, "src_mac": "zz:zz"}, headers=analyst_headers)
+    assert bad_mac.status_code == 422
     r2 = client.post(f"{PREFIX}/flows", json={**base, "src_port": 4445, "start_time": t_new, "metadata": {"big": "x" * 900}, "protocol": "udp"}, headers=analyst_headers)
     assert r2.status_code == 201, r2.text
     f2 = r2.json()

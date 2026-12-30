@@ -59,6 +59,7 @@ def _flow_record(**over):
         "flow_key": "TCP:192.0.2.10:40000-198.51.100.20:8080",
         "src_ip": "192.0.2.10", "src_port": 40000,
         "dst_ip": "198.51.100.20", "dst_port": 8080,
+        "src_mac": "aa:bb:cc:dd:ee:11", "dst_mac": "aa:bb:cc:dd:ee:22",
         "protocol": "TCP", "app_protocol": "HTTP", "direction": "outbound",
         "start_time": to_iso(now), "end_time": to_iso(now + timedelta(seconds=1)),
         "packets_fwd": 4, "packets_rev": 3, "bytes_fwd": 400, "bytes_rev": 300,

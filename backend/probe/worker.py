@@ -23,6 +23,8 @@ def flow_record(flow: FlowResult) -> dict[str, Any]:
         "src_port": flow.src_port,
         "dst_ip": flow.dst_ip,
         "dst_port": flow.dst_port,
+        "src_mac": getattr(flow, "src_mac", None),
+        "dst_mac": getattr(flow, "dst_mac", None),
         "protocol": flow.protocol,
         "app_protocol": flow.app_protocol,
         "direction": flow.direction,

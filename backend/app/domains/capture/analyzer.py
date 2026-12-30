@@ -191,6 +191,8 @@ class FlowResult:
     packets_total: int
     bytes_total: int
     tcp_state: str | None
+    src_mac: str | None = None
+    dst_mac: str | None = None
     risk_score: int = 0
     http: dict | None = None
     meta: dict = field(default_factory=dict)
@@ -460,6 +462,7 @@ class _FlowState:
         "key", "protocol", "ep_a", "ep_b", "fwd", "rev", "first_ts", "last_ts",
         "syn_seen", "synack_seen", "fin_seen", "fin_fwd", "fin_rev", "rst_seen",
         "icmp_type", "icmp_code", "icmp_types",
+        "fwd_src_mac", "fwd_dst_mac", "rev_src_mac", "rev_dst_mac",
     )
 
     def __init__(self, key: str, protocol: str, ep_a: tuple[str, int], ep_b: tuple[str, int], ts: float) -> None:
@@ -480,6 +483,23 @@ class _FlowState:
         self.icmp_type: int | None = None
         self.icmp_code: int | None = None
         self.icmp_types: list[int] = []
+        # L2 addresses observed in each direction (first non-empty value wins).
+        self.fwd_src_mac: str | None = None
+        self.fwd_dst_mac: str | None = None
+        self.rev_src_mac: str | None = None
+        self.rev_dst_mac: str | None = None
+
+    def note_macs(self, fwd: bool, src_mac: str | None, dst_mac: str | None) -> None:
+        if fwd:
+            if self.fwd_src_mac is None and src_mac:
+                self.fwd_src_mac = src_mac
+            if self.fwd_dst_mac is None and dst_mac:
+                self.fwd_dst_mac = dst_mac
+        else:
+            if self.rev_src_mac is None and src_mac:
+                self.rev_src_mac = src_mac
+            if self.rev_dst_mac is None and dst_mac:
+                self.rev_dst_mac = dst_mac
 
     def touch(self, fwd: bool, ts: float, nbytes: int) -> None:
         if ts < self.first_ts:
@@ -526,6 +546,7 @@ class FlowAnalyzer:
                 self._states[key] = st
             fwd = pkt.src_ip == st.ep_a[0]
             st.touch(fwd, ts, pkt.raw_len)
+            st.note_macs(fwd, pkt.src_mac, pkt.dst_mac)
             if st.icmp_type is None:
                 st.icmp_type = pkt.icmp_type
                 st.icmp_code = pkt.icmp_code
@@ -540,6 +561,7 @@ class FlowAnalyzer:
             self._states[key] = st
         fwd = (pkt.src_ip, int(pkt.src_port or 0)) == st.ep_a
         st.touch(fwd, ts, pkt.raw_len)
+        st.note_macs(fwd, pkt.src_mac, pkt.dst_mac)
         d = st.fwd if fwd else st.rev
         if proto == "TCP":
             flags = pkt.tcp_flags or 0
@@ -616,6 +638,8 @@ class FlowAnalyzer:
             packets_total=st.fwd.packets + st.rev.packets,
             bytes_total=st.fwd.bytes + st.rev.bytes,
             tcp_state=self._tcp_state(st),
+            src_mac=st.fwd_src_mac or st.rev_dst_mac,
+            dst_mac=st.fwd_dst_mac or st.rev_src_mac,
             risk_score=0,
             http=None,
             meta={},
