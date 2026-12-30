@@ -555,3 +555,9 @@ v2.0.14 已发布并升级真机（20:07 CST 完成，`RC=0`，`/version` 2.0.14
 - **发现的问题**：`q=192.168.1.0/24` 与 `ip:192.168.1.0/24` 仍走 256 地址的索引分支并集（512 个 IN 分支，有界计数 `LIMIT 1001` 在 24h 全窗上 >5s 超时）：单 scope 返回 503 `search_timeout`，`scope=all` 中 flows 降级。原因是 CIDR 展开的地址数仍大于索引分支的合理规模。
 
 **v2.0.15 修复（`search/service.py`）**：新增 `MAX_IP_UNION_VALUES = 8`；仅当 IP 列表 ≤8 个地址且无其它关键字时才走 `ip_union` 索引分支路径；更大 CIDR（如 /24 的 256 地址）与宽网段走有界最近窗口扫描（窄列 CTE + 单次匹配 pass），与关键字路径一致并带 `window_truncated`/`total_is_lower_bound` 标注。同步更新 `tests/search/test_search_bounded_perf.py`（CIDR 断言 `window` 模式、`ip:10.9.9.9` 密集场景验证 cap+1 与分页）。
+
+## 21. v2.0.16：CIDR 在窗口模式下的预过滤修复（2026-12-30）
+
+v2.0.15 真机验证发现：`q=192.168.1.0/24` 虽改走有界窗口，但 IP 条件（256 值 IN）仍在 `recent_scope` CTE 的 `WHERE` 中，PostgreSQL 必须先按 24h 全窗做 `(start_time,id)` 索引扫描/过滤后再排序取 50k，真机 157M 行 flows 上仍 >5s（单 scope 503；scope=all 中 flows/files 降级）。主机 psql 实测：裸 `[时间窗] ORDER BY time DESC LIMIT 50001` 仅 106ms、TLS 3 万行窗口 90ms，而带时间窗 `COUNT(*)` 的 12s 超时。
+
+**v2.0.16 修复**：`_build_plan` 将 `ip_conds` 单独保存，窗口模式（`mode="window"`）的 `base_conds` 只用时间+结构化条件（不含 IP 条件），IP 条件并入 `outer_conds`，在窄列窗口物化后的 `_matched_ids_cte` 一次扫描中过滤。主机用编译后的完整 SQL 实测（10s timeout）：flows CIDR 202ms、flows 关键字 494ms、TLS 231ms、DNS 241ms。`tests/search` 31 passed。

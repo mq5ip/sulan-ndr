@@ -1005,9 +1005,11 @@ def _build_plan(
         keyword_tokens = list(tokens)
     branch_base_conds = _base_scope_conditions(scope, filters, start, end, skip_ip=skip_ip)
     base_conds = list(branch_base_conds)
+    ip_conds: list[Any] = []
     for spec in ip_specs:
         cond = _ip_spec_condition(model, scope, spec)
         if cond is not None:
+            ip_conds.append(cond)
             base_conds.append(cond)
     outer_conds = _keyword_conditions(scope, keyword_tokens)
     order = order_by_for(scope, sort)
@@ -1045,13 +1047,17 @@ def _build_plan(
         spec.values is not None and len(spec.values) > MAX_IP_UNION_VALUES for spec in ip_specs
     )
     if keyword_tokens or len(ip_specs) > 1 or has_wide_prefix or has_large_ip_list:
+        # Window mode materialises the newest N rows of the time range FIRST
+        # (index scan on time) and applies keyword + IP filters on that narrow
+        # CTE.  Large CIDR IN-lists or wide prefix conditions inside the CTE
+        # would force a full-window index scan/sort and time out on 77M rows.
         return _ScopeQueryPlan(
             scope=scope,
             model=model,
             mode="window",
-            base_conds=base_conds,
+            base_conds=branch_base_conds,
             branch_base_conds=branch_base_conds,
-            outer_conds=outer_conds,
+            outer_conds=[*outer_conds, *ip_conds],
             ip_specs=ip_specs,
             keyword_tokens=keyword_tokens,
             order=order,
