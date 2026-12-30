@@ -584,3 +584,27 @@ v2.0.15 真机验证发现：`q=192.168.1.0/24` 虽改走有界窗口，但 IP �
 9. **前端反复确认弹窗**（`hooks/useConfirmedAction.ts`、`ServicesTab.tsx`、`InterfacesTab.tsx`、`UpgradePage.tsx`、`DnsTab.tsx`）：新增 `resolveTarget(args)` 在 `run()` 时锁定 target 快照（`pendingTarget`/`pendingAction` 暴露），修复「`setTarget(svc.name)` 后同 tick `run()` 仍申请到旧 target 令牌 → 确认时 422 mismatch → 弹窗不关闭反复出现」；`ServicesTab` 弹窗显示 `restart.pendingTarget`。
 
 **测试**：新增 `tests/domains/test_r18_stability_perf.py`（11 项）覆盖方向分类、ET sticky buffer 正反例、关联门控（阈值/已有事件）、广播限流与同标题折叠、`/capture/flows` 过滤计数、并行 vs 串行搜索一致性、AI 回复不含问号、ET 转换器迁移。本地验证：`tests/search`+`tests/capture`+capture 域 363 passed；`tests/ai`+`tests/domains/test_notifications_broadcasts.py`+`tests/capture/test_capture_api.py` 49 passed；`tests/core`（events/detection batch/settings/perf_indexes）31 passed；关联规则 12 passed；`tests/domains/test_r18_stability_perf.py`+签名源/升级 30 passed；前端 `tsc --noEmit`、vitest 18+53 passed。
+
+**真机 v2.0.18 验证（2026-12-31 04:18–05:07 CST，受测主机，build `2.0.18.20261230185755.384f077`）**：
+- 升级：detached `install.sh upgrade --bundle <离线包> --yes`，04:17:26 完成备份（8.6G），04:17:45 重启服务，04:18:28 `RC=0`；`/version` 2.0.18，`/health` ok，`capture.status=ready`（live 任务运行，recent_packets 30s 窗口 61k），`event_bus.worker_alive=true`、`failed=0`。备份保留 `pre_upgrade_2.0.17_20261230-190123.tar.gz`。
+- ET sticky buffer 修复生效：启动日志 `et converter upgrade: source 1 marked due for immediate re-convert`；第一次自动 tick 因历史遗留的 `upgrade_history#149`（12-30 22:51 app 自动升级卡在 `running`、无恢复机制）被 `upgrade_in_progress` 阻塞，复位该陈旧任务后 04:33 自动升级成功（history#150，包 `etopen-cf17a062046478b2` 激活）。`ids_rules` 中 2000 条 ET 规则 1997 条带 `match.buffers`；`et2001891` 的 `match={"buffers":["http.user_agent"],"case_sensitive":true}`，证据 `matched_field=http.user_agent`。
+- 告警风暴停止：`et2001891` 告警在 04:33 重转完成后新增 **0 条**（04:33 该分钟 1,456 条为旧规则窗口）；报警速率从 ~1,500 条/分钟降至 04:37 后 0–45 条/2 分钟（仅 ET 6 条 Minerva SQLi 规则每次 6 条 + 威胁情报命中）。`broadcasts` 自动播报从 100–190 条/分钟降至 ≤约 12+18 条/2 分钟（`auto:alert.created` 限流 20/分钟生效 + 60s 同标题折叠）。
+- 事件队列：升级后进程日志 `deferred event queue full` / `correlation rule .* failed` / `InFailedSqlTransaction` / `queue_full` 计数 **0**；`event_bus` 30s 增量 published=50、dispatched=5,851、dropped 不变、failed=0。
+- 搜索耗时（临时只读令牌，实测）：`scope=all&q=192.168.1` 0.9–4.6s（`degraded=false`，7 组全部返回）；`flows q=192.168.1` 0.61–1.01s（took_ms 530）；`flows q=192.168.1.0/24` 0.18s；`alerts q=192.168.1` 0.35s；`tls` 0.24s；`dns` 0.28s；`facets flows q=evil` 0.59s。升级后诊断 DLL 中 `search group .* timed out` 仅 2 次（旧窗口一次 all 查询 tls/dns 各 5s 超时，随后恢复正常）。
+- 采集写入现状（如实记录，未完全消除）：主机为单块卷 HDD（`ROTA=1`），磁盘 `util≈95–99%`、`iowait≈37%`；`flows` 4 个 chunk 均未压缩（`is_compressed=false`，单 chunk 21G 堆 + 索引合计约 190G），磁盘使用率 86%，`retention.disk_emergency_percent=80` 使 disk guard 每 30s 触发但无可回收数据（flow_days=30 内 4 天 chunk 不删）。流量写入在 30s 事件循环里 `COPY flows` 单事务持续 40–57s，`flows` 写入滞后约 4–5 分钟（`flows_created_at` 与 `start_time` 差约 4m）；`capture_flows` writer 队列 261/512、`dropped_chunks=0`、`shed_chunks=0`、`lock_retries=0`，吞吐约 154 flows/s 提交（60s 实测 seq +8,540 / committed +9,219）。`/capture/flows` 默认 24h 列表 3.0–4.1s（有界计数全表列投影），`direction=external` 过滤计数在 24h 窗超过 60s 超时（聚合计划为并行 index-only scan + filter，但命中大量数据）；`protocol=TCP` 136–197ms，`app_protocol=TLS` 1.4–1.9s。该项属于真实磁盘 I/O 瓶颈与既有 `flows` 归档/压缩策略问题，非本次代码回归；后续建议评估启用 flows 压缩（`compress_after`）、降低 `retention.flow_days` 或升级为 SSD。
+- AI：本地规则引擎回复实测无「?」/「？」且无「你的问题」回显，输出「已确认事实 / 不确定项/缺失字段 / 建议下一步核查」结构。
+- 清理：临时只读令牌 3 个（id 27/29/30/31? 实际 27,28,29,30,31 已全部撤销）与临时用户 `qa_ro_v218*` 全部停用；暂存离线包与 `/tmp/sulan-upgrade-2.0.18.*` 已删除；`qa_users_active=0`、`qa_tokens_active=0`。
+
+## 23. v2.0.19：flows 列表过滤计数超时回归修复 / 陈旧升级任务自动恢复 / 磁盘守护减负（2026-12-31）
+
+**真机 v2.0.18 后续发现的问题**（详见 §22 真机验证）：
+- `/capture/flows?direction=external` 在 24h 窗超过 60s 超时。v2.0.18 把有界计数改成 `stmt.order_by(None).limit(cap+1)`：去掉 `ORDER BY` 后 PostgreSQL 无法利用 `(start_time, id)` 索引提前终止 `LIMIT`，对未建索引的过滤列（direction/internal、协议 TLS 等）退化为整窗扫描；且超过上限时再执行一次无 `LIMIT` 的精确 `COUNT(*)`，在千万级窗口上必超时。实测保留排序的窄列 `SELECT id ... ORDER BY start_time DESC, id DESC LIMIT 20001`：`direction=external` 45ms、`protocol=TCP` 38ms、`has_alert` 198ms、`app_protocol=TLS` 515ms（对照去掉排序：external/TCP 均 >8s 超时）。
+- 宿主 12-30 22:51 自动调度创建的 `upgrade_history#149`（app 升级）因服务重启中断但状态仍为 `running`，导致 `upgrade_in_progress` 永久阻塞自动升级 tick（v2.0.18 的 ET 转换器迁移因此无法自动执行，需人工复位后才在 04:33 重转成功）。
+- `storage_guard` 每 30s 执行 `_pcap_refs`，无条件读取全部 `alerts.pcap_file_id`（主机 87 万条非空，无索引，整表扫描），即使 `pcap_files` 为空也照扫，持续占用 I/O。
+
+**v2.0.19 修复**：
+1. **flows 列表计数**（`capture/router.py`）：单次有界子查询，投影仅 `id`、保留 `ORDER BY` 与 `LIMIT cap+1`（`stmt.with_only_columns(Flow.id).limit(cap+1)`）；不再做第二次精确 `COUNT(*)`；在 PostgreSQL 上用保存点 + `SET LOCAL statement_timeout='3000ms'` 限定计数，计数超时仅记录警告并让 `total=cap+1, total_is_lower_bound=true`，列表请求仍 200（行查询本身在超时后继续正常执行；`set_config` 在 finally 恢复原 statement_timeout）。
+2. **陈旧升级任务自动恢复**（`signatures/upgrade_service.py`、`signatures/router.py`）：新增 `recover_stale_upgrade_jobs(db, max_age_seconds, now=None)`；`on_startup` 以 `max_age_seconds=0` 复位所有 `pending/running` 历史（启动时不可能有存活线程），`auto_upgrade_tick` 每 30s 以 1800s 阈值兜底线程异常退出场景；恢复行写 `status=failed, finished_at, message, detail.recovered_stale=true`。
+3. **磁盘守护减负**（`storage_guard/service.py`）：`_pcap_refs` 在 `pcap_files` 为空时直接返回空集合，跳过 `alerts.pcap_file_id` 全表扫描；有 PCAP 行时行为不变（仍保护被引用的证据）。
+4. **测试**：`tests/domains/test_r18_stability_perf.py` 追加 4 项（单次有序有界计数 SQL、计数超时降级 200+下界、陈旧升级任务恢复、无 PCAP 行时 `_pcap_refs` 短路），共 15 项；`tests/domains/test_storage_guard.py` 全部通过；`tests/capture` + 签名源 + 关联规则 180 项通过。
+

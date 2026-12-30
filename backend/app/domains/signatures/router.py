@@ -895,6 +895,13 @@ def on_startup(app) -> None:
             logger.exception("signature builtin upgrade source seeding failed")
             db.rollback()
         try:
+            recovered = upgrade_service.recover_stale_upgrade_jobs(db, max_age_seconds=0)
+            if recovered:
+                logger.info("signature upgrade history recovered stale rows: %s", recovered)
+        except Exception:  # noqa: BLE001
+            logger.exception("signature upgrade stale job recovery failed")
+            db.rollback()
+        try:
             migrated = upgrade_service.migrate_et_converter_state(db)
             if migrated.get("changed"):
                 logger.info(

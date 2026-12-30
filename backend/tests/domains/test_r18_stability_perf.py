@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import func, insert, select
+from sqlalchemy.exc import OperationalError
 
 import app.domains.notifications.service as nsvc
 from app.core import SessionLocal, event_bus, to_iso, update_settings, utcnow
@@ -355,5 +356,149 @@ def test_et_converter_migration_marks_old_source_due(clean_db):
         # second run is a no-op once the converter version marker is stored
         again = upgrade_service.migrate_et_converter_state(db)
         assert again == {"changed": False, "forced_sources": []}
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. v2.0.19: flows list count is a single bounded subquery with ORDER BY kept
+#    and degrades to the lower bound instead of failing on count timeout.
+# ---------------------------------------------------------------------------
+
+
+def test_flows_list_count_is_single_ordered_bounded_subquery(client, db_session, viewer_headers, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.domains.capture import router as capture_router
+
+    now = utcnow()
+    db_session.add_all([
+        Flow(flow_key=f"r19-f-{i}", src_ip="10.20.1.1", src_port=41000 + i, dst_ip="10.20.1.2", dst_port=443,
+             protocol="TCP", app_protocol="TLS", direction="external",
+             start_time=now - timedelta(seconds=i), bytes_total=100)
+        for i in range(5)
+    ])
+    db_session.commit()
+    monkeypatch.setattr(capture_router, "_FLOW_LIST_COUNT_CAP", 100)
+
+    statements: list[str] = []
+    original_scalar = Session.scalar
+
+    def recording_scalar(self, statement, *args, **kwargs):
+        try:
+            statements.append(str(statement.compile(dialect=self.get_bind().dialect)))
+        except Exception:  # noqa: BLE001
+            statements.append(str(statement))
+        return original_scalar(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "scalar", recording_scalar)
+    params = {"start": to_iso(now - timedelta(hours=1)), "end": to_iso(now + timedelta(seconds=5))}
+    r = client.get("/api/v1/capture/flows", params=params, headers=viewer_headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["total"] == 5
+    assert not body.get("total_is_lower_bound")
+    count_sql = [s for s in statements if "count(" in s.lower() and "flows" in s.lower()]
+    assert len(count_sql) == 1, count_sql
+    assert "ORDER BY flows.start_time DESC" in count_sql[0]
+    assert "LIMIT" in count_sql[0].upper()
+
+
+def test_flows_list_count_timeout_degrades_to_lower_bound(client, db_session, viewer_headers, monkeypatch):
+    from sqlalchemy.orm import Session
+    from app.domains.capture import router as capture_router
+
+    now = utcnow()
+    db_session.add(Flow(flow_key="r19-to-1", src_ip="10.20.2.1", src_port=42000, dst_ip="10.20.2.2", dst_port=80,
+                        protocol="TCP", app_protocol="HTTP", direction="internal", start_time=now - timedelta(seconds=1)))
+    db_session.commit()
+    monkeypatch.setattr(capture_router, "_FLOW_LIST_COUNT_CAP", 10)
+    original_scalar = Session.scalar
+
+    def failing_count_scalar(self, statement, *args, **kwargs):
+        text_sql = str(statement).lower()
+        if "count(" in text_sql and "flows" in text_sql:
+            raise OperationalError("SELECT count(*)", {}, Exception("canceling statement due to statement timeout"))
+        return original_scalar(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "scalar", failing_count_scalar)
+    params = {"start": to_iso(now - timedelta(hours=1)), "end": to_iso(now + timedelta(seconds=5))}
+    r = client.get("/api/v1/capture/flows", params=params, headers=viewer_headers)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["items"]) == 1
+    assert body["total"] == 11
+    assert body.get("total_is_lower_bound") is True
+
+
+# ---------------------------------------------------------------------------
+# 8. v2.0.19: stale running upgrade history is recovered
+# ---------------------------------------------------------------------------
+
+
+def test_recover_stale_upgrade_jobs_unblocks_auto_upgrade(clean_db, monkeypatch):
+    from app.domains.signatures import upgrade_service
+    from app.models.signature import UpgradeHistory, UpgradeSource
+
+    db = SessionLocal()
+    try:
+        src = UpgradeSource(
+            name="et-stale-" + uuid.uuid4().hex[:6], kind="ips", url="https://example.invalid/et.rules.tar.gz",
+            enabled=True, auto_update=True, interval_minutes=360, auth_type="none", verify_tls=True,
+            last_checked_at=None, last_status=None,
+        )
+        db.add(src)
+        db.flush()
+        # A recent running job (5 min) is not stale at the 30 min threshold.
+        fresh = UpgradeHistory(
+            source_id=src.id, kind="app", action="download", status="running",
+            message="升级任务已启动", detail={"auto": True}, triggered_by="system:auto",
+            started_at=utcnow() - timedelta(minutes=5), finished_at=None,
+        )
+        db.add(fresh)
+        db.commit()
+        assert upgrade_service.recover_stale_upgrade_jobs(db, max_age_seconds=1800) == []
+        db.expire_all()
+        assert db.get(UpgradeHistory, fresh.id).status == "running"
+
+        # A two-hour-old running job (worker thread lost on restart) is failed.
+        hist = UpgradeHistory(
+            source_id=src.id, kind="app", action="download", status="running",
+            message="升级任务已启动", detail={"auto": True}, triggered_by="system:auto",
+            started_at=utcnow() - timedelta(hours=2), finished_at=None,
+        )
+        db.add(hist)
+        db.commit()
+        recovered = upgrade_service.recover_stale_upgrade_jobs(db, max_age_seconds=1800)
+        assert recovered == [hist.id]
+        db.expire_all()
+        row = db.get(UpgradeHistory, hist.id)
+        assert row.status == "failed" and row.finished_at is not None
+        assert (row.detail or {}).get("recovered_stale") is True
+
+        # At startup (max_age=0) any pending/running row is recovered, including
+        # the 5-minute row created above that no live thread can own.
+        recovered2 = upgrade_service.recover_stale_upgrade_jobs(db, max_age_seconds=0)
+        assert recovered2 == [fresh.id]
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. v2.0.19: storage guard short-circuits pcap refs when no pcap rows exist
+# ---------------------------------------------------------------------------
+
+
+def test_storage_guard_pcap_refs_short_circuits_without_pcap_rows(clean_db):
+    from app.domains.storage_guard import service as guard
+    from app.models.traffic import PcapFile
+
+    db = SessionLocal()
+    try:
+        # No PCAP rows: `_pcap_refs` must short-circuit without scanning alerts.
+        assert guard._pcap_refs(db) == (set(), set())
+        db.add(PcapFile(filename="x.pcap", storage_path="pcap/x.pcap", size_bytes=1, source="slice",
+                        created_at=utcnow() - timedelta(days=1)))
+        db.commit()
+        assert guard._pcap_refs(db) == (set(), set())
     finally:
         db.close()

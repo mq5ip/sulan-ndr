@@ -1026,10 +1026,47 @@ def migrate_et_converter_state(db) -> dict:
     return {"changed": True, "forced_sources": forced}
 
 
+def recover_stale_upgrade_jobs(db, *, max_age_seconds: int = 1800, now=None) -> list[int]:
+    """Mark pending/running upgrade history rows whose worker is gone as failed.
+
+    Upgrade jobs run in a daemon thread inside the API process.  A service
+    restart (for example the host upgrade itself) kills that thread but leaves
+    the row in ``running`` forever, which blocks ``start_upgrade`` and every
+    automatic tick with ``upgrade_in_progress``.  At startup no worker can be
+    alive, so the caller passes ``max_age_seconds=0``; the periodic tick uses a
+    generous age threshold so an unusually slow real download is not cut off.
+    """
+    now_dt = _as_utc(now) or utcnow()
+    rows = list(
+        db.scalars(
+            select(UpgradeHistory).where(UpgradeHistory.status.in_(("pending", "running")))
+        ).all()
+    )
+    recovered: list[int] = []
+    for row in rows:
+        started = _as_utc(row.started_at) or _as_utc(row.created_at)
+        age = (now_dt - started).total_seconds() if started is not None else float("inf")
+        if age < max_age_seconds:
+            continue
+        row.status = "failed"
+        row.finished_at = now_dt
+        row.message = "升级任务因服务重启或线程中断而终止，已自动复位"
+        detail = dict(row.detail or {})
+        detail["recovered_stale"] = True
+        detail["recovered_at"] = now_dt.isoformat()
+        row.detail = detail
+        recovered.append(int(row.id))
+    if recovered:
+        db.commit()
+        logger.warning("recovered stale signature upgrade history rows: %s", recovered)
+    return recovered
+
+
 def auto_upgrade_tick(now=None) -> None:
     db = SessionLocal()
     try:
         try:
+            recover_stale_upgrade_jobs(db, max_age_seconds=1800, now=now)
             schedule = compute_schedule(db, now=now)
         except Exception as exc:  # noqa: BLE001
             logger.exception("auto upgrade schedule computation failed: %s", _err_text(exc))

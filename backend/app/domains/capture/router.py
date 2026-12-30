@@ -9,7 +9,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
-from sqlalchemy import String, Text, and_, cast, func, or_, select
+from sqlalchemy import String, Text, and_, cast, func, or_, select, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.schemas import BatchDeleteIn
@@ -595,25 +596,39 @@ def list_flows(
             )
         )
     stmt = stmt.order_by(*FLOW_SORTS[sort])
-    # COUNT(*) over a 30d window on the 49M-row flows hypertable takes
-    # seconds even with the time index.  Count up to a cap first (cheap
-    # LIMIT subquery); only build the exact count when the page is small
-    # enough that users actually paginate through it.
+    # Bounded count: count at most cap+1 matching rows.  The subquery keeps
+    # only the primary key and the ORDER BY columns, preserves the requested
+    # ordering (an ordered LIMIT stops after cap+1 rows on the time/id index
+    # instead of scanning the whole window) and never triggers a second exact
+    # COUNT(*) on huge filtered sets.  On a very large TimescaleDB hypertable
+    # a predicate without a matching index (e.g. direction='external' over
+    # 24h) can still exceed the statement budget; degrade the total to the
+    # safe lower bound instead of failing the whole list request.
     cap = _FLOW_LIST_COUNT_CAP
-    count_base = stmt.order_by(None)
-    bounded_count = int(
-        db.scalar(
-            select(func.count()).select_from(
-                count_base.limit(cap + 1).subquery()
-            )
-        )
-        or 0
-    ) if params.offset < cap else cap + 1
-    if bounded_count <= cap:
-        count_stmt = select(func.count()).select_from(count_base.subquery())
-        total = int(db.scalar(count_stmt) or 0)
-    else:
-        total = cap + 1
+    total = cap + 1
+    if params.offset < cap:
+        narrow = stmt.with_only_columns(Flow.id).limit(cap + 1).subquery()
+        previous_timeout: str | None = None
+        try:
+            if db.get_bind().dialect.name == "postgresql":
+                previous_timeout = str(db.scalar(text("SHOW statement_timeout")) or "0")
+            with db.begin_nested():
+                if previous_timeout is not None:
+                    db.execute(text("SET LOCAL statement_timeout = '3000ms'"))
+                counted = db.scalar(select(func.count()).select_from(narrow))
+            if counted is not None and int(counted) <= cap:
+                total = int(counted)
+        except OperationalError:
+            logger.warning("flows list bounded count timed out; returning lower-bound total", exc_info=True)
+        finally:
+            if previous_timeout is not None:
+                try:
+                    db.execute(
+                        text("SELECT set_config('statement_timeout', :value, true)"),
+                        {"value": previous_timeout},
+                    )
+                except Exception:  # noqa: BLE001 - restoring a hint must not fail the request
+                    pass
     rows = db.scalars(stmt.offset(params.offset).limit(params.limit)).all()
     items = [sc.flow_to_dict(row, include_meta=include_meta) for row in rows]
     page = page_response(items, total, params.page, params.page_size)

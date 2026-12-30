@@ -119,6 +119,16 @@ def _setting_int(db: Session, key: str, default: int) -> int:
 
 
 def _pcap_refs(db: Session) -> tuple[set[int], set[str]]:
+    # Real hosts can accumulate close to a million alerts that still carry a
+    # historical pcap_file_id after the PCAP rows were already reclaimed.  When
+    # there are no PCAP rows left (or none older than the caller's cutoff
+    # window matters) pulling every Alert.pcap_file_id would scan the whole
+    # alerts table every 30s disk-guard tick for a result nothing can match.
+    # Callers only need refs to filter PcapFile rows, so an empty PCAP table
+    # short-circuits to empty sets.
+    has_pcap_rows = db.scalar(select(PcapFile.id).limit(1))
+    if has_pcap_rows is None:
+        return set(), set()
     ref_alerts = set(db.scalars(select(Alert.pcap_file_id).where(Alert.pcap_file_id.is_not(None))).all())
     ref_nodes = set(
         db.scalars(

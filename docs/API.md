@@ -272,7 +272,7 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/capture/flows` | viewer+ | 过滤：`start`/`end`（按 `start_time`；默认最近 24h，最大跨度 90 天，超出 422）、`src_ip`、`dst_ip`、`ip`（源或目的）、`src_port`、`dst_port`、`port`、`protocol`、`app_protocol`、`direction`、`src_asset_id`、`dst_asset_id`、`probe_id`、`capture_task_id`、`has_alert`（bool）、`min_bytes`、`q`（flow_key/ip/域名）、分页；默认 `sort=-start_time`（仅允许 `-start_time,start_time,-bytes_total,-packets_total,-risk_score,-alert_count`）。列表项为 Flow 全字段但 `http` 与 `metadata` 裁剪（≤ 500 字符/或省略），`include_meta=true` 可带完整。 |
+| GET | `/capture/flows` | viewer+ | 过滤：`start`/`end`（按 `start_time`；默认最近 24h，最大跨度 90 天，超出 422）、`src_ip`、`dst_ip`、`ip`（源或目的）、`src_port`、`dst_port`、`port`、`protocol`、`app_protocol`、`direction`、`src_asset_id`、`dst_asset_id`、`probe_id`、`capture_task_id`、`has_alert`（bool）、`min_bytes`、`q`（flow_key/ip/域名）、分页；默认 `sort=-start_time`（仅允许 `-start_time,start_time,-bytes_total,-packets_total,-risk_score,-alert_count`）。列表项为 Flow 全字段但 `http` 与 `metadata` 裁剪（≤ 500 字符/或省略），`include_meta=true` 可带完整。 总数采用单次有界计数（`LIMIT 20000+1`，仅投影 `id` 并保留排序；超过上限返回 `20001` 且 `total_is_lower_bound=true`）；计数超过 3 秒预算时列表仍返回 200、`total` 退化为下界 `20001` 并置 `total_is_lower_bound=true`（不返回 5xx）。 |
 | GET | `/capture/flows/{id}` | viewer+ | 完整 Flow（含 `http`、`metadata`）。 |
 | POST | `/capture/flows` | analyst+ | 手动导入/构造 Flow（仅限 demo/测试用途；`is_simulated` 无此字段时在 `metadata.simulated=true` 标记）→ 201。可选字段 `src_mac`/`dst_mac`（≤17 字符）；可选实现；如实现需遵循字段契约。 |
 | GET | `/capture/flows/{id}/pcap` | viewer+ | 导出该 Flow 的 PCAP 切片（等价 `POST /search/pcap/extract {mode:"flow", ref_id}` 后流式返回）；无 PCAP 或无匹配包 → 409 `PCAP_UNAVAILABLE`。 |
