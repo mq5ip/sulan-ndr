@@ -3,6 +3,8 @@ import { ApiError } from '@/api/client';
 import {
   defaultRestartPolicy,
   extractTaskFieldErrors,
+  flowAppProtocolLabel,
+  flowDirectionLabel,
   isTaskActiveStatus,
   normalizeRestartPolicy,
   recentRangeIso,
@@ -78,5 +80,22 @@ describe('misc capture utils', () => {
   it('taskProgressText shows limit when present', () => {
     expect(taskProgressText({ packets_captured: 10, packet_limit: 100 })).toBe('10 / 100');
     expect(taskProgressText({ packets_captured: 10, packet_limit: null })).toBe('10');
+  });
+
+  it('flowDirectionLabel maps enum values to Chinese labels', () => {
+    expect(flowDirectionLabel('outbound')).toBe('出站');
+    expect(flowDirectionLabel('inbound')).toBe('入站');
+    expect(flowDirectionLabel('internal')).toBe('内网');
+    expect(flowDirectionLabel('external')).toBe('外部');
+    expect(flowDirectionLabel('unknown')).toBe('未分类');
+    expect(flowDirectionLabel('')).toBe('—');
+    expect(flowDirectionLabel('custom')).toBe('custom');
+  });
+
+  it('flowAppProtocolLabel shows 未识别 for Unknown', () => {
+    expect(flowAppProtocolLabel('Unknown')).toBe('未识别');
+    expect(flowAppProtocolLabel('unknown')).toBe('未识别');
+    expect(flowAppProtocolLabel('HTTP')).toBe('HTTP');
+    expect(flowAppProtocolLabel(null)).toBe('—');
   });
 });

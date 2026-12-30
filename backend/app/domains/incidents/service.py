@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
-from sqlalchemy import Integer, Numeric, case, cast, func, or_, select, text
+from sqlalchemy import Integer, Numeric, String, case, cast, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.core.alerts import (
@@ -1187,10 +1187,11 @@ def _next_incident_uid(db: Session, now: datetime) -> str:
     except Exception:
         dialect = ""
     if dialect in ("postgresql", "postgres"):
-        try:
-            db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "incident_uid:" + prefix})
-        except Exception:
-            pass
+        # Do NOT swallow errors here: a failed statement aborts the surrounding
+        # PostgreSQL transaction, and continuing would surface a misleading
+        # InFailedSqlTransaction at the next query.  Let session_scope roll the
+        # rule transaction back cleanly instead.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "incident_uid:" + prefix})
     rows = db.execute(
         select(Incident.incident_uid).where(Incident.incident_uid.like(prefix + "%"))
     ).scalars().all()
@@ -2643,6 +2644,67 @@ def run_rule(db: Session, rule_id: int, payload: RuleRunRequest, *, request: Any
 # ===========================================================================
 # Event-driven & scheduled correlation
 # ===========================================================================
+def _correlation_gate(db: Session, rule: CorrelationRule, alert: Any, now: datetime) -> bool:
+    """Cheap conservative precheck before running a full correlation scan.
+
+    Under a real-host alert storm (tens of thousands of alerts/hour) every
+    alert used to re-scan the 5000-alert window for each matching rule.  A
+    group that cannot reach ``min_alerts`` in the lookback window *and* has no
+    existing open incident for its group key can be skipped with one bounded
+    count query.  Returning True (proceed) is always safe; the full
+    ``_correlate_rule`` remains the authority.
+    """
+    min_alerts = max(1, int(rule.min_alerts or 1))
+    if min_alerts <= 1:
+        return True
+    group_fields = list(rule.group_by or [])
+    if not group_fields:
+        return True
+    # Only gate when every group_by field maps to a simple scalar alert column.
+    _scalar = {
+        "source", "engine", "alert_type", "severity", "status", "src_ip", "dst_ip",
+        "src_port", "dst_port", "protocol", "app_protocol", "kill_chain_phase",
+        "mitre_tactic", "mitre_technique", "rule_sid", "asset_id", "probe_id",
+    }
+    if any(f not in _scalar for f in group_fields):
+        return True
+    lookback = max(int(rule.window_seconds or 600), 60)
+    conds = [
+        Alert.incident_id.is_(None),
+        Alert.false_positive.is_(False),
+        Alert.last_seen >= now - timedelta(seconds=lookback),
+    ]
+    for field in group_fields:
+        value = getattr(alert, field, None)
+        col = getattr(Alert, field)
+        if value is None:
+            conds.append(col.is_(None))
+        elif isinstance(value, bool):
+            conds.append(col.is_(bool(value)))
+        elif isinstance(value, (int, float)):
+            conds.append(col == value)
+        else:
+            conds.append(func.lower(func.trim(cast(col, String))) == str(value).strip().lower())
+    # Existing open incident for this group key (merge path must still run).
+    try:
+        group_key = rules_mod.compute_group_key(rule, alert)
+        merged = db.scalar(
+            select(Incident.id)
+            .where(
+                Incident.status.in_(("open", "investigating")),
+                Incident.extra["group_key"].as_string() == group_key,
+            )
+            .limit(1)
+        )
+        if merged is not None:
+            return True
+        enough_sq = select(Alert.id).where(*conds).limit(min_alerts).subquery()
+        count = db.scalar(select(func.count()).select_from(enough_sq)) or 0
+        return int(count) >= min_alerts
+    except Exception:  # noqa: BLE001 - gate is an optimization only
+        return True
+
+
 def handle_alert_event(event: dict[str, Any]) -> None:
     try:
         if str(event.get("type") or "") != "alert.created":
@@ -2681,8 +2743,11 @@ def handle_alert_event(event: dict[str, Any]) -> None:
                         continue
                     if not rules_mod.evaluate_conditions(rule.conditions, alert):
                         continue
+                    now = utcnow()
+                    if not _correlation_gate(db, rule, alert, now):
+                        continue
                     lookback = max(int(rule.window_seconds or 600), 60)
-                    _correlate_rule(db, rule, now=utcnow(), lookback_seconds=lookback, use_existing=True)
+                    _correlate_rule(db, rule, now=now, lookback_seconds=lookback, use_existing=True)
             except Exception:  # pragma: no cover - one bad rule must not break others
                 logger.exception("correlation rule %s failed for alert %s", rule_id, alert_id)
     except Exception:  # pragma: no cover - background safety

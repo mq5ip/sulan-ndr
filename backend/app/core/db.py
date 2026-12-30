@@ -467,6 +467,7 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
         "ix_incidents_updated_at",
         "ix_incidents_first_seen",
         "ix_incidents_last_seen_id",
+        "ix_incidents_open_group_key",
     ),
     "attack_chains": ("ix_attack_chains_generated_at", "ix_attack_chains_updated_at"),
     "recovered_files": (
@@ -488,7 +489,13 @@ _PERF_INDEXES: dict[str, tuple[str, ...]] = {
 
 
 def _ensure_perf_indexes(insp, table_names: set[str], bind=None) -> None:
-    """Create perf indexes missing from databases made by older versions."""
+    """Create perf indexes missing from databases made by older versions.
+
+    Each index is attempted independently: a lock timeout or odd catalog state
+    on one table must not stop the remaining indexes (on the real host the old
+    all-or-nothing loop silently left alerts/incidents without their window
+    indexes).  Index creation is best-effort and retried on the next startup.
+    """
     from app.models import Base
 
     bind = bind or engine
@@ -498,15 +505,29 @@ def _ensure_perf_indexes(insp, table_names: set[str], bind=None) -> None:
         table = Base.metadata.tables.get(table_name)
         if table is None:
             continue
-        existing = {ix["name"] for ix in insp.get_indexes(table_name)}
+        try:
+            existing = {ix["name"] for ix in insp.get_indexes(table_name)}
+        except Exception:
+            logger.warning("schema migration: could not inspect indexes on %s", table_name, exc_info=True)
+            existing = set()
         for ix_name in index_names:
             if ix_name in existing:
                 continue
             ix = next((i for i in table.indexes if i.name == ix_name), None)
             if ix is None:
                 continue
-            ix.create(bind=bind, checkfirst=True)
-            logger.info("schema migration: created index %s", ix_name)
+            try:
+                # Bound the wait for a table lock so a busy production startup
+                # never hangs indefinitely; the next startup retries.
+                with bind.begin() as conn:
+                    conn.exec_driver_sql("SET LOCAL lock_timeout = '8000ms'")
+                    ix.create(bind=conn, checkfirst=True)
+                logger.info("schema migration: created index %s", ix_name)
+            except Exception:
+                logger.warning(
+                    "schema migration: index %s on %s deferred (will retry on next startup)",
+                    ix_name, table_name, exc_info=True,
+                )
 
 
 def _ensure_schema_compat() -> None:

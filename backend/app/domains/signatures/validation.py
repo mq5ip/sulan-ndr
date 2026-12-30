@@ -62,10 +62,11 @@ IDS_MATCH_KEYS = {
     "dns_qtypes",
     "file_types",
     "flow_direction",
+    "buffers",
     "case_sensitive",
 }
 IDS_DIRECTIONS = ("request", "response", "both")
-FLOW_DIRECTIONS = ("internal", "inbound", "outbound", "lateral")
+FLOW_DIRECTIONS = ("internal", "inbound", "outbound", "lateral", "external")
 
 IDS_RULE_FIELDS = (
     "name",
@@ -303,8 +304,18 @@ def validate_match(match: Any) -> dict:
     if match.get("flow_direction") is not None:
         fd = _as_str(match["flow_direction"], "match.flow_direction", max_len=16).lower()
         if fd not in FLOW_DIRECTIONS:
-            _vfail("match.flow_direction", "match.flow_direction 必须是 internal/inbound/outbound/lateral 之一")
+            _vfail("match.flow_direction", "match.flow_direction 必须是 internal/inbound/outbound/lateral/external 之一")
         out["flow_direction"] = fd
+    if match.get("buffers") is not None:
+        buffers = _as_str_list(match["buffers"], "match.buffers", lower=True, max_items=8, max_len=48)
+        bad = [b for b in buffers if not (b == "http.body" or b.startswith("http.header") or b in (
+            "http.uri", "http.path", "http.query", "http.host", "http.user_agent",
+            "dns.query", "dns.query_name", "tls.sni", "generic",
+        ))]
+        if bad:
+            _vfail("match.buffers", "match.buffers 含不支持的缓冲区: " + ", ".join(bad))
+        if buffers:
+            out["buffers"] = buffers
     if match.get("case_sensitive") is not None:
         out["case_sensitive"] = _as_bool(match["case_sensitive"], "match.case_sensitive")
     return out

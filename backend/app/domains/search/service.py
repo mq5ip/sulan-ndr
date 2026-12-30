@@ -8,12 +8,14 @@ breaks the whole "scope=all" response (it is reported via "degraded" and
 from __future__ import annotations
 
 import base64
+import concurrent.futures as _futures
 import csv
 import io
 import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import time
 from contextlib import contextmanager
@@ -78,8 +80,11 @@ FACET_LIMIT = 10
 SEARCH_SCOPE_TIMEOUT_MS = 5000
 SEARCH_ALL_BUDGET_MS = 10000
 SEARCH_EXPORT_TIMEOUT_MS = 15000
-FLOW_KEYWORD_WINDOW = 50000
-ALERT_KEYWORD_WINDOW = 30000
+# v2.0.18: real host has ~287 flows/s and ~28k alerts/h; 50k/30k windows took
+# 0.5-5s under load and caused 503s.  Smaller bounded windows keep p95 low and
+# are flagged via window_truncated/total_is_lower_bound.
+FLOW_KEYWORD_WINDOW = 30000
+ALERT_KEYWORD_WINDOW = 20000
 DEFAULT_COUNT_CAP = 10000
 SMALL_SCOPE_COUNT_CAP = 20000
 IOC_COUNT_CAP = 50000
@@ -87,6 +92,11 @@ MAX_IP_EXPANSION = 1024
 # Index-branch union is only worth it for a handful of addresses; larger CIDRs
 # (e.g. /24 = 256 addresses) use the bounded recent-window scan instead.
 MAX_IP_UNION_VALUES = 8
+# scope=all runs independent per-scope queries concurrently on separate
+# sessions so wall time is max(scope) rather than sum(scope).  Set
+# NDR_SEARCH_PARALLEL=0 to force the legacy sequential path.
+SEARCH_PARALLEL_WORKERS = 4
+SEARCH_PARALLEL_ENABLED = True
 
 _IPV4_FULL_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 _IPV4_PREFIX3_RE = re.compile(r"^(?:\d{1,3}\.){2}\d{1,3}$")
@@ -1408,6 +1418,94 @@ def _scope_timeout_error(exc: ScopeTimeoutError) -> AppError:
     )
 
 
+def _search_parallel_enabled() -> bool:
+    raw = os.environ.get("NDR_SEARCH_PARALLEL")
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(SEARCH_PARALLEL_ENABLED)
+
+
+def _empty_group(error: str | None = None, *, timeout: bool = False) -> dict[str, Any]:
+    group: dict[str, Any] = {
+        "total": 0,
+        "items": [],
+        "total_is_lower_bound": False,
+        "scanned_rows": 0,
+        "window_truncated": False,
+    }
+    if error is not None:
+        group["error"] = error
+    return group
+
+
+def _run_group_payload(
+    db: Session,
+    scope: str,
+    filters: SearchFilters,
+    start: datetime,
+    end: datetime,
+    tokens: Sequence[tuple[str, str]],
+    *,
+    limit: int,
+    timeout_ms: int,
+) -> dict[str, Any]:
+    """Run one scope and return its serialized group payload (own error isolation)."""
+    try:
+        result = _run_scope_meta(
+            db,
+            scope,
+            filters,
+            start,
+            end,
+            tokens,
+            limit=limit,
+            offset=0,
+            sort="-time",
+            timeout_ms=timeout_ms,
+        )
+        return {
+            "total": result.total,
+            "items": [serialize_item(scope, row) for row in result.rows],
+            "total_is_lower_bound": result.total_is_lower_bound,
+            "scanned_rows": result.scanned_rows,
+            "window_truncated": result.window_truncated,
+        }
+    except Exception as exc:  # noqa: BLE001 - one failing group must not break the response
+        if isinstance(exc, ScopeTimeoutError):
+            logger.warning("search group %s timed out (%s)", scope, _short_error(exc))
+        else:
+            logger.exception("search group %s failed", scope)
+        try:
+            db.rollback()
+        except Exception:  # pragma: no cover - defensive
+            pass
+        return _empty_group(_short_error(exc))
+
+
+def _run_group_isolated(
+    scope: str,
+    filters: SearchFilters,
+    start: datetime,
+    end: datetime,
+    tokens: Sequence[tuple[str, str]],
+    *,
+    limit: int,
+    timeout_ms: int,
+) -> dict[str, Any]:
+    from app.core.db import SessionLocal
+
+    worker_db = SessionLocal()
+    try:
+        return _run_group_payload(
+            worker_db, scope, filters, start, end, tokens, limit=limit, timeout_ms=timeout_ms
+        )
+    finally:
+        try:
+            worker_db.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+
 def search_all(
     db: Session,
     scopes: Sequence[str],
@@ -1425,21 +1523,59 @@ def search_all(
     degraded = False
     total = 0
     any_lower_bound = False
-    for scope in scopes:
-        remaining_ms = int((deadline - time.perf_counter()) * 1000)
-        if remaining_ms <= 25:
-            groups[scope] = {
-                "total": 0,
-                "items": [],
-                "error": "检索总耗时超出预算，请缩小时间范围或增加过滤条件",
-                "total_is_lower_bound": False,
-                "scanned_rows": 0,
-                "window_truncated": False,
-            }
-            degraded = True
-            continue
+    if len(scopes) > 1 and _search_parallel_enabled():
+        workers = max(1, min(SEARCH_PARALLEL_WORKERS, len(scopes)))
+        pool = _futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ndr-search")
         try:
-            result = _run_scope_meta(
+            pending = {
+                scope: pool.submit(
+                    _run_group_isolated,
+                    scope,
+                    filters,
+                    start,
+                    end,
+                    tokens,
+                    limit=per_group,
+                    timeout_ms=SEARCH_SCOPE_TIMEOUT_MS,
+                )
+                for scope in scopes
+            }
+            for scope in scopes:
+                remaining_ms = int((deadline - time.perf_counter()) * 1000)
+                if remaining_ms <= 25:
+                    groups[scope] = _empty_group("检索总耗时超出预算，请缩小时间范围或增加过滤条件")
+                    degraded = True
+                    continue
+                try:
+                    payload = pending[scope].result(timeout=remaining_ms / 1000.0)
+                except _futures.TimeoutError:
+                    logger.warning("search group %s exceeded the overall budget", scope)
+                    groups[scope] = _empty_group("检索总耗时超出预算，请缩小时间范围或增加过滤条件")
+                    degraded = True
+                    continue
+                except Exception as exc:  # noqa: BLE001 - defensive; worker already isolates
+                    groups[scope] = _empty_group(_short_error(exc))
+                    degraded = True
+                    continue
+                groups[scope] = payload
+                if "error" in payload:
+                    degraded = True
+                    continue
+                total += int(payload.get("total") or 0)
+                any_lower_bound = any_lower_bound or bool(payload.get("total_is_lower_bound"))
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:  # pragma: no cover - Python <3.9 fallback
+                pool.shutdown(wait=False)
+    else:
+        for scope in scopes:
+            remaining_ms = int((deadline - time.perf_counter()) * 1000)
+            if remaining_ms <= 25:
+                groups[scope] = _empty_group("检索总耗时超出预算，请缩小时间范围或增加过滤条件")
+                degraded = True
+                continue
+            payload = _run_group_payload(
                 db,
                 scope,
                 filters,
@@ -1447,37 +1583,14 @@ def search_all(
                 end,
                 tokens,
                 limit=per_group,
-                offset=0,
-                sort="-time",
                 timeout_ms=min(SEARCH_SCOPE_TIMEOUT_MS, remaining_ms),
             )
-            groups[scope] = {
-                "total": result.total,
-                "items": [serialize_item(scope, row) for row in result.rows],
-                "total_is_lower_bound": result.total_is_lower_bound,
-                "scanned_rows": result.scanned_rows,
-                "window_truncated": result.window_truncated,
-            }
-            total += result.total
-            any_lower_bound = any_lower_bound or result.total_is_lower_bound
-        except Exception as exc:  # noqa: BLE001 - one failing group must not break the response
-            if isinstance(exc, ScopeTimeoutError):
-                logger.warning("search group %s timed out (%s)", scope, _short_error(exc))
-            else:
-                logger.exception("search group %s failed", scope)
-            try:
-                db.rollback()
-            except Exception:  # pragma: no cover - defensive
-                pass
-            groups[scope] = {
-                "total": 0,
-                "items": [],
-                "error": _short_error(exc),
-                "total_is_lower_bound": False,
-                "scanned_rows": 0,
-                "window_truncated": False,
-            }
-            degraded = True
+            groups[scope] = payload
+            if "error" in payload:
+                degraded = True
+                continue
+            total += int(payload.get("total") or 0)
+            any_lower_bound = any_lower_bound or bool(payload.get("total_is_lower_bound"))
     took = int((time.perf_counter() - started) * 1000)
     label = "all" if tuple(scopes) == SCOPES else ",".join(scopes)
     return {

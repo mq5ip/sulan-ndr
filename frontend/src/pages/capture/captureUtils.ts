@@ -85,6 +85,30 @@ export function errorDetail(error: unknown, fallback = '操作失败'): string {
   return fallback;
 }
 
+// ---------- 会话方向 / 应用协议显示标签（避免界面直接显示英文枚举或“未知”） ----------
+
+export const FLOW_DIRECTION_LABEL: Record<string, string> = {
+  outbound: '出站',
+  inbound: '入站',
+  internal: '内网',
+  external: '外部',
+  lateral: '横向',
+  unknown: '未分类',
+};
+
+export function flowDirectionLabel(value: string | null | undefined): string {
+  const key = String(value ?? '').trim().toLowerCase();
+  if (!key) return '—';
+  return FLOW_DIRECTION_LABEL[key] ?? key;
+}
+
+export function flowAppProtocolLabel(value: string | null | undefined): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '—';
+  if (raw.toLowerCase() === 'unknown') return '未识别';
+  return raw;
+}
+
 // ---------- T47：采集任务重启策略 / 自动启动 / 422 字段错误 ----------
 
 export type RestartPolicy = 'none' | 'on_boot';

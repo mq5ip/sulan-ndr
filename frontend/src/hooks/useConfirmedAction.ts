@@ -12,6 +12,12 @@ export interface UseConfirmedActionOptions<TArgs extends unknown[], TResult> {
   /** 用途，默认 "ui:{action}" */
   purpose?: string;
   /**
+   * 可选：根据本次调用的参数解析真实操作对象（例如服务重启的目标服务名）。
+   * 提供时 run() 立即锁定 target 快照，后续确认/重试均使用同一 target，
+   * 避免调用方 setState 异步生效导致申请到旧 target 的确认令牌。
+   */
+  resolveTarget?: (args: TArgs) => string;
+  /**
    * 真正执行的操作。首次调用 token=null；若后端返回 428 CONFIRMATION_REQUIRED，
    * 用户确认后会带确认令牌再次调用（token 非空，调用方需以 X-Confirm-Token 发送）。
    */
@@ -39,6 +45,13 @@ export interface UseConfirmedActionReturn<TArgs extends unknown[], TResult> {
   expired: boolean;
   pendingArgs: TArgs | null;
   lastResult: TResult | null;
+  /**
+   * 当前待确认操作解析后的 action/target（若 options 提供 resolveTarget）。
+   * 解决「目标状态在 render 后异步更新（如 setTarget 后立即 run）时，审批弹窗
+   * 申请到旧 target 的令牌 → confirm 重放被 422 mismatch 拒绝 → 弹窗一直不关闭」。
+   */
+  pendingTarget: string;
+  pendingAction: ConfirmAction;
 }
 
 function isSimulatedResult(value: unknown): boolean {
@@ -64,6 +77,7 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
   const [expiresAt, setExpiresAt] = useState<number | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(0);
   const [pendingArgs, setPendingArgs] = useState<TArgs | null>(null);
+  const [pendingTarget, setPendingTarget] = useState<string>(options.target);
   const [running, setRunning] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [issuing, setIssuing] = useState(false);
@@ -78,6 +92,8 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
   expiresAtRef.current = expiresAt;
   const argsRef = useRef(pendingArgs);
   argsRef.current = pendingArgs;
+  const targetRef = useRef(pendingTarget);
+  targetRef.current = pendingTarget;
 
   // 倒计时（基于绝对过期时间，避免后台标签页定时器节流造成偏差）
   useEffect(() => {
@@ -102,6 +118,8 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
     setExpiresAt(null);
     setRemainingSeconds(0);
     setPendingArgs(null);
+    setPendingTarget(optionsRef.current.target);
+    targetRef.current = optionsRef.current.target;
     setError(null);
     setIssuing(false);
     setConfirming(false);
@@ -134,7 +152,7 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
     try {
       const res = await systemApi.issueConfirmation({
         action: opts.action,
-        target: opts.target,
+        target: targetRef.current || opts.target,
         purpose: opts.purpose ?? `ui:${opts.action}`,
       });
       const parsed = Date.parse(res.expires_at);
@@ -155,6 +173,19 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
     async (...args: TArgs) => {
       if (running || confirming) return;
       const opts = optionsRef.current;
+      // Lock the resolved target for this invocation before any await: callers
+      // often set component state (e.g. selected service name) right before
+      // run(), and React state is still stale until the next render.
+      const resolvedTarget = (() => {
+        try {
+          if (opts.resolveTarget) return opts.resolveTarget(args);
+        } catch {
+          /* fall back to option target */
+        }
+        return opts.target;
+      })();
+      targetRef.current = resolvedTarget;
+      setPendingTarget(resolvedTarget);
       setRunning(true);
       setError(null);
       try {
@@ -237,5 +268,7 @@ export function useConfirmedAction<TArgs extends unknown[], TResult>(
     expired,
     pendingArgs,
     lastResult,
+    pendingTarget,
+    pendingAction: options.action,
   };
 }

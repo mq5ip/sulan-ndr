@@ -58,6 +58,8 @@ def _task_response(task: CaptureTask) -> dict[str, Any]:
     return payload
 
 
+_FLOW_LIST_COUNT_CAP = 20000
+
 FLOW_SORTS: dict[str, tuple[Any, Any]] = {
     "-start_time": (Flow.start_time.desc(), Flow.id.desc()),
     "start_time": (Flow.start_time.asc(), Flow.id.asc()),
@@ -597,20 +599,18 @@ def list_flows(
     # seconds even with the time index.  Count up to a cap first (cheap
     # LIMIT subquery); only build the exact count when the page is small
     # enough that users actually paginate through it.
-    cap = 20000
+    cap = _FLOW_LIST_COUNT_CAP
+    count_base = stmt.order_by(None)
     bounded_count = int(
         db.scalar(
             select(func.count()).select_from(
-                select(Flow.id)
-                .where(Flow.start_time >= start_dt, Flow.start_time < end_dt)
-                .limit(cap + 1)
-                .subquery()
+                count_base.limit(cap + 1).subquery()
             )
         )
         or 0
     ) if params.offset < cap else cap + 1
     if bounded_count <= cap:
-        count_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
+        count_stmt = select(func.count()).select_from(count_base.subquery())
         total = int(db.scalar(count_stmt) or 0)
     else:
         total = cap + 1

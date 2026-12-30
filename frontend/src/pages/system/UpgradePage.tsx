@@ -336,6 +336,7 @@ export default function UpgradePage() {
     action: 'system.offline_upgrade',
     target: 'system',
     purpose: 'ui:system.offline_upgrade',
+    resolveTarget: () => 'system',
     execute: (args, token) => {
       const payload = args[0];
       return systemOpsApi.submitOfflineUpgrade(
@@ -406,6 +407,7 @@ export default function UpgradePage() {
     action: 'system.online_upgrade',
     target: 'system',
     purpose: 'ui:system.online_upgrade',
+    resolveTarget: () => 'system',
     execute: async (_args, token) => {
       try {
         return await systemOpsApi.onlineUpgradeSubmit(token ?? undefined);

@@ -228,9 +228,20 @@ export function useScreenTts(): ScreenTtsState {
     const fresh = items.filter((item) => !seenRef.current.has(item.id));
     if (fresh.length === 0) return;
     for (const item of fresh) seenRef.current.add(item.id);
-    for (const item of fresh) {
+    // 告警风暴时队列可能一次返回上百条广播（相同标题/不同 IP）：只朗读最新的
+    // 3 条并按文本去重，跳过超过 10 分钟的陈旧广播，避免大屏连续不断播报。
+    const nowMs = Date.now();
+    const recent = fresh
+      .filter((item) => {
+        const created = item.created_at ? Date.parse(String(item.created_at)) : NaN;
+        return !Number.isFinite(created) || nowMs - created <= 10 * 60_000;
+      })
+      .slice(-3);
+    const spokenTexts = new Set<string>();
+    for (const item of recent) {
       const text = (item.tts_text || item.text || '').trim();
-      if (!text) continue;
+      if (!text || spokenTexts.has(text)) continue;
+      spokenTexts.add(text);
       // 共用「本地语音」偏好（音色/语速/音量，localStorage tj.ui.tts）；大屏队列与播报页手动朗读一致
       speakWithLocalTts(text, {
         rateMultiplier: item.priority === 'urgent' ? 1.05 : 1,

@@ -549,7 +549,7 @@ export default function OverviewPage() {
         const protocol = typeof p.app_protocol === 'string' ? p.app_protocol : '';
         return {
           key: `${protocol}-${i}`,
-          label: protocol || '未知',
+          label: protocol ? (protocol.toLowerCase() === 'unknown' ? '未识别应用' : protocol) : '未识别应用',
           value: typeof p.flows === 'number' && Number.isFinite(p.flows) ? p.flows : 0,
         };
       }),

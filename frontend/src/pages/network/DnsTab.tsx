@@ -66,6 +66,7 @@ export function DnsTab() {
     action: 'dns.apply',
     target: 'system',
     purpose: 'ui:dns.apply',
+    resolveTarget: () => 'system',
     execute: (args, token) => networkApi.updateDns(args[0], token),
     onSuccess: () => {
       setDirty(false);

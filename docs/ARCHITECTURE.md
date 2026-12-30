@@ -75,7 +75,7 @@
 1. **接口选择**：`GET /capture/interfaces` 列出网卡；Linux 读取 `/sys/class/net` 与 `ip` 信息；默认采集口规则：**排除管理口与回环后的第一块物理网口（第二物理网口）**，无则回退到 demo 模式并显式标记 `is_simulated`。
 2. **采集任务**（CaptureTask）：`mode=live|replay|demo`、BFD/BPF 过滤、快照长度、时长/包数上限；实时抓包优先 AF_PACKET 原始套接字，无权限时按配置降级为回放/演示并标记 `is_simulated=true`。
 3. **PCAP 落盘**（PcapFile）：按任务/时间滚动，记录 sha256、起止时间、包数；下载与取证切片都走 PcapFile。
-4. **流重组**：5 元组 + 方向聚合为 Flow（字节/包数、起止、应用协议、方向 internal/inbound/outbound/lateral）；HTTP 元数据写入 `Flow.metadata.http`（字段对外名 `metadata`）。
+4. **流重组**：5 元组 + 方向聚合为 Flow（字节/包数、起止、应用协议、方向 internal/inbound/outbound/external/lateral，`unknown` 仅当源/目的 IP 缺失时；公网↔公网归 `external`；前端展示中文标签，未识别应用显示「未识别」）；HTTP 元数据写入 `Flow.metadata.http`（字段对外名 `metadata`）。
 5. **协议解析**：DNS 记录（DnsRecord）、TLS 会话与 JA3/JA3S/JA4/JA4S、自签/过期/弱版本风险标记（TlsSession）、文件还原（RecoveredFile，按 HTTP 对象/邮件附件/SMB 嗅探，带大小上限与类型白名单，记录 md5/sha1/sha256）。
 6. **驱动方式**：采集线程/后台任务写入事件总线（`flow.created`、`dns.created`、`tls.created`、`file.recovered` 等），检测、资产、情报、关联按需消费；数据同时落库以支撑回溯。
 

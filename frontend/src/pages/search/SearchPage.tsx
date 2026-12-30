@@ -44,6 +44,7 @@ import { FlowDetailDrawer } from '@/components/ops/FlowDetailDrawer';
 import { Dash, OpsErrorBanner, RoleButton, useOpsRole } from '@/components/ops/common';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { formatBytes, formatCompactNumber, formatDateTime, formatDuration, formatNumber, formatRelativeTime, quickRangeToIso } from '@/lib/format';
+import { flowAppProtocolLabel, flowDirectionLabel } from '@/pages/capture/captureUtils';
 import { listQueryOptions } from '@/lib/queryOptions';
 import { searchResultQueryEnabled } from './searchQuery';
 import { errorMessage } from '@/api/client';
@@ -566,7 +567,8 @@ export default function SearchPage() {
           return (
             <div className="flex flex-wrap gap-1">
               {x.protocol ? <Tag tone="outline">{str(x.protocol)}</Tag> : null}
-              {x.app_protocol ? <Tag tone="cyan">{str(x.app_protocol)}</Tag> : null}
+              {x.app_protocol ? <Tag tone={str(x.app_protocol).toLowerCase() === 'unknown' ? 'neutral' : 'cyan'}>{flowAppProtocolLabel(str(x.app_protocol))}</Tag> : null}
+              {x.direction ? <span className="w-full text-[11px] text-ink-3">{flowDirectionLabel(str(x.direction))}</span> : null}
               {!x.protocol && !x.app_protocol ? <Dash /> : null}
             </div>
           );
@@ -1613,7 +1615,8 @@ function CompactRow({
         </span>
         <span className="hidden w-[150px] shrink-0 items-center gap-1 md:flex">
           {x.protocol ? <Tag tone="outline">{str(x.protocol)}</Tag> : null}
-          {x.app_protocol ? <Tag tone="cyan">{str(x.app_protocol)}</Tag> : null}
+          {x.app_protocol ? <Tag tone={str(x.app_protocol).toLowerCase() === 'unknown' ? 'neutral' : 'cyan'}>{flowAppProtocolLabel(str(x.app_protocol))}</Tag> : null}
+          {x.direction ? <span className="text-[11px] text-ink-3">{flowDirectionLabel(str(x.direction))}</span> : null}
         </span>
         <span className="w-[76px] shrink-0 text-right font-mono text-caption text-ink-2">{x.bytes_total != null ? formatBytes(Number(x.bytes_total)) : '—'}</span>
         <span className="hidden w-[92px] shrink-0 justify-end sm:flex">{x.risk_score != null ? <RiskScore score={Number(x.risk_score)} size="sm" /> : null}</span>

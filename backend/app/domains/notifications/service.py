@@ -86,6 +86,7 @@ DEFAULT_QUIET_HOURS = {"enabled": False, "start": "22:00", "end": "07:00",
                        "timezone": "Asia/Shanghai", "allow_priority": "urgent"}
 DEFAULT_BROADCAST_EXPIRY_SECONDS = 600
 MAX_BROADCAST_EXPIRY_SECONDS = 86400
+DEFAULT_AUTO_BROADCAST_MAX_PER_MINUTE = 20
 
 NOTIFY_EVENTS = ("alert.created", "alert.updated", "incident.created", "incident.updated",
                  "response.updated", "broadcast.created", "broadcast.updated")
@@ -1610,6 +1611,26 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
     else:
         return None
     source = f"auto:{event_type}"
+    # Alert-storm storm control: on the real host a noisy IDS rule generated
+    # thousands of high alerts per minute, and each one created its own auto
+    # broadcast (millions of rows + nonstop big-screen TTS).  Beyond the
+    # per-object 60s dedup, cap auto broadcasts per source to a configurable
+    # rate (default 20/min; manual/system broadcasts are untouched).
+    try:
+        max_per_minute = int(get_setting(db, "broadcast.auto_max_per_minute", DEFAULT_AUTO_BROADCAST_MAX_PER_MINUTE))
+    except Exception:
+        max_per_minute = DEFAULT_AUTO_BROADCAST_MAX_PER_MINUTE
+    if max_per_minute > 0:
+        recent = db.scalar(
+            select(func.count()).select_from(Broadcast).where(
+                Broadcast.source == source,
+                Broadcast.created_at >= now - timedelta(seconds=60),
+            )
+        ) or 0
+        if int(recent) >= int(max_per_minute):
+            return None
+    # Same-title storm within the dedup window: collapse identical alert titles
+    # (different IPs) so the big screen does not read the same headline 100x/min.
     cutoff = now - timedelta(seconds=60)
     dup = db.scalar(
         select(Broadcast.id).where(
@@ -1621,6 +1642,19 @@ def maybe_auto_broadcast(db: Session, event_type: str, data: dict[str, Any],
     )
     if dup is not None:
         return None
+    if event_type == "alert.created":
+        # Collapse identical alert headlines regardless of the src/dst IP in
+        # the spoken text: a storm from one noisy IDS rule differs only in IP.
+        title_prefix = f"发现{sev_zh}告警：{title}，"
+        same_title = db.scalar(
+            select(Broadcast.id).where(
+                Broadcast.source == source,
+                Broadcast.text.startswith(title_prefix, autoescape=True),
+                Broadcast.created_at >= cutoff,
+            ).limit(1)
+        )
+        if same_title is not None:
+            return None
     try:
         tts_enabled = bool(get_setting(db, "broadcast.tts_enabled", True))
     except Exception:

@@ -660,6 +660,33 @@ def _normalize_scope_filter(m: dict) -> Optional[_NormalizedScope]:
     return _NormalizedScope(required_mask=mask, **values)
 
 
+def _part_in_buffers(part: Any, buffers: Optional[frozenset]) -> bool:
+    """Whether a scan context part is within the rule's sticky-buffer set."""
+    if not buffers:
+        return True
+    field = _s(getattr(part, "field", "")).lower()
+    for buf in buffers:
+        b = buf.lower()
+        if b == "generic":
+            if field.startswith("generic."):
+                return True
+        elif b == "http.headers":
+            if field == "http.headers" or field == "http.response.headers" or field.startswith("http.header."):
+                return True
+        elif b == "http.uri":
+            if field == "http.uri":
+                return True
+        elif b == "dns.query":
+            if field == "dns.query_name" or field == "dns.query":
+                return True
+        elif b == "tls.sni":
+            if field == "tls.sni" or field == "tls.host":
+                return True
+        elif field == b or field.startswith(b + "."):
+            return True
+    return False
+
+
 def _scope_presence_mask(scope: dict) -> int:
     mask = 0
     for bit, key in enumerate(_SCOPE_PRESENCE_FIELDS):
@@ -690,7 +717,7 @@ def _normalized_scope_ok(n: _NormalizedScope, scope: dict, presence: int) -> boo
             return False
     if n.user_agents:
         have = scope.get("user_agents") or []
-        if not any(u in h for u in n.user_agents for h in have):
+        if not any(u in h.lower() for u in n.user_agents for h in have):
             return False
     if n.headers:
         hh = scope.get("headers") or {}
@@ -899,6 +926,10 @@ class _PreparedRule:
     # Shared, interned per batch: id() is then a stable cheap memo key for
     # this flow only.  None means no filter (or a manually built projection).
     scope_filter: Optional[_NormalizedScope] = None
+    # Optional Suricata-style sticky buffer whitelist (e.g. http.user_agent):
+    # when set, only those context parts are searched, never the combined
+    # http.headers block that also contains header names like "user-agent:".
+    buffers: Optional[frozenset] = None
 
 
 def _joined_regex_safe(pattern: str) -> bool:
@@ -1103,6 +1134,8 @@ def prepare_scan_rules(rules: Iterable[Any]) -> list[_PreparedRule]:
         cs = bool(m.get("case_sensitive", False))
         direction = _s(m.get("direction") or "both").lower()
         direction_key = direction if direction in ("request", "response") else None
+        raw_buffers = m.get("buffers")
+        buffers = frozenset(str(b).lower() for b in raw_buffers) if isinstance(raw_buffers, (list, tuple, set)) and raw_buffers else None
         if ptype == "regex":
             if not bool(getattr(rule, "is_builtin", False)):
                 from app.core.regex_safety import regex_safety_error
@@ -1111,11 +1144,11 @@ def prepare_scan_rules(rules: Iterable[Any]) -> list[_PreparedRule]:
             rx = _compile(pattern, cs)
             if rx is None:
                 continue
-            prepared.append(_PreparedRule(rule, protocol, direction_key, m, -1, pattern, pattern, pattern, 0, cs, rx, _joined_regex_safe(pattern), _regex_literals(pattern), scope_filter=normalize(m)))
+            prepared.append(_PreparedRule(rule, protocol, direction_key, m, -1, pattern, pattern, pattern, 0, cs, rx, _joined_regex_safe(pattern), _regex_literals(pattern), scope_filter=normalize(m), buffers=buffers))
             continue
         kind = {"exact": 1, "prefix": 2, "suffix": 3}.get(ptype, 0)
         pat = pattern if cs else pattern.lower()
-        prepared.append(_PreparedRule(rule, protocol, direction_key, m, kind, pattern, pat, pat.strip(), len(pat), cs, scope_filter=normalize(m)))
+        prepared.append(_PreparedRule(rule, protocol, direction_key, m, kind, pattern, pat, pat.strip(), len(pat), cs, scope_filter=normalize(m), buffers=buffers))
     return prepared
 
 
@@ -1149,7 +1182,7 @@ def _prepared_rule_groups(rules: list[_PreparedRule]) -> tuple[list[list[Any]], 
     slow_index: dict[Any, int] = {}
     fast_plan: dict[tuple[str, Optional[str], bool], dict[str, Any]] = {}
     for pos, rule in enumerate(rules):
-        cacheable = rule.kind >= 0 and (rule.scope_filter is not None or not rule.match_filter)
+        cacheable = rule.kind >= 0 and rule.buffers is None and (rule.scope_filter is not None or not rule.match_filter)
         if cacheable and rule.kind == 0 and rule.pat:
             bucket = (rule.protocol, rule.direction_key, rule.cs)
             plan = fast_plan.get(bucket)
@@ -1365,7 +1398,7 @@ def scan_prepared_rules(rules: list[_PreparedRule], ctx: ScanContext) -> list[Ru
                         ordered.append((first_pos, RuleMatch(rule=rule.rule, field=part.field, side=part.side, matched_value=matched)))
                         continue
             for part, text, hay in candidates:
-                if not text:
+                if not text or not _part_in_buffers(part, rule.buffers):
                     continue
                 if rule.kind == -1:
                     hit = rule.regex.search(text)

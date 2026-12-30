@@ -58,6 +58,9 @@ export default function ServicesTab() {
     action: 'service.restart',
     target,
     purpose: 'ui:service.restart',
+    // Resolve from the invoked service name so setTarget()'s async render
+    // cannot mismatch the confirmation token's target.
+    resolveTarget: (args) => args[0] || target,
     execute: (args, token) => systemOpsApi.restartService(args[0], token),
     onSuccess: (res) => {
       setResult(res);
@@ -185,7 +188,7 @@ export default function ServicesTab() {
           if (!o) restart.cancel();
         }}
         title="确认重启服务？"
-        target={targetSvc?.display_name ? `${targetSvc.display_name}（${target}）` : target}
+        target={targetSvc?.display_name ? `${targetSvc.display_name}（${restart.pendingTarget || target}）` : (restart.pendingTarget || target)}
         impact={simulatedPlatform
           ? '当前为模拟环境：确认后仅返回模拟重启结果，不会执行真实重启。'
           : '重启期间该服务会短暂中断；需要管理员权限与确认令牌。'}

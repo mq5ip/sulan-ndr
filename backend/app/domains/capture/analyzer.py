@@ -255,6 +255,8 @@ def _is_private_ip(value: str | None) -> bool:
 
 
 def classify_direction(src_ip: str | None, dst_ip: str | None) -> str:
+    if not src_ip or not dst_ip:
+        return "unknown"
     s_priv = _is_private_ip(src_ip)
     d_priv = _is_private_ip(dst_ip)
     if s_priv and d_priv:
@@ -263,7 +265,9 @@ def classify_direction(src_ip: str | None, dst_ip: str | None) -> str:
         return "inbound"
     if s_priv and not d_priv:
         return "outbound"
-    return "unknown"
+    # Both endpoints are public (typical for traffic mirrored on a public
+    # peering/egress link): classify as external instead of "unknown".
+    return "external"
 
 
 def _entropy(text: str) -> float:

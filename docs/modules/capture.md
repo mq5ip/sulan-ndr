@@ -29,7 +29,7 @@
 
 - `CaptureTask`（capture_tasks）：模式 `live/replay/demo`、状态、BPF、回放速度、计数、`is_simulated`、`restart_policy`（`none/on_boot`）、`config`、错误信息。
 - `PcapFile`（pcap_files）：文件名、相对数据目录的 `storage_path`、大小、SHA256、包数、起止时间、来源（`live/replay/upload/slice/generated/probe`）、关联流/告警/事件/探针。
-- `Flow`（flows）：五元组、`flow_key`、`app_protocol`、方向、起止时间、双向包/字节计数、`tcp_state`、`http` JSON、`meta`（DB 列名 `metadata`）、`pcap_file_id`、`risk_score`、`alert_count`。
+- `Flow`（flows）：五元组、`flow_key`、`app_protocol`、方向（`internal`/`inbound`/`outbound`/`external`/`lateral`；`unknown` 仅当源/目的 IP 缺失时，公网↔公网为 `external`）、起止时间、双向包/字节计数、`tcp_state`、`http` JSON、`meta`（DB 列名 `metadata`）、`src_mac`/`dst_mac`（首帧以太网 MAC，非 Ethernet 为空）、`pcap_file_id`、`risk_score`、`alert_count`。
 - `DnsRecord`（dns_records）、`TlsSession`（tls_sessions，含解密三列 `decrypt_status/decrypted_protocol/decrypt_error`）、`RecoveredFile`（recovered_files，隔离文件元数据，API 不返回 `storage_path`）。
 - `TlsSessionKey`（tls_session_keys）：TLS 密钥密文与元数据（T56 新增，表总数 59）。
 - `NetworkInterface`（network_interfaces）：网卡同步记录与角色。

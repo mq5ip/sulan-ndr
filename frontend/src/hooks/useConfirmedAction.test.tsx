@@ -184,4 +184,33 @@ describe('useConfirmedAction', () => {
     expect(result.current.token).toBeNull();
     expect(result.current.pendingArgs).toBeNull();
   });
+
+  it('resolveTarget 在 run() 时锁定目标：state 尚未渲染也不申请到旧 target 的令牌', async () => {
+    const issue = vi.spyOn(systemApi, 'issueConfirmation').mockResolvedValue(tokenResponse());
+    const execute = vi.fn(async (_args: [string], token: string | null) => {
+      if (token === null) throw confirmationRequired();
+      return { ok: true };
+    });
+    const { result, rerender } = renderHook(
+      ({ target }) => useConfirmedAction<[string], { ok: boolean }>({
+        action: 'service.restart',
+        target,
+        purpose: 'ui:service.restart',
+        resolveTarget: (args) => args[0] || target,
+        execute,
+      }),
+      { initialProps: { target: '' } },
+    );
+    await act(async () => {
+      await result.current.run('ndr-api');
+    });
+    expect(issue).toHaveBeenCalledWith({ action: 'service.restart', target: 'ndr-api', purpose: 'ui:service.restart' });
+    expect(result.current.pendingTarget).toBe('ndr-api');
+    rerender({ target: 'ndr-api' });
+    await act(async () => {
+      await result.current.confirm();
+    });
+    expect(execute).toHaveBeenLastCalledWith(['ndr-api'], 'tok-1');
+    expect(result.current.open).toBe(false);
+  });
 });

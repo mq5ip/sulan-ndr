@@ -516,18 +516,27 @@ _APP_PERSIST_QUEUE_MAX = 100000
 
 
 def _app_persist_skip_no_match_enabled() -> bool:
-    """Skip no_match annotation UPDATEs only when explicitly requested.
+    """Skip no_match annotation UPDATEs in production release by default.
 
-    On a large live database every stored flow row is later rewritten with an
-    app_identification JSON patch; for no-match flows this is the dominant
-    share of metadata UPDATE volume while carrying no identification result.
-    Default stays false (full contract/tests); production diagnostics can opt
-    in with NDR_APP_PERSIST_SKIP_NO_MATCH=1.
+    On a large live database every stored flow row was rewritten with an
+    app_identification JSON patch; for no-match flows (the dominant share of
+    mirror traffic) this carried no identification result and doubled flow
+    UPDATE volume.  Production release defaults to skipping no_match writes;
+    tests/dev keep the full contract.  Explicit NDR_APP_PERSIST_SKIP_NO_MATCH
+    always wins.
     """
     raw = os.environ.get("NDR_APP_PERSIST_SKIP_NO_MATCH")
-    if raw is None:
+    if raw is not None and raw.strip():
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from app.core.config import settings
+
+        return (
+            str(settings.ndr_env or "").strip().lower() in ("production", "prod")
+            and settings.is_release
+        )
+    except Exception:  # pragma: no cover - defensive
         return False
-    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _app_persist_async_enabled() -> bool:

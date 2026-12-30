@@ -561,3 +561,26 @@ v2.0.14 已发布并升级真机（20:07 CST 完成，`RC=0`，`/version` 2.0.14
 v2.0.15 真机验证发现：`q=192.168.1.0/24` 虽改走有界窗口，但 IP 条件（256 值 IN）仍在 `recent_scope` CTE 的 `WHERE` 中，PostgreSQL 必须先按 24h 全窗做 `(start_time,id)` 索引扫描/过滤后再排序取 50k，真机 157M 行 flows 上仍 >5s（单 scope 503；scope=all 中 flows/files 降级）。主机 psql 实测：裸 `[时间窗] ORDER BY time DESC LIMIT 50001` 仅 106ms、TLS 3 万行窗口 90ms，而带时间窗 `COUNT(*)` 的 12s 超时。
 
 **v2.0.16 修复**：`_build_plan` 将 `ip_conds` 单独保存，窗口模式（`mode="window"`）的 `base_conds` 只用时间+结构化条件（不含 IP 条件），IP 条件并入 `outer_conds`，在窄列窗口物化后的 `_matched_ids_cte` 一次扫描中过滤。主机用编译后的完整 SQL 实测（10s timeout）：flows CIDR 202ms、flows 关键字 494ms、TLS 231ms、DNS 241ms。`tests/search` 31 passed。
+
+## 22. v2.0.18：真机告警风暴 / 事件队列 / 关联规则 / 搜索并行 / 未知展示修复（2026-12-31）
+
+**真机观察（v2.0.17，2026-12-30 23:40–12-31 01:40 CST）**：
+- `/health event_bus`：`queued=20000/20000`、`published≈183 万`、`dispatched≈17.5 万`、`dropped≈164 万`；10 分钟内 `ndr.event_worker.child: deferred event queue full; running handlers synchronously` **4,050 次**（每 15 分钟 1,111 次），单批 detection 787 条流事件耗时 **5.57s**；CPU：uvicorn 87.5% + event worker 84.6%（6 核，load 4.6–6.6）。
+- 告警：1 小时 28,026 条，其中 **27,297 条（97%）** 来自单个 ET 规则 `et2001891`（`ET USER_AGENTS Suspicious User Agent (agent)`）。该规则在转换时丢失 Suricata sticky buffer，变成对 `http.headers` 整块（含 `user-agent:` 头名）做不区分大小写子串 `agent` 匹配 → 每个 HTTP 请求 `user-agent: Mozilla/...` 必中。
+- 自动播报：`broadcasts` 累计 **1,882,097 条**（`auto:alert.created` 1,820,438 + `auto:incident.created` 61,658），1 小时新增 10,069 条；大屏 `useScreenTts` 每次轮询 `queue`（最多 200 条）逐条 `speechSynthesis.speak`，形成持续播报。
+- 关联规则：每个 `alert.created` 都在 `deferred_queue` 满时于事件总线线程（事件提交事务内）同步执行 `incidents.handle_alert_event` → 每条告警对每条匹配规则全量扫描 5,000 条告警窗口；异常被 `deferred_queue` 溢出路径触发后出现 `InFailedSqlTransaction`（`correlation rule 3 failed for alert ...`，`_next_incident_uid` 中 `pg_advisory_xact_lock` 的异常被 `except: pass` 吞掉，事务已中止）。
+- 方向/未知：30 分钟内 1,016,979 条 flows 中 `direction='unknown'` 占 84%（旁路镜像下源/目的均为公网），`app_protocol='Unknown'` 约 50%；前端直接显示英文枚举/`Unknown`/「未知」。
+- `/search` 近 2 小时最慢 11.8s 200 / 10.3s 503、`/capture/flows` 5.8s（7 天窗，有界计数未带过滤条件）；`/dashboards/realtime-status` 7–12.5s（与事件/告警风暴叠加）。
+
+**v2.0.18 修复（后端/前端）**：
+1. **IDS sticky buffer 精度**（`signatures/adapters.py`、`detection/ids_engine.py`、`signatures/validation.py`）：ET 转换保留 `match.buffers`（如 `["http.user_agent"]`），扫描时只匹配 whitelist 内的上下文部件，不再匹配含头名的 `http.headers` 合并块；`_NormalizedScope` 的 `user_agents` 比较改为小写化。内置/历史规则无 `buffers` 时行为不变。新增 `signature.et_converter_version` 启动迁移：检测已激活 IPS 包中 ET 规则缺少 `buffers`（旧转换器）时，把启用中的 ET 升级源 `last_checked_at/last_status` 置空，使其在启动后 20s 的 `signatures.auto_upgrade_tick` 立即重新下载转换并激活新包。
+2. **广播风暴控制**（`notifications/service.py`、`settings_registry.py`、`pages/screen/hooks.ts`）：新增设置 `broadcast.auto_max_per_minute`（默认 20，0=不限制），同一分钟内超出即不再创建自动播报；60s 内同标题（`发现<级别>告警：<标题>，`前缀）折叠为一条；大屏 TTS 每轮只朗读最新 3 条、按文本去重、跳过 10 分钟前旧播报。
+3. **延迟事件队列不再同步回退**（`core/event_worker.py`）：`deferred_queue` 改为 `(type,id)` 合并去重（`alert.updated` 风暴下秒级合并），队列满时**挤掉最旧条目**而非在事件总线线程（提交事务内）同步运行业务处理器；警告每 60s 汇总一次。修复 `correlation rule ... failed` 的 `InFailedSqlTransaction`：`_next_incident_uid` 不再吞 `pg_advisory_xact_lock` 异常。
+4. **关联规则前置门控**（`incidents/service.py`）：`_correlation_gate` 在完整 5000 告警窗口扫描前，先做一次有界计数/存在性检查——该告警所属 `group` 在规则窗口内未达 `min_alerts` 且不存在 open/investigating 事件时跳过；存在事件或达到阈值的 group 仍走原 `_correlate_rule`（语义不变）。新增部分表达式索引 `ix_incidents_open_group_key`（`(extra->>'group_key') WHERE status IN ('open','investigating')`），`_ensure_perf_indexes` 改为逐索引容错创建（带 8s lock_timeout，避免单个索引失败导致其余索引不建）。
+5. **采集/检测性能**（`detection/orchestrator.py`、`core/db.py`）：生产 release 默认跳过 `no_match` 的 `app_identification` 写回（`NDR_APP_PERSIST_SKIP_NO_MATCH` 默认改为 production+release 为 true；此前每个无匹配流都要 UPDATE 整行 JSON），保留 `matched` 结果写回；`_ensure_perf_indexes` 的容错/锁超时同样使旧库可以补齐缺失索引。
+6. **搜索更快**（`search/service.py`）：窗口上限收紧为 flows 3 万 / alerts 2 万（原 5 万 / 3 万）；`scope=all` 与 facets 多组查询默认并行（独立 Session，最多 4 并发，`NDR_SEARCH_PARALLEL=0` 回退串行），墙钟由各组之和变为最慢组；单组仍受 5s `statement_timeout` 与 10s 总预算保护。
+7. **`/capture/flows` 计数修正**：有界计数子查询此前只带时间条件，过滤条件下 `total` 会错误地以总表行数为下界；改为基于带全部过滤的 `stmt` 子查询（`_FLOW_LIST_COUNT_CAP=20000` 仍保留）。
+8. **“未知/一直问”**：`classify_direction` 对公网↔公网返回 `external`（不再 `unknown`，前端下拉原有「外部」选项）；前端 `FLOW_DIRECTION_LABEL`/`flowAppProtocolLabel` 在 `FlowsTab`、`FlowDetailDrawer`、`SearchPage` 显示中文方向与「未识别」而非 `unknown`/`Unknown`；大屏 Overview 的 `Unknown` 显示「未识别应用」。AI：`DEFAULT_SYSTEM_PROMPT` 明确禁止向用户反问/要求补充信息，要求直接给结论并列出已确认事实/不确定项/建议下一步；本地引擎降级回复去掉「你的问题：…」回显，改为直接给分析要点与缺失项。
+9. **前端反复确认弹窗**（`hooks/useConfirmedAction.ts`、`ServicesTab.tsx`、`InterfacesTab.tsx`、`UpgradePage.tsx`、`DnsTab.tsx`）：新增 `resolveTarget(args)` 在 `run()` 时锁定 target 快照（`pendingTarget`/`pendingAction` 暴露），修复「`setTarget(svc.name)` 后同 tick `run()` 仍申请到旧 target 令牌 → 确认时 422 mismatch → 弹窗不关闭反复出现」；`ServicesTab` 弹窗显示 `restart.pendingTarget`。
+
+**测试**：新增 `tests/domains/test_r18_stability_perf.py`（11 项）覆盖方向分类、ET sticky buffer 正反例、关联门控（阈值/已有事件）、广播限流与同标题折叠、`/capture/flows` 过滤计数、并行 vs 串行搜索一致性、AI 回复不含问号、ET 转换器迁移。本地验证：`tests/search`+`tests/capture`+capture 域 363 passed；`tests/ai`+`tests/domains/test_notifications_broadcasts.py`+`tests/capture/test_capture_api.py` 49 passed；`tests/core`（events/detection batch/settings/perf_indexes）31 passed；关联规则 12 passed；`tests/domains/test_r18_stability_perf.py`+签名源/升级 30 passed；前端 `tsc --noEmit`、vitest 18+53 passed。

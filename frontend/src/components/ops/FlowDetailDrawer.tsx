@@ -8,6 +8,7 @@ import { errorMessage } from '@/api/client';
 import { captureApi } from '@/api/ops/capture';
 import { toast } from '@/stores/toast';
 import { Dash, OpsErrorBanner } from './common';
+import { flowAppProtocolLabel, flowDirectionLabel } from '@/pages/capture/captureUtils';
 import type { FlowDetail } from '@/types/ops';
 
 export interface FlowDetailDrawerProps {
@@ -85,8 +86,8 @@ export function FlowDetailDrawer({ flowId, open, onOpenChange }: FlowDetailDrawe
               { label: '目的端点', value: endpoint(flow.dst_ip, flow.dst_port), mono: true },
               { label: '源 MAC', value: flow.src_mac || <Dash />, mono: true, copyable: Boolean(flow.src_mac) },
               { label: '目的 MAC', value: flow.dst_mac || <Dash />, mono: true, copyable: Boolean(flow.dst_mac) },
-              { label: '协议 / 应用协议', value: `${flow.protocol ?? '—'}${flow.app_protocol ? ` / ${flow.app_protocol}` : ''}` },
-              { label: '方向', value: flow.direction ? <Tag tone="neutral">{flow.direction}</Tag> : <Dash /> },
+              { label: '协议 / 应用协议', value: `${flow.protocol ?? '—'} / ${flow.app_protocol ? flowAppProtocolLabel(flow.app_protocol) : '—'}` },
+              { label: '方向', value: flow.direction ? <Tag tone="neutral">{flowDirectionLabel(flow.direction)}</Tag> : <Dash /> },
               { label: '开始时间', value: formatDateTime(flow.start_time) },
               { label: '结束时间', value: formatDateTime(flow.end_time) },
               { label: '持续时长', value: durationMs != null ? formatDuration(durationMs) : <Dash /> },

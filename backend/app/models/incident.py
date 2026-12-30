@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .base import Base, CreatedAtMixin, TimestampMixin, utcnow
@@ -21,6 +21,14 @@ class Incident(TimestampMixin, Base):
         Index("ix_incidents_updated_at", "updated_at"),
         Index("ix_incidents_first_seen", "first_seen"),
         Index("ix_incidents_last_seen_id", "last_seen", "id"),
+        # Correlation merge/gate lookups filter open incidents by the JSON
+        # group_key; the partial expression index avoids scanning every open
+        # incident on a busy host (tens of thousands of auto-created rows).
+        Index(
+            "ix_incidents_open_group_key",
+            text("(extra->>'group_key')"),
+            postgresql_where=text("status IN ('open', 'investigating')"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

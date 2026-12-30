@@ -184,6 +184,10 @@ def _buffer_category(key: str) -> Optional[tuple[str, str]]:
         return ("http", "http.uri")
     if key.startswith("http."):
         return ("http", key)
+    if key in ("http_header", "http_headers"):
+        return ("http", "http.headers")
+    if key in ("http_request_body", "http_response_body"):
+        return ("http", "http.body")
     if key in ("dns.query", "dns_query"):
         return ("dns", "dns.query")
     if key.startswith("tls.") or key in ("tls_sni",):
@@ -405,6 +409,23 @@ def _convert_one_suricata_rule(line: str) -> tuple[Optional[dict], dict]:
     chosen = candidates[0]
     pattern = chosen["text"]
     case_sensitive = (not chosen["nocase"]) if proto != "dns" else False
+    # Preserve the Suricata content modifier's sticky buffer so a rule written
+    # for e.g. http.user_agent does not match the same literal in the combined
+    # header block (including the header name itself).
+    _buffer_alias = {
+        "http_raw_uri": "http.uri",
+        "http_header": "http.headers",
+        "http_headers": "http.headers",
+        "http_request_body": "http.body",
+        "http_response_body": "http.body",
+        "file_data": "http.body",
+        "dns_query": "dns.query",
+        "tls_sni": "tls.sni",
+    }
+    chosen_buffer = chosen.get("buffer_key")
+    match_doc: dict[str, Any] = {"case_sensitive": bool(case_sensitive)}
+    if chosen_buffer:
+        match_doc["buffers"] = [_buffer_alias.get(chosen_buffer, chosen_buffer)]
     category = re.sub(r"[^a-z0-9_-]+", "-", classtype or "et-generated").strip("-")[:64] or "et-generated"
     severity = _severity_for(priority, meta, category)
     if severity not in SEVERITIES:
@@ -436,7 +457,7 @@ def _convert_one_suricata_rule(line: str) -> tuple[Optional[dict], dict]:
         "protocol": proto,
         "pattern_type": "contains",
         "pattern": pattern,
-        "match": {"case_sensitive": bool(case_sensitive)},
+        "match": match_doc,
         "cve": cve,
         "mitre_tactic": mitre_tactic,
         "mitre_technique": mitre_technique,

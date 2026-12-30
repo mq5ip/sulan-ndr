@@ -54,7 +54,8 @@ def test_make_flow_key_and_direction_helpers():
     assert classify_direction("10.0.0.1", "192.168.1.1") == "internal"
     assert classify_direction("10.0.0.1", "8.8.8.8") == "outbound"
     assert classify_direction("8.8.8.8", "10.0.0.1") == "inbound"
-    assert classify_direction("8.8.8.8", "1.1.1.1") == "unknown"
+    assert classify_direction("8.8.8.8", "1.1.1.1") == "external"
+    assert classify_direction("10.0.0.1", None) == "unknown"
 
 
 def test_dns_threat_flags_heuristics():

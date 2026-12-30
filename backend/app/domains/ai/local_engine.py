@@ -644,8 +644,6 @@ def local_chat_reply(user_content: str, ctx: dict | None = None, *, reason: str 
     q = (user_content or "").strip()
     if len(q) > 500:
         q = q[:500] + "…"
-    if q:
-        lines.append("你的问题：" + q)
     if isinstance(ctx, dict) and ctx:
         lines.append("关联上下文摘要：")
         lines.extend("- " + x for x in _summarize_context_lines(ctx))
@@ -664,6 +662,10 @@ def local_chat_reply(user_content: str, ctx: dict | None = None, *, reason: str 
         tips.append("报告：可在 AI 报告功能生成日报/周报/事件报告（Markdown 或 JSON），远程模型不可用时使用本地规则引擎生成叙述。")
     if not tips:
         tips.append("通用分析步骤：1）核对告警/事件证据与上下文；2）评估资产重要性与影响范围；3）确认是否为真实攻击；4）如需处置，通过响应处置模块提交并审批；5）保留证据并持续观察。")
+    if q and not (isinstance(ctx, dict) and ctx):
+        lines.append("已确认事实：本次提问未附带关联告警/事件/会话对象。")
+        lines.append("不确定项/缺失字段：缺少上下文对象 ID、时间范围与对象字段。")
+        lines.append("建议下一步核查：可在告警中心、事件工作台或全流量回溯中选定对象，再发起带上下文的 AI 研判。")
     lines.append("分析要点：")
     lines.extend("- " + t for t in tips[:5])
     lines.append("说明：以上内容由本地规则引擎生成，未调用远程模型，不构成自动处置指令；任何封禁、隔离或阻断动作都需人工在「响应处置」中确认后执行。")

@@ -145,6 +145,7 @@ export function InterfacesTab() {
     action: 'network.apply',
     target: editingNameRef.current,
     purpose: 'ui:network.apply:interface',
+    resolveTarget: (args) => args[0] || editingNameRef.current,
     execute: (args, token) => networkApi.updateInterface(args[0], args[1], token),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['ops', 'network'] });

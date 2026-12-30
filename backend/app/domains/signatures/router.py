@@ -894,6 +894,16 @@ def on_startup(app) -> None:
         except Exception:  # noqa: BLE001
             logger.exception("signature builtin upgrade source seeding failed")
             db.rollback()
+        try:
+            migrated = upgrade_service.migrate_et_converter_state(db)
+            if migrated.get("changed"):
+                logger.info(
+                    "signature et converter state upgraded: forced_sources=%s",
+                    migrated.get("forced_sources"),
+                )
+        except Exception:  # noqa: BLE001
+            logger.exception("signature et converter migration failed")
+            db.rollback()
     finally:
         db.close()
     try:

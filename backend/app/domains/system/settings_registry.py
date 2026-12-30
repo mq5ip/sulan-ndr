@@ -120,6 +120,10 @@ SETTINGS_REGISTRY: tuple[SettingDef, ...] = (
         "broadcast",
         "播报静默时段",
     ),
+    SettingDef(
+        "broadcast.auto_max_per_minute", 20, "int", "broadcast",
+        "自动播报每分钟上限（0=不限制；防止告警风暴刷屏与大屏持续播报）", min=0, max=600,
+    ),
     # --- probe ---
     SettingDef("probe.heartbeat_interval_seconds", 30, "int", "probe", "探针心跳周期（秒，下发配置）", min=10, max=300),
     SettingDef("probe.offline_timeout_seconds", 90, "int", "probe", "心跳超时判定离线阈值（秒）", min=30, max=900),

@@ -337,10 +337,23 @@ def import_package_bytes(
     info = validate_package_payload(payload, expected_kind=kind)
     active = active_package(db, info["kind"])
     if active is not None and active.version == info["version"]:
-        raise ConflictError(
-            "同版本特征包已处于激活状态",
-            details={"reason": "version_active", "kind": info["kind"], "version": info["version"], "package_id": active.id},
-        )
+        # Same version label with identical rule content is a true duplicate.
+        # A different checksum means the converter output changed (e.g. a
+        # buffer-precision fix); allow the import so activation can replace it.
+        from .validation import canonical_rules_checksum
+
+        fresh_checksum = canonical_rules_checksum(info["rules"])
+        active_checksum = None
+        try:
+            if isinstance(active.manifest, dict):
+                active_checksum = canonical_rules_checksum(active.manifest.get("rules") or [])
+        except Exception:  # noqa: BLE001
+            active_checksum = None
+        if active_checksum is None or active_checksum == fresh_checksum:
+            raise ConflictError(
+                "同版本特征包已处于激活状态",
+                details={"reason": "version_active", "kind": info["kind"], "version": info["version"], "package_id": active.id},
+            )
     sha = hashlib.sha256(raw).hexdigest()
     rel = write_package_file(info["kind"], info["version"], sha, raw)
     pkg = SignaturePackage(

@@ -11,7 +11,7 @@ import { captureApi, type CaptureFlow } from '@/api/ops/capture';
 import { errorMessage } from '@/api/client';
 import { formatBytes, formatDateTime, formatDuration, formatNumber, formatRelativeTime } from '@/lib/format';
 import { toast } from '@/stores/toast';
-import { recentRangeIso } from './captureUtils';
+import { flowAppProtocolLabel, flowDirectionLabel, recentRangeIso } from './captureUtils';
 import { useIsReleaseEdition } from '@/lib/edition';
 
 const TIME_PRESETS = [
@@ -99,7 +99,7 @@ export function FlowsTab({ onGoPcaps }: { onGoPcaps: () => void }) {
         </div>
       ),
     },
-    { id: 'protocol', header: '协议 / 应用', width: 120, cell: (r) => (<div className="flex flex-wrap items-center gap-1"><Tag tone="outline">{r.protocol || '—'}</Tag>{r.app_protocol ? <Tag tone="cyan">{r.app_protocol}</Tag> : null}{r.direction ? <div className="w-full text-[11px] text-ink-3">{r.direction}</div> : null}</div>) },
+    { id: 'protocol', header: '协议 / 应用', width: 120, cell: (r) => (<div className="flex flex-wrap items-center gap-1"><Tag tone="outline">{r.protocol || '—'}</Tag>{r.app_protocol ? <Tag tone={r.app_protocol.toLowerCase() === 'unknown' ? 'neutral' : 'cyan'}>{flowAppProtocolLabel(r.app_protocol)}</Tag> : null}{r.direction ? <div className="w-full text-[11px] text-ink-3">{flowDirectionLabel(r.direction)}</div> : null}</div>) },
     { id: 'bytes_total', header: '包 / 字节', sortable: true, width: 140, cell: (r) => (<div className="text-[12px]"><div className="font-mono text-ink-2">{formatBytes(r.bytes_total ?? 0)}</div><div className="text-[11px] text-ink-3">{formatNumber(r.packets_total ?? 0)} 包{r.duration_ms != null ? ` · ${formatDuration(r.duration_ms)}` : ''}</div></div>) },
     { id: 'risk_score', header: '风险 / 告警', sortable: true, width: 130, cell: (r) => (<div className="flex items-center gap-1.5">{Number(r.alert_count ?? 0) > 0 ? <Tag tone="cinnabar">告警 {r.alert_count}</Tag> : <Tag tone={riskTone(r.risk_score)}>风险 {Number(r.risk_score ?? 0)}</Tag>}{Number(r.alert_count ?? 0) > 0 && r.risk_score != null ? <span className="text-[11px] text-ink-3">风险 {Number(r.risk_score)}</span> : null}</div>) },
     { id: 'alert_count', header: '关联', width: 130, cell: (r) => (<div className="text-[11px] text-ink-3">{r.src_asset_id != null ? `源资产 #${r.src_asset_id}` : '源未识别'}{r.dst_asset_id != null ? ` · 目的资产 #${r.dst_asset_id}` : ''}</div>) },
@@ -145,7 +145,7 @@ export function FlowsTab({ onGoPcaps }: { onGoPcaps: () => void }) {
         {detail ? (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-1.5">
-              <Tag tone="outline">{detail.protocol || '—'}</Tag>{detail.app_protocol ? <Tag tone="cyan">{detail.app_protocol}</Tag> : null}{detail.direction ? <Tag tone="neutral">{detail.direction}</Tag> : null}
+              <Tag tone="outline">{detail.protocol || '—'}</Tag>{detail.app_protocol ? <Tag tone={detail.app_protocol.toLowerCase() === 'unknown' ? 'neutral' : 'cyan'}>{flowAppProtocolLabel(detail.app_protocol)}</Tag> : null}{detail.direction ? <Tag tone="neutral">{flowDirectionLabel(detail.direction)}</Tag> : null}
               {Number(detail.alert_count ?? 0) > 0 ? <Tag tone="cinnabar">关联告警 {detail.alert_count}</Tag> : null}
               <Tag tone={riskTone(detail.risk_score)}>风险评分 {Number(detail.risk_score ?? 0)}</Tag>
             </div>

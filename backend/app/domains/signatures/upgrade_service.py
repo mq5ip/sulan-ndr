@@ -935,6 +935,97 @@ def check_sources(db, *, source_id: int | None = None) -> dict:
     }
 
 
+ET_CONVERTER_VERSION_KEY = "signature.et_converter_version"
+ET_CONVERTER_VERSION = "2"
+
+
+def _parse_json_attr(value):
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except Exception:  # noqa: BLE001
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _needs_et_reconvert(db) -> bool:
+    """Whether the active IPS package was produced by the pre-v2.0.18 ET adapter.
+
+    v2.0.18 preserves Suricata sticky buffers (`match.buffers`) so rules like
+    http.user_agent content:"agent" no longer match the combined HTTP header
+    block on every request.  Existing hosts keep the old active package until a
+    re-download; this detects that state so one immediate auto-upgrade refresh
+    can replace it.
+    """
+    from app.core.settings_service import get_setting
+
+    try:
+        current = str(get_setting(db, ET_CONVERTER_VERSION_KEY, "1") or "1")
+    except Exception:  # noqa: BLE001
+        current = "1"
+    if current == ET_CONVERTER_VERSION:
+        return False
+    active = active_package(db, "ips")
+    if active is None:
+        return False
+    manifest = active.manifest if isinstance(active.manifest, dict) else {}
+    rules = manifest.get("rules") if isinstance(manifest.get("rules"), list) else []
+    for rule in rules[:400]:
+        if not isinstance(rule, dict):
+            continue
+        sid = str(rule.get("sid") or "")
+        if not sid.startswith("et"):
+            continue
+        match = _parse_json_attr(rule.get("match")) or {}
+        if not match.get("buffers"):
+            return True
+    return False
+
+
+def migrate_et_converter_state(db) -> dict:
+    """One-time post-upgrade action: force an ET refresh when old rules lack buffers."""
+    from app.core.settings_service import get_setting  # noqa: F401
+    from app.models.system import SystemSetting
+
+    try:
+        current = str(get_setting(db, ET_CONVERTER_VERSION_KEY, "1") or "1")
+    except Exception:  # noqa: BLE001
+        current = "1"
+    if current == ET_CONVERTER_VERSION:
+        return {"changed": False, "forced_sources": []}
+    forced: list[int] = []
+    if _needs_et_reconvert(db):
+        for src in db.scalars(select(UpgradeSource).where(UpgradeSource.enabled == True)).all():  # noqa: E712
+            adapter = adapters.resolve_adapter(src)
+            if adapter is None or adapter.name != "et_open":
+                continue
+            src.last_checked_at = None
+            src.last_status = None
+            src.last_error = None
+            forced.append(int(src.id))
+            logger.info("et converter upgrade: source %s marked due for immediate re-convert", src.id)
+    row = db.scalar(select(SystemSetting).where(SystemSetting.key == ET_CONVERTER_VERSION_KEY))
+    if row is None:
+        row = SystemSetting(
+            key=ET_CONVERTER_VERSION_KEY,
+            value=ET_CONVERTER_VERSION,
+            category="signature",
+            description="ET Open 转换器版本（内部状态，用于升级后自动刷新旧转换规则）",
+            is_secret=False,
+            updated_by=None,
+            updated_at=utcnow(),
+        )
+        db.add(row)
+    else:
+        row.value = ET_CONVERTER_VERSION
+        row.updated_at = utcnow()
+    db.commit()
+    return {"changed": True, "forced_sources": forced}
+
+
 def auto_upgrade_tick(now=None) -> None:
     db = SessionLocal()
     try:

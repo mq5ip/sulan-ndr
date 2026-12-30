@@ -334,7 +334,29 @@ def run_event_worker(in_q: Any, out_q: Any) -> None:
     deferred_topics = {t for t, _ in deferred_handlers if t is not None}
     has_wildcard_handler = any(t is None for t, _ in deferred_handlers)
     event_bus._handlers = [(t, _noop_handler) for t, _ in deferred_handlers] if deferred_handlers else []
-    deferred_queue: "std_queue.Queue[dict[str, Any]]" = std_queue.Queue(maxsize=20000)
+    deferred_queue: "std_queue.Queue[tuple[Any, dict[str, Any]]]" = std_queue.Queue(maxsize=20000)
+    # Alert storms publish many alert.updated events for the same alert id.
+    # Handlers read the current row by id, so coalescing repeated events per
+    # (type, object id) is lossless for the post-commit state while keeping the
+    # bounded queue from overflowing (previously a full queue made the event
+    # bus thread run incident correlation synchronously inside the committing
+    # transaction, causing InFailedSqlTransaction tracebacks and starving the
+    # detection batch).
+    deferred_lock = threading.Lock()
+    deferred_pending: set[tuple[str, str]] = set()
+    deferred_stats = {"dropped": 0, "coalesced": 0, "shed": 0, "last_warn": 0.0}
+
+    def _event_key(event: dict[str, Any]) -> tuple[str, str] | None:
+        etype = str(event.get("type") or "")
+        data = event.get("data") or {}
+        oid = data.get("id")
+        if oid is None:
+            oid = data.get("alert_id")
+        if oid is None and data.get("ref_id") is not None:
+            oid = data.get("ref_id")
+        if oid is None:
+            return None
+        return (etype, str(oid))
 
     def _run_deferred_handlers(event: dict[str, Any]) -> None:
         ev_type = event.get("type")
@@ -354,23 +376,60 @@ def run_event_worker(in_q: Any, out_q: Any) -> None:
     def _deferred_loop() -> None:
         while not stop.is_set():
             try:
-                queued = deferred_queue.get(timeout=0.25)
+                key, queued = deferred_queue.get(timeout=0.25)
             except std_queue.Empty:
                 continue
-            if queued is None:
+            except (EOFError, OSError):
                 return
-            _run_deferred_handlers(queued)
+            try:
+                if queued is not None:
+                    _run_deferred_handlers(queued)
+            finally:
+                if key is not None:
+                    with deferred_lock:
+                        deferred_pending.discard(key)
 
     def _defer_observer(event: dict[str, Any]) -> None:
         if not deferred_handlers:
             return
         if not has_wildcard_handler and event.get("type") not in deferred_topics:
             return
+        key = _event_key(event)
+        if key is not None:
+            with deferred_lock:
+                if key in deferred_pending:
+                    deferred_stats["coalesced"] += 1
+                    return
+                deferred_pending.add(key)
         try:
-            deferred_queue.put_nowait(event)
+            deferred_queue.put_nowait((key, event))
+            return
         except std_queue.Full:
-            worker_logger.warning("deferred event queue full; running handlers synchronously")
-            _run_deferred_handlers(event)
+            pass
+        # Queue is saturated: shed the oldest queued item (never execute
+        # business handlers on the event-bus thread inside its transaction).
+        try:
+            old_key, _old_event = deferred_queue.get_nowait()
+            if old_key is not None:
+                with deferred_lock:
+                    deferred_pending.discard(old_key)
+            deferred_stats["shed"] += 1
+        except std_queue.Empty:  # pragma: no cover - race with consumer
+            pass
+        try:
+            deferred_queue.put_nowait((key, event))
+        except std_queue.Full:  # pragma: no cover - extremely unlikely
+            if key is not None:
+                with deferred_lock:
+                    deferred_pending.discard(key)
+            deferred_stats["dropped"] += 1
+        now_mono = time.monotonic()
+        if now_mono - deferred_stats["last_warn"] >= 60.0:
+            deferred_stats["last_warn"] = now_mono
+            worker_logger.warning(
+                "deferred event queue full; coalesced=%s shed=%s dropped=%s (business handlers stay off the event-bus thread)",
+                deferred_stats["coalesced"], deferred_stats["shed"], deferred_stats["dropped"],
+            )
 
     def _forward_observer(event: dict[str, Any]) -> None:
         topic = event.get("topic")
