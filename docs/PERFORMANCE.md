@@ -501,3 +501,32 @@ API 兼容性：所有改动只触及查询构造、缓存键与索引；`src/do
 - **检测 CPU**：IDS contains 合并正则桶（2000 规则/277 模式）flow_ids 1108→139ms/1024 flows（本机）；应用指纹倒排索引 app_identify 252→26ms/1024 flows；本机同构负载单进程 590→2252 ev/s，worker 子进程 2870–2975 ev/s（5 轮/256 批，dropped=0）。
 - **配额/快照/GeoIP**：pcap 配额批量删除 + 单次路径查询；启动预热默认跳过 >5M flows 库；慢快照不主动刷新；GeoIP 目录与 upgrade meta 缓存。
 - 边界：真机验证是对 r14 release 目录的热补丁而非 2.0.0 离线包覆盖升级；主机磁盘 91%+、历史 pcap 被 alerts 引用导致配额无法释放足够空间；接口镜像流量超出 Python 采集能力时由背压/内核 socket 丢弃吸收，应用层已接受 chunk 零丢失（详见 output/reports/sulan-ndr-v115-r15-perf-fix.md 与真机验收报告）。
+
+## 18. 统一检索（/search）有界化与真机 7700 万行 flows 优化（2026-12-30）
+
+**现象**：真机（v2.0.12）上 `GET /api/v1/search?scope=all&q=192.168.1` 耗时 **267 s**、`q=192.168.1.0/24` **245 s**。根因：每个 scope 的 `COUNT(*)` 与 `ILIKE` 都作用于整个 24h 时间窗（flows 约 7660 万行、alerts 约 210 万行），且 `CAST(col AS VARCHAR) ILIKE '%x%'` 无法使用任何索引，`start_time` 索引只能在过滤了 7700 万行后才知道哪些匹配；7 个分组串行叠加后单次请求数分钟。
+
+**修复（`src/backend/app/domains/search/service.py`）**：
+- **IP / CIDR 快速路径（flows）**：`q` 中的完整 IPv4（如 `10.1.1.9`）、`ip:` 修饰（`ip:10.1.1` 展开 256 个地址）与 IPv4 CIDR（如 `192.168.1.0/24`）解析为 `_IpSpec`，按 `src_ip` / `dst_ip` 拆为两条互斥的索引分支（`ix_flows_src_dst`、`ix_flows_dst_ip`）；先做 `LIMIT 1000+1` 的有界计数：稀少（≤1000 命中）时两分支各取 `limit+offset` 并在外层排序归并；密集时以 1.5 s 尝试按 `(start_time, id)` 索引直取最新一页（失败退回分支并集），`total` 记为 `1001` 并标注 `total_is_lower_bound=true`。非 IP 文本（如 `10.1.1`）不误走前缀路径，仍按原 LIKE 子串匹配全部关键字列。
+- **最近窗口物化扫描（flows 10 万行 / alerts 5 万行）**：含关键字 token 的 flows/alerts 查询先按 `(start_time DESC, id DESC)` 物化最近 `N+1` 行（`WITH recent_scope AS MATERIALIZED (SELECT ..., row_number() ... LIMIT N+1)`，走 `ix_flows_start_time_id` 倒序索引扫描 + Limit，无全表排序），`total`、`window_total` 统计与明细页都只查该物化结果（`__rn <= N`），一条语句返回 `rows + total(cap+1 有界) + scanned_rows`；超窗时 `window_truncated=true`、`total_is_lower_bound=true`。既有小库（含全部回归测试）行数 < 窗口，结果与旧实现逐项一致。
+- **有界总数**：所有 scope 的 `COUNT(*)` 改为 `SELECT count(*) FROM (SELECT id ... LIMIT cap+1) t`（flows/alerts 1 万、dns/tls/files/logs 2 万、iocs 5 万），超上限返回 `cap+1` + `total_is_lower_bound=true`；直接/窗口/IP 三种模式都把 page 与 stats 合并在一条 SQL（`scope_stats LEFT JOIN page ON true`），空页也能拿到 total，不额外发 COUNT。
+- **超时保护**：每个 scope 在 raw psycopg 连接上开 `SAVEPOINT ndr_search_sp` + `SET LOCAL statement_timeout='6000ms'`（不经 SQLAlchemy 会话，不会计入应用 SQL 语句数，也不破坏测试的单语句断言）；超时回滚到保存点后会话可继续使用（`scope=all` 的后续组不受影响）。`scope=all` / facets 总预算 12 s，剩余不足的组直接标记降级。单 scope 超时返回 HTTP 503 `SERVICE_UNAVAILABLE`（`details.reason="search_timeout"`）；`all` 与 facets 中该组为 `{error, total:0, items:[]}` 且 `degraded=true`，整体仍 200。
+- **facets 有界化**：flows/alerts 先物化最近 10 万/5 万行，再在其上做原有的单语句 CTE + 6 路 UNION ALL + row_number top-10，并在同一语句返回 `scanned_rows`；响应新增 `truncated_scopes`、`scanned_rows`。其他 scope 仍为单语句全窗。
+- **导出有界化**：`/search/export` 的计数用 `LIMIT MAX_EXPORT_ROWS+1` 截断，超过即 422 `export_too_large`（`details.total=50001, total_is_lower_bound=true`）；flows/alerts 关键字导出只导出最近窗口内的匹配；整个导出受 15 s 语句超时保护。
+- **前端**：`SearchPage` 在 `total_is_lower_bound` 时显示「至少 N 条结果（已按新到旧限制检索范围）」，各分组标签显示 `≥ N 条` 与「近期窗口」Tag，窗口截断时显示提示横幅；`src/types/ops.ts` 为 `SearchGroupResult` / `SearchAllResponse` / `SearchSingleResponse` 增加同名字段。
+
+**新增测试（`tests/search/test_search_bounded_perf.py`，10 项）**：IP/CIDR 解析与 token 拆分；CIDR 文本走快速路径、单 IP 双向匹配、非 IP 文本保持全列 LIKE 且返回 `scanned_rows`；IP 并集超上限时 `total=cap+1` + `total_is_lower_bound` 且分页不重复；关键字窗口截断与计数上限；flows/alerts 窗口模式与上限常量；`SET LOCAL statement_timeout` 超时回滚后会话仍可用；单 scope 超时返回 503 `search_timeout` 后续请求正常；`scope=all` 单组超时降级为 200 + `degraded`；窗口 facets 截断标记；导出超限 422 含下界标记。全套 `tests/search` 31 passed；前端 `tsc --noEmit` 与相关 vitest 通过。
+
+**真机实测（只读观察者 key 非 sudo，psql `SET statement_timeout='20s'` 直测 v2.0.12 的 sulan_ndr 库；24h 窗口 flows≈7660 万 / alerts≈210 万）**：
+
+| 查询 | 优化前（接口） | 候选 SQL 实测 |
+|---|---|---|
+| flows 关键字 `ILIKE '%192.168.1%'` 全列 | 267 s（scope=all 总耗时） | 直接全窗 >25 s 超时；物化最近 10 万行 + 计数 + 分页 1.21 s；20 万行 2.52 s |
+| flows `192.168.1.0/24`（IN 256 分支） | 245 s | 分页 59–91 ms（IN 3 值）/ 1.14 s（分支并集分页）；有界计数 2.4 s（1 万上限）；密集时按时间索引直取 |
+| flows 单 IP 精确计数 | — | >24.3 s 超时；`LIMIT 10001` 有界计数 125 ms |
+| alerts 关键字 24h | — | 物化最近 5 万行 + 计数 + 分页 1.26 s（10 万行 117 ms 当命中少） |
+| alerts 24h 有界计数（LIMIT 20001） | — | 67 ms |
+| dns / tls / files 24h 有界计数 | — | 135 / 464 / 338 ms；logs 39 ms；iocs 296 ms |
+| 稀有 IP 两分支并集（无分支内排序） | — | 47 ms（通用 IP 596 ms） |
+
+**边界与残余风险**：关键字子串匹配仍无全文/trigram 索引，只能靠最近时间窗口保证延迟——更早时间段内的关键字匹配不会出现在结果中（已通过 `window_truncated`/`total_is_lower_bound` 明示，前端有提示）；若需要全时间窗精确关键字检索，应缩小时间范围（窗口按时间从新到旧覆盖）或引入 pg_trgm 索引（本轮未改表/索引，避免大表 DDL 风险）。`scope=all` 在 7 组都慢的极端情况下最坏约 12 s 总预算后剩余组降级。上述候选 SQL 为 psql 直测（`SET statement_timeout='20s'`），接口层（ORM 拼装 + 序列化）的升级后真机耗时须在 v2.0.13 升级后用只读令牌复验。

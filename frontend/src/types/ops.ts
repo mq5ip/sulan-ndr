@@ -1117,6 +1117,12 @@ export interface SearchGroupResult<T = unknown> {
   total: number;
   items: T[];
   error?: string | null;
+  /** true：total 为下界（结果超过计数上限或仅扫描最近 N 行的窗口被截断） */
+  total_is_lower_bound?: boolean;
+  /** 关键字窗口扫描实际覆盖的最近行数（仅窗口模式返回） */
+  scanned_rows?: number | null;
+  /** true：时间窗内行数超过关键字扫描上限，仅最近 N 行被检索 */
+  window_truncated?: boolean;
 }
 
 export interface SearchAllResponse {
@@ -1125,6 +1131,7 @@ export interface SearchAllResponse {
   start?: string;
   end?: string;
   total: number;
+  total_is_lower_bound?: boolean;
   took_ms?: number;
   groups: {
     flows?: SearchGroupResult<FlowSummary>;
@@ -1146,6 +1153,9 @@ export interface SearchSingleResponse<T = unknown> {
   start?: string;
   end?: string;
   total: number;
+  total_is_lower_bound?: boolean;
+  scanned_rows?: number | null;
+  window_truncated?: boolean;
   page: number;
   page_size: number;
   pages: number;

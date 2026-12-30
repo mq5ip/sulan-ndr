@@ -836,6 +836,12 @@ export default function SearchPage() {
       ? Object.values(allData.groups ?? {}).reduce((acc, g) => acc + (g?.total ?? 0), 0)
       : 0
     : singleData?.total ?? 0;
+  const totalLowerBound = isAll
+    ? Boolean(allData?.total_is_lower_bound) || Object.values(allData?.groups ?? {}).some((g) => Boolean(g?.total_is_lower_bound))
+    : Boolean(singleData?.total_is_lower_bound);
+  const truncatedWindow = isAll
+    ? Object.values(allData?.groups ?? {}).some((g) => Boolean(g?.window_truncated))
+    : Boolean(singleData?.window_truncated);
 
   return (
     <div className="animate-tj-fade-in space-y-4" data-testid="search-page">
@@ -1123,7 +1129,9 @@ export default function SearchPage() {
           <div className="flex flex-wrap items-center gap-2 text-caption text-ink-3">
             {totalShown > 0 ? (
               <span>
-                共 <span className="tj-nums font-mono text-ink-1">{formatNumber(totalShown)}</span> 条结果
+                {totalLowerBound ? '至少 ' : '共 '}
+                <span className="tj-nums font-mono text-ink-1">{formatNumber(totalShown)}</span> 条结果
+                {totalLowerBound ? <span>（已按新到旧限制检索范围）</span> : null}
                 {result && 'took_ms' in result && result.took_ms != null ? <span> · 耗时 {result.took_ms} ms</span> : null}
               </span>
             ) : null}
@@ -1167,6 +1175,9 @@ export default function SearchPage() {
             {allData?.degraded ? (
               <Banner tone="warn" inline>部分数据源处于降级状态（degraded），以下结果可能不完整；可切换至单个范围查看明细。</Banner>
             ) : null}
+            {truncatedWindow ? (
+              <Banner tone="warn" inline>关键词检索已按时间从新到旧扫描最近的数据窗口；更早时间段内可能仍有匹配结果，请缩小时间范围后重新检索。</Banner>
+            ) : null}
             {allData && allData.total === 0 && Object.values(allData.groups ?? {}).every((g) => !g || g.total === 0) ? (
               <EmptyState
                 icon={<Search size={26} />}
@@ -1188,7 +1199,8 @@ export default function SearchPage() {
                         <div className="flex items-center gap-2">
                           <span className="text-cyan-400">{meta?.icon}</span>
                           <span className="text-body font-medium text-ink-1">{meta?.label}结果</span>
-                          <Tag tone="cyan">{g.total} 条</Tag>
+                          <Tag tone="cyan">{g.total_is_lower_bound ? '≥ ' : ''}{g.total} 条</Tag>
+                          {g.window_truncated ? <Tag tone="warn" title="仅扫描时间窗内最近的数据">近期窗口</Tag> : null}
                           {g.error ? <Tag tone="cinnabar">该分组查询失败</Tag> : null}
                           {g.total > items.length ? <span className="text-caption text-ink-3">仅显示前 {items.length} 条</span> : null}
                         </div>
@@ -1220,6 +1232,11 @@ export default function SearchPage() {
             {singleData?.degraded ? (
               <div className="px-3 pt-3">
                 <Banner tone="warn" inline>该数据源处于降级状态（degraded），结果可能不完整。</Banner>
+              </div>
+            ) : null}
+            {truncatedWindow ? (
+              <div className="px-3 pt-3">
+                <Banner tone="warn" inline>关键词检索已按时间从新到旧扫描最近的数据窗口；更早时间段内可能仍有匹配结果，请缩小时间范围后重新检索。</Banner>
               </div>
             ) : null}
             <DataTable<SearchRow>

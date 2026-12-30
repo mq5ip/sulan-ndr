@@ -748,11 +748,18 @@ t21 进度补充：运行中的实时任务在 `GET /capture/tasks`、`GET /capt
 ```
 item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, src_port, dst_ip, dst_port, protocol, app_protocol, direction, start_time, end_time, duration_ms, packets_total, bytes_total, src_asset_id, dst_asset_id, src_country?, dst_country?, risk_score, alert_count, http:{host?,uri?,method?,status_code?,user_agent?}, metadata:{sni?,domain?}`，无 http/metadata 则省略或 null）；TlsSummary 同 /capture/tls 列表项；FileSummary 同 /capture/files 列表项；LogSummary 同 /logs/entries 列表项；AlertSummary 同 /alerts 列表项（无 evidence）；IocSummary 同 /intel/iocs 列表项。items 按各组默认时间倒序。`total` = 各组 total 之和。`degraded`：某组查询超时/出错时 true，并在 `groups.<name>.error` 给短错误信息（该组 items=[]，total=0）——整体仍 200。`took_ms` 为服务端耗时。**性能**：单组查询上限（如超时 2s/sqlite 中文搜索用 LIKE 子串；不需要全文索引，数据量演示级；对 `logs.message` 搜索 LIKE 可接受）。
 
-**性能说明（t3）**：每个 scope 的 `total` 与分页 items 由同一条窗口聚合查询返回（`count(*) OVER()`），首空页直接返回 total=0，仅越界 offset 才回退到单独 COUNT； 时间/index 范围过滤使用 `(时间字段, id)` 复合索引。响应键、分页参数与 LIKE 子串匹配语义均不变。
+**性能说明（t-search-perf，2026-12-30）**：大表关键字检索不再对全时间窗做无界 `ILIKE`/`COUNT(*)`：
+- **IP / CIDR 快速路径（flows）**：`q` 中完整的 IPv4 地址（`10.1.1.9`）、`ip:` 修饰（含 `ip:10.1.1` 前缀展开为 256 个地址）与 IPv4 CIDR（如 `192.168.1.0/24`，≤1024 个地址）走索引友好的等值/IN 条件，按 `src` / `dst` 拆成两条互斥索引分支（`ix_flows_src_dst`、`ix_flows_dst_ip`），命中稀少时取两分支并集排序，命中密集时先有界计数（上限 1000，超过即 `total_is_lower_bound=true`）再按 `(start_time, id)` 索引取最新一页；`count(*)` 被 `LIMIT cap+1` 截断，不再做全表精确计数。非 IP 文本（如 `10.1.1`）保持原 LIKE 子串语义（匹配全部关键字列）；地址数超过 1024 的宽网段（如 `10.0.0.0/8`、`/16`）不走 IN 展开，改按下面的最近窗口扫描并标注截断。
+- **最近窗口扫描（flows 10 万行 / alerts 5 万行）**：含关键字 token 的 flows/alerts 查询先按 `(时间 DESC, id DESC)` 物化最近 `N+1` 行一次（`MATERIALIZED` CTE，带 `row_number()`），`total` 与明细页都只在该窗口内计算，另返回 `scanned_rows`（实际纳入计算的行数）与 `window_truncated`（时间窗内行数超过上限时为 true）。小数据量（测试/演示库）全量覆盖，结果与旧实现逐项一致；生产 7700 万行/24h 的 flows 上单次请求在秒级返回，且提示「已按新到旧限制检索范围」。
+- **有界总数**：所有 scope 的 `total` 通过 `LIMIT count_cap+1` 的子查询计数（flows/alerts 1 万、dns/tls/files/logs 2 万、iocs 5 万）；超过上限时返回 `count_cap+1` 并置 `total_is_lower_bound=true`。小库仍为精确值。
+- **超时与降级**：每个 scope 在保存点内设置 `SET LOCAL statement_timeout`（默认 6 秒；`scope=all` 总预算 12 秒，剩余时间不足的后续组直接标记降级）；单 scope 超时返回 503 `SERVICE_UNAVAILABLE`（`details.reason="search_timeout"`），`all`/facets 模式该组为 `{error}` 且 `degraded=true`，整体仍 200。超时后会话保持可用，可继续处理后续分组/请求。
+- **facets**：flows/alerts 在最近 10 万/5 万行窗口内计算（单条 CTE + UNION ALL 语句，同窗口内 6 个分面一次完成），响应新增 `truncated_scopes`（被截断的 scope 列表）与 `scanned_rows`（`{scope: 行数}`）；其他 scope 仍为单语句全窗计算。单组仍只发 1 条 SQL。
+- **导出**：导出计数同样有界（上限 +1 判断），flows/alerts 关键字导出只导出最近窗口内的匹配（最多 5 万行）；超过上限返回 422 `export_too_large`（`details.total=50001, total_is_lower_bound=true`）；每个导出请求受 15 秒语句超时保护。
+- 时间过滤仍使用 `(时间字段, id)` 复合索引；单 scope 响应新增加性字段 `total_is_lower_bound`、`scanned_rows`（仅窗口模式有值）、`window_truncated`；`scope=all` 响应新增 `total_is_lower_bound`，每组新增同名字段。
 
 **响应单 scope**（`scope=flows` 等）：
 ```json
-{ "scope": "flows", "query": "...", "start": "...", "end": "...", "total": 120, "page": 1, "page_size": 20, "pages": 6, "took_ms": 12, "items": [...], "degraded": false }
+{ "scope": "flows", "query": "...", "start": "...", "end": "...", "total": 120, "total_is_lower_bound": false, "scanned_rows": null, "window_truncated": false, "page": 1, "page_size": 20, "pages": 6, "took_ms": 12, "items": [...], "degraded": false }
 ```
 单 scope 时 items 字段同对应列表接口（flows 用 Flow 列表裁剪，不含 pcap 内容；单 scope=flows 时列表 `http/metadata` 是否裁剪：保留裁剪版即可（与 /capture/flows 列表一致），需要详情走 `/capture/flows/{id}`）。
 
@@ -786,7 +793,7 @@ item 摘要字段：FlowSummary = flow 列表项裁剪（`id, flow_key, src_ip, 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | GET | `/search` | viewer+ | 统一回溯检索（参数/响应见 §11.1）：`scope` 默认 `all`，`scope=all` 时按 `per_group`（默认 5，最大 20）返回各组摘要；单 scope 用 `page`/`page_size` 分页；`start`/`end` 默认最近 24h、跨度 ≤ 90 天。 |
-| GET | `/search/facets` | viewer+ | 分面统计（不返回明细）：查询参数同 `/search` 的 `q`、`scope`（默认 `all`）、`start`/`end` 与结构化过滤；200 `{scope, query, start, end, took_ms, facets:{<scope>:{<字段>:[{value, count}]}}, degraded}`（单个 scope 失败时该组为 `{error}` 且 `degraded=true`，整体仍 200）。 |
+| GET | `/search/facets` | viewer+ | 分面统计（不返回明细）：查询参数同 `/search` 的 `q`、`scope`（默认 `all`）、`start`/`end` 与结构化过滤；200 `{scope, query, start, end, took_ms, facets:{<scope>:{<字段>:[{value, count}]}}, degraded, truncated_scopes?, scanned_rows?}`（单个 scope 失败时该组为 `{error}` 且 `degraded=true`，整体仍 200；flows/alerts 在最近窗口内计算，被截断时 scope 名列入 `truncated_scopes`）。 |
 | GET | `/search/export` | viewer+ | 按当前检索条件导出单个 scope 的结果：`scope` 必填且为单组（`flows|dns|tls|files|logs|alerts|iocs`），其余过滤/排序同 §11.1；CSV 附件 `search_<scope>_<UTC时间戳>.csv`，带 `X-Export-Rows`；超过导出行上限 422（`details.reason="export_too_large"`，提示缩小时间窗/条件）；写审计 `search.export`。 |
 | POST | `/search/pcap/extract` | analyst+ | PCAP 取证提取（201；请求体/响应/错误语义见 §11.3）：`{mode:"flow"|"alert"|"incident"|"window", ref_id?, start?, end?, bpf_filter? (≤1024), name? (≤128), max_packets? (1–1000000，默认 200000)}`；写审计。 |
 
